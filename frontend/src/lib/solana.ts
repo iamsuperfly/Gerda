@@ -70,15 +70,16 @@ export const POSITION_LEN_V1 = 90;
 export const SETTLEMENT_WINDOW_SECS = 600;
 export const GRACE_PERIOD_SECS = 7 * 24 * 60 * 60;
 
-// House odds limits, revised 4 Dec 2026 for max bet 5 USDC.
-// Pool 100 USDC. A 5 USDC bet at 50.00x pays 250 USDC gross, so
-// the liability cap, not the odds cap, is what binds.
+// House odds limits, revised 4 Dec 2026, 23:13 WAT, at Superfly's
+// say so: the ONLY safety is a 100 USDC payout cap per bet and
+// per slip, no matter the stake and the odds, like Sporty. There
+// is no per market net liability cap and no per market total
+// stakes cap any more. A 5 USDC bet at 50.00x pays 250 USDC gross,
+// so it pays 100 USDC capped, not 250.
 export const HOUSE_MAX_BET_USDC = 5;
 export const HOUSE_MAX_BET_LAST_MIN_USDC = 1;
 export const HOUSE_LAST_MIN_SECS = 60;
-export const HOUSE_MAX_NET_LIABILITY_USDC = 20;
-export const HOUSE_MAX_TOTAL_STAKES_USDC = 100;
-export const HOUSE_POOL_TARGET_USDC = 100;
+export const HOUSE_MAX_PAYOUT_USDC = 100;
 
 export const FIRST_MARKET_QUESTION = 'Will SOL close above $70 by Friday?';
 export const FIRST_MARKET_THRESHOLD_MICRO_USD = 70_000_000; // $70.00

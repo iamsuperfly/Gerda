@@ -300,6 +300,10 @@ function publicProfile(row: any): any {
     total_wins: Number(row.total_wins ?? 0),
     total_losses: Number(row.total_losses ?? 0),
     total_cashed_out: Number(row.total_cashed_out ?? 0),
+    // USDC won: the payout on won and claimed bets only. It is
+    // not stored on the users row, it is counted fresh here, the
+    // same way as total_cashed_out.
+    total_won_usdc: Number(row.total_won_usdc ?? 0),
     referral_code: row.referral_code ?? null,
     referred_by: row.referred_by ?? null,
   };
@@ -330,25 +334,35 @@ async function findByReferralCode(code: string): Promise<any | null> {
 // table has no total_cashed_out column, the count is only in
 // the profile reply, so the profile read below overrides it
 // from here. A multi bet slip counts as one bet, with its one
-// stake, same as a single bet.
-async function syncTotals(wallet: string): Promise<{ totalBets: number; totalVolume: number; totalWins: number; totalLosses: number; totalCashedOut: number }> {
+// stake, same as a single bet. USDC won is the payout_usdc on
+// won and claimed rows only: a cashed out row also carries a
+// payout_usdc, but that is the cash out amount, not a win, and
+// a refunded or cancelled row carries the stake back, also not
+// a win, so neither is added. A won bet whose payout is not
+// known yet, payout_usdc null, counts as a win and adds 0
+// until a refresh sets the payout.
+async function syncTotals(wallet: string): Promise<{ totalBets: number; totalVolume: number; totalWins: number; totalLosses: number; totalCashedOut: number; totalWonUsdc: number }> {
   let totalBets = 0;
   let totalVolume = 0;
   let totalWins = 0;
   let totalLosses = 0;
   let totalCashedOut = 0;
+  let totalWonUsdc = 0;
   for (const table of ['bets', 'multi_bets']) {
     let offset = 0;
     for (;;) {
       const rows = await sb(
-        `${table}?wallet_address=eq.${encodeURIComponent(wallet)}&select=status,stake_usdc&order=id.asc&limit=${PAGE_SIZE}&offset=${offset}`,
+        `${table}?wallet_address=eq.${encodeURIComponent(wallet)}&select=status,stake_usdc,payout_usdc&order=id.asc&limit=${PAGE_SIZE}&offset=${offset}`,
         'GET',
       );
       if (!Array.isArray(rows) || rows.length === 0) break;
       for (const row of rows) {
         totalBets += 1;
         totalVolume += Number(row.stake_usdc ?? 0);
-        if (row.status === 'won' || row.status === 'claimed') totalWins += 1;
+        if (row.status === 'won' || row.status === 'claimed') {
+          totalWins += 1;
+          totalWonUsdc += Number(row.payout_usdc ?? 0);
+        }
         if (row.status === 'lost') totalLosses += 1;
         if (row.status === 'cashed_out') totalCashedOut += 1;
       }
@@ -363,7 +377,7 @@ async function syncTotals(wallet: string): Promise<{ totalBets: number; totalVol
     total_losses: totalLosses,
     last_seen: new Date().toISOString(),
   });
-  return { totalBets, totalVolume, totalWins, totalLosses, totalCashedOut };
+  return { totalBets, totalVolume, totalWins, totalLosses, totalCashedOut, totalWonUsdc };
 }
 
 async function register(
@@ -398,9 +412,18 @@ async function register(
     } else {
       await sb(`users?wallet_address=eq.${encodeURIComponent(wallet)}`, 'PATCH', patch);
     }
-    await syncTotals(wallet);
+    const counts = await syncTotals(wallet);
     const fresh = await findUser(wallet);
-    return publicProfile(fresh ?? row);
+    const shown = publicProfile(fresh ?? row);
+    // Same as profile(): the reply uses the counts just made,
+    // not a re-read that may lag the PATCH.
+    shown.total_bets = counts.totalBets;
+    shown.total_volume_usdc = counts.totalVolume;
+    shown.total_wins = counts.totalWins;
+    shown.total_losses = counts.totalLosses;
+    shown.total_cashed_out = counts.totalCashedOut;
+    shown.total_won_usdc = counts.totalWonUsdc;
+    return shown;
   }
   // First sign-up. A referral code is only accepted here, never
   // on a later sign-in, and never from a share code copy.
@@ -443,7 +466,15 @@ async function profile(wallet: string): Promise<any> {
   const counts = await syncTotals(wallet);
   const fresh = await findUser(wallet);
   const shown = publicProfile(fresh ?? existing);
+  // The reply uses the counts just made, not the stored row:
+  // the PATCH above writes them back, but a re-read that lags
+  // or fails must never show stale totals for this request.
+  shown.total_bets = counts.totalBets;
+  shown.total_volume_usdc = counts.totalVolume;
+  shown.total_wins = counts.totalWins;
+  shown.total_losses = counts.totalLosses;
   shown.total_cashed_out = counts.totalCashedOut;
+  shown.total_won_usdc = counts.totalWonUsdc;
   return shown;
 }
 

@@ -8,6 +8,7 @@ import {
   HOUSE_LAST_MIN_SECS,
   HOUSE_MAX_BET_LAST_MIN_USDC,
   HOUSE_MAX_BET_USDC,
+  HOUSE_MAX_PAYOUT_USDC,
   MODE_HOUSE,
   baseUnitsToUsdc,
   cashOutIx,
@@ -39,7 +40,7 @@ import {
   roundThresholdUsd,
 } from './lib/recurring';
 import { fetchLiveSolPrice, type LivePrice } from './lib/pyth';
-import { cashOutFor, formatOdds, houseOdds, payoutFor } from './lib/houseOdds';
+import { cappedPayoutFor, cashOutFor, formatOdds, houseOdds, isPayoutCapped, payoutFor } from './lib/houseOdds';
 import {
   MULTI_MAX_LEGS,
   MULTI_MAX_PAYOUT_USDC,
@@ -1318,6 +1319,37 @@ export default function App() {
     }
   }
 
+  // Plain language for a failed transaction, instead of the wallet's
+  // generic "simulation failed". Program error codes, program/src/errors.rs:
+  // 21 was the old 20 USDC liability cap, removed 4 Dec 2026, kept here
+  // so an old cached build still gets a plain message. 22 is the pool
+  // not covering the capped payout, 24 is over the max bet.
+  function plainTxError(err: unknown): string {
+    const text = err instanceof Error ? `${err.message} ${err.name}` : String(err);
+    if (/0x15|Custom: 21|HouseLiabilityExceeded/i.test(text)) {
+      return 'That bet would pay more than the house allows on that market. Try a smaller stake, a different pick, or a longer market.';
+    }
+    if (/0x16|Custom: 22|PoolInsufficient/i.test(text)) {
+      return 'The house pool does not have enough to pay that win right now. Try a smaller stake.';
+    }
+    if (/0x18|Custom: 24|MaxBetExceeded/i.test(text)) {
+      return 'That is over the max bet right now. Lower the amount and try again.';
+    }
+    if (/0x02|Custom: 2|MarketNotOpen/i.test(text)) {
+      return 'That market is closed now. Pick another time.';
+    }
+    if (/0x05|Custom: 5|AlreadyClaimed/i.test(text)) {
+      return 'That bet was already claimed.';
+    }
+    if (/insufficient funds|insufficient lamports/i.test(text)) {
+      return 'Not enough USDC in your wallet for that stake. Lower the amount and try again.';
+    }
+    if (/simulation failed/i.test(text)) {
+      return 'That bet could not be placed, the chain refused it. Try a smaller stake or a different pick.';
+    }
+    return '';
+  }
+
   async function run(
     label: string,
     build: () => Promise<Transaction>,
@@ -1358,8 +1390,9 @@ export default function App() {
       await loadMyBets();
       await loadMyMultis();
       await refreshProfile();
-    } catch {
-      setNotice(`${label} failed, try again.`);
+    } catch (err) {
+      const plain = plainTxError(err);
+      setNotice(plain ? `${label} failed. ${plain}` : `${label} failed, try again.`);
     } finally {
       setBusy('');
     }
@@ -1482,6 +1515,13 @@ export default function App() {
       ? HOUSE_MAX_BET_LAST_MIN_USDC
       : HOUSE_MAX_BET_USDC;
   const overHouseMaxBet = isHouse && betAmountNum > houseMaxBet;
+  // Single house bet payout, capped at 100 USDC, the only safety.
+  // The raw payout is shown too when the cap binds, so the bettor
+  // knows the win is capped, not that the odds changed.
+  const singleOdds = house !== null ? (betSide === SIDE_YES ? house.yesOdds : house.noOdds) : null;
+  const singleRawPayout = singleOdds !== null ? payoutFor(betAmountNum, singleOdds) : 0;
+  const singleCappedPayout = singleOdds !== null ? cappedPayoutFor(betAmountNum, singleOdds) : 0;
+  const singleCapped = singleOdds !== null && isPayoutCapped(betAmountNum, singleOdds);
   const canResolve =
     market !== null &&
     market.status === 0 &&
@@ -1724,7 +1764,7 @@ export default function App() {
               <p>No one bet on the winning side, so everyone gets a full refund.</p>
             )}
             {position && (
-              <p>Your bet: {position.side === SIDE_YES ? 'Yes' : 'No'} {baseUnitsToUsdc(position.amountYes + position.amountNo)} USDC{isHouse && lockedOdds !== null ? ` at ${formatOdds(lockedOdds)}, pays ${payoutFor(positionStakeUsdc, lockedOdds).toFixed(2)} USDC if ${position.side === SIDE_YES ? 'Yes' : 'No'} wins` : ''}{position.claimed ? ' · Claimed' : ''}</p>
+              <p>Your bet: {position.side === SIDE_YES ? 'Yes' : 'No'} {baseUnitsToUsdc(position.amountYes + position.amountNo)} USDC{isHouse && lockedOdds !== null ? ` at ${formatOdds(lockedOdds)}, pays ${cappedPayoutFor(positionStakeUsdc, lockedOdds).toFixed(2)} USDC if ${position.side === SIDE_YES ? 'Yes' : 'No'} wins${isPayoutCapped(positionStakeUsdc, lockedOdds) ? ` (payout capped at ${HOUSE_MAX_PAYOUT_USDC} USDC)` : ''}` : ''}{position.claimed ? ' · Claimed' : ''}</p>
             )}
             {position && (
               <div>
@@ -1767,10 +1807,14 @@ export default function App() {
               </div>
               {betAmountNum > 0 && (
                 <p>
-                  {betAmountNum} USDC on {betSide === SIDE_YES ? 'Yes' : 'No'} at {formatOdds(betSide === SIDE_YES ? house.yesOdds : house.noOdds)} pays {payoutFor(betAmountNum, betSide === SIDE_YES ? house.yesOdds : house.noOdds).toFixed(2)} USDC if {betSide === SIDE_YES ? 'Yes' : 'No'} wins.
+                  {betAmountNum} USDC on {betSide === SIDE_YES ? 'Yes' : 'No'} at {formatOdds(betSide === SIDE_YES ? house.yesOdds : house.noOdds)} pays {singleCappedPayout.toFixed(2)} USDC if {betSide === SIDE_YES ? 'Yes' : 'No'} wins.
+                  {singleCapped && (
+                    <> Payout capped at {HOUSE_MAX_PAYOUT_USDC} USDC (raw payout {singleRawPayout.toFixed(2)} USDC).</>
+                  )}
                 </p>
               )}
-              <p>Your odds are set when you bet. Winners are paid their stake times the odds they bet at.</p>
+              <p>Your odds are set when you bet. Winners are paid their stake times the odds they bet at, capped at {HOUSE_MAX_PAYOUT_USDC} USDC per bet, no matter the stake and the odds.</p>
+              <p>Odds shown here use the live {livePrice ? livePrice.source : 'price'} price. The program locks odds from the Pyth price at bet time, so the locked odds can differ from these preview odds.</p>
             </div>
           )}
           {isHouse && (
@@ -1832,7 +1876,7 @@ export default function App() {
             )}
             <p>You could win {slipPayout.toFixed(2)} USDC if all picks win.</p>
             {slipCapped && (
-              <p>Your payout is capped at {MULTI_MAX_PAYOUT_USDC} USDC. Lower your stake or remove a pick to use your full odds.</p>
+              <p>Payout capped at {MULTI_MAX_PAYOUT_USDC} USDC (raw payout {(multiStakeNum * slipCombined).toFixed(2)} USDC at {formatOdds(slipCombined)} total odds). You still win {slipPayout.toFixed(2)} USDC if all picks win.</p>
             )}
             {!slipCapped && multiStakeNum > 0 && (
               <p>The cap starts to bind above {slipMaxStake.toFixed(2)} USDC stake for these picks.</p>
@@ -1843,7 +1887,7 @@ export default function App() {
               </button>
             ) : (
               <div>
-                <p>Place this slip? {displaySlipLegs.length} picks · Total odds {formatOdds(slipCombined)} · Stake {multiStakeNum.toFixed(2)} USDC · You could win {slipPayout.toFixed(2)} USDC if all picks win. All picks must win, one loss ends the slip.</p>
+                <p>Place this slip? {displaySlipLegs.length} picks · Total odds {formatOdds(slipCombined)} · Stake {multiStakeNum.toFixed(2)} USDC · You could win {slipPayout.toFixed(2)} USDC if all picks win{slipCapped ? ` (payout capped at ${MULTI_MAX_PAYOUT_USDC} USDC)` : ''}. All picks must win, one loss ends the slip.</p>
                 <button
                   className="btn green"
                   disabled={!canPlaceMulti}
@@ -1960,9 +2004,11 @@ export default function App() {
             const prevNoWinner = prev.mode !== MODE_HOUSE && prev.status === 1 &&
               ((prev.winningSide === SIDE_YES && prev.totalYes === 0n) ||
                 (prev.winningSide === SIDE_NO && prev.totalNo === 0n));
+            // House payout is capped at 100 USDC, the only safety.
+            // Parimutuel winners split the pot, no cap there.
             const prevPayout = row.payout_usdc !== null
-              ? row.payout_usdc
-              : prevWon && prevOdds !== null ? payoutFor(prevStake, prevOdds) : null;
+              ? (prev.mode === MODE_HOUSE ? Math.min(row.payout_usdc, HOUSE_MAX_PAYOUT_USDC) : row.payout_usdc)
+              : prevWon && prevOdds !== null ? (prev.mode === MODE_HOUSE ? cappedPayoutFor(prevStake, prevOdds) : payoutFor(prevStake, prevOdds)) : null;
             const prevCanSettle = prev.status === 0 && nowSecs >= Number(prev.closeTs) &&
               nowSecs <= Number(prev.closeTs) + RESOLVE_WINDOW;
             // Claim only pays a winner, or a refund when no one bet

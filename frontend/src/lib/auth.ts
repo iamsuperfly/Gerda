@@ -35,6 +35,10 @@ export interface Profile {
   // Cashed out bets, counted separately, never as a win and
   // never as a loss.
   total_cashed_out: number;
+  // USDC won: the payout on won and claimed bets only, from
+  // Supabase, counted fresh on every profile read. A cashed out
+  // bet adds nothing here, its cash out amount is not a win.
+  total_won_usdc: number;
   referral_code: string | null;
   referred_by: string | null;
 }
