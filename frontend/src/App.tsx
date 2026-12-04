@@ -56,6 +56,25 @@ import {
   type BetInput,
   type BetRow,
 } from './lib/mybets';
+import {
+  copyShare,
+  createShare,
+  listMyShares,
+  resolveShare,
+  type ShareRow,
+} from './lib/share';
+
+// A market id is a series base plus an epoch count: 1000000 is
+// 30m, 2000000 is 1h, 3000000 is 4h, 4000000 is 1d, parimutuel,
+// and 5000000 to 8000000 are the same four series, house mode.
+// A shared bet only carries its market id, so this finds which
+// series its market belongs to, so Copy this bet can switch the
+// bet card to that series.
+function seriesIndexForMarketId(marketId: number): number {
+  const base = Math.floor(marketId / 1000000) * 1000000;
+  const idx = base >= 5000000 ? (base - 5000000) / 1000000 : (base - 1000000) / 1000000;
+  return Math.min(3, Math.max(0, idx));
+}
 
 const STATUS_LABEL = ['Open', 'Resolved', 'Cancelled'];
 const RESOLVE_WINDOW = 600;
@@ -96,6 +115,24 @@ export default function App() {
   >([]);
   const myBetsInFlight = useRef(false);
   const authRef = useRef<BetAuth | null>(null);
+  // Share codes. A link looks like /bet/ABC123. The code is read
+  // from the address, the shared bet is loaded from /api/share
+  // with no sign in, and Copy this bet fills the bet card with
+  // the same side and stake, at the current odds. There is no
+  // referral here: a share code only copies a bet, referred_by
+  // is a per-user code given at sign-up, in a later step.
+  const sharedCode = useMemo(() => {
+    if (typeof window === 'undefined') return null;
+    const m = window.location.pathname.match(/^\/bet\/([A-Za-z0-9]{6,10})\/?$/);
+    return m ? m[1].toUpperCase() : null;
+  }, []);
+  const [sharedBet, setSharedBet] = useState<ShareRow | null>(null);
+  const [sharedBetMissing, setSharedBetMissing] = useState(false);
+  const [sharedMarket, setSharedMarket] = useState<ReturnType<typeof decodeMarket> | null>(null);
+  const [copiedShared, setCopiedShared] = useState(false);
+  const [shareForCurrent, setShareForCurrent] = useState<ShareRow | null>(null);
+  const [shareByMarket, setShareByMarket] = useState<Record<string, ShareRow>>({});
+  const [shareBusy, setShareBusy] = useState(false);
   const [cashOutConfirm, setCashOutConfirm] = useState(false);
   const [betSide, setBetSide] = useState<number>(SIDE_YES);
   const [betAmount, setBetAmount] = useState('5');
@@ -495,6 +532,37 @@ export default function App() {
     return () => clearInterval(t);
   }, [loadMyBets]);
 
+  // Load a shared bet from the link, /bet/<code>. No sign in is
+  // needed to open one. The saved bet is shown even if the
+  // market read fails, the live market is added when it loads.
+  useEffect(() => {
+    if (!sharedCode) return;
+    let stop = false;
+    resolveShare(sharedCode)
+      .then(async (shared) => {
+        if (stop) return;
+        if (!shared) {
+          setSharedBetMissing(true);
+          return;
+        }
+        setSharedBet(shared);
+        try {
+          const conn = makeConnection();
+          const addr = new PublicKey(shared.market_address);
+          const info = await fetchAccountInfoWithRetry(conn, addr, 1);
+          if (!stop && info) setSharedMarket(decodeMarket(addr, info.data));
+        } catch {
+          // Keep the saved bet, the page shows it anyway.
+        }
+      })
+      .catch(() => {
+        if (!stop) setSharedBetMissing(true);
+      });
+    return () => {
+      stop = true;
+    };
+  }, [sharedCode]);
+
   // Save a bet that just landed, so My bets can show it from
   // Supabase next time, with no chain scan. The odds are read
   // back from the position the program wrote, not from the
@@ -523,6 +591,100 @@ export default function App() {
     } catch {
       // Saving the bet is best effort. The bet is on chain, and
       // the backfill will save it on the next load if this fails.
+    }
+  }
+
+  // Make a share code for the bet on the current market. The
+  // server checks the position on chain first, so a code cannot
+  // be made for a bet that never landed. One code per wallet and
+  // market, making one twice returns the first code.
+  async function shareCurrentBet(): Promise<void> {
+    if (!publicKey || !market || !position) {
+      setNotice('Connect a wallet first.');
+      return;
+    }
+    const auth = await getAuth();
+    if (!auth) {
+      setNotice('Connect a wallet first.');
+      return;
+    }
+    setShareBusy(true);
+    try {
+      const [posAddr] = positionPda(market.address, publicKey);
+      const bet: BetInput = {
+        market_address: market.address.toBase58(),
+        market_id: Number(marketId),
+        series: series.label,
+        mode: market.mode,
+        side: position.side,
+        stake_usdc: positionStakeUsdc,
+        locked_odds_milli: position.lockedOddsMilli > 0 ? position.lockedOddsMilli : null,
+        threshold_usd: Number(market.thresholdMicroUsd) / 1000000,
+        close_ts: Number(market.closeTs),
+      };
+      const shared = await createShare(auth, bet, undefined, posAddr.toBase58());
+      if (shared) setShareForCurrent(shared);
+      else setNotice('Could not make a share link, try again.');
+    } finally {
+      setShareBusy(false);
+    }
+  }
+
+  // Make a share code for one of My bets. An existing code for
+  // that market is reused, so the same bet never gets two codes.
+  async function shareMyBet(row: BetRow): Promise<void> {
+    if (!publicKey) return;
+    const auth = await getAuth();
+    if (!auth) return;
+    setShareBusy(true);
+    try {
+      const existing = await listMyShares(auth);
+      const found = existing?.find((s) => s.market_address === row.market_address);
+      if (found) {
+        setShareByMarket((prev) => ({ ...prev, [row.market_address]: found }));
+        return;
+      }
+      const [posAddr] = positionPda(new PublicKey(row.market_address), publicKey);
+      const bet: BetInput = {
+        market_address: row.market_address,
+        market_id: row.market_id,
+        series: row.series,
+        mode: row.mode,
+        side: row.side,
+        stake_usdc: row.stake_usdc,
+        locked_odds_milli: row.locked_odds_milli,
+        threshold_usd: row.threshold_usd,
+        close_ts: row.close_ts,
+      };
+      const shared = await createShare(auth, bet, undefined, posAddr.toBase58());
+      if (shared) setShareByMarket((prev) => ({ ...prev, [row.market_address]: shared }));
+      else setNotice('Could not make a share link, try again.');
+    } finally {
+      setShareBusy(false);
+    }
+  }
+
+  // Copy a shared bet into the bet card: same side, same stake,
+  // and the bet card switched to the shared bet's series, so the
+  // copy lands on the same market. The odds are the current odds,
+  // not the odds the sharer got, and the page says so when they
+  // have moved. The copy is counted on the server.
+  async function copySharedBet(): Promise<void> {
+    if (!sharedBet) return;
+    await copyShare(sharedBet.code);
+    setCopiedShared(true);
+    setBetSide(sharedBet.side);
+    setBetAmount(String(sharedBet.stake_usdc));
+    setDuration(seriesIndexForMarketId(sharedBet.market_id));
+    document.getElementById('bet')?.scrollIntoView({ behavior: 'smooth' });
+  }
+
+  async function copyLink(link: string): Promise<void> {
+    try {
+      await navigator.clipboard.writeText(link);
+      setNotice('Link copied.');
+    } catch {
+      setNotice(`Copy this link: ${link}`);
     }
   }
 
@@ -731,6 +893,60 @@ export default function App() {
 
       <div className="tape" aria-hidden="true"><span>{tapeText}{tapeText}</span></div>
 
+      {sharedBetMissing && (
+        <section className="card" id="shared">
+          <h2>Shared bet</h2>
+          <p>This shared bet could not be found. Check the link and try again.</p>
+        </section>
+      )}
+
+      {sharedBet && (() => {
+        const sharedSeries = SERIES[seriesIndexForMarketId(sharedBet.market_id)];
+        const sharedExpired = sharedBet.expired ?? nowSecs >= sharedBet.close_ts;
+        const sharedResolved = sharedBet.market_status === 1 || sharedMarket?.status === 1;
+        const sharedWinningSide = sharedBet.winning_side ?? sharedMarket?.winningSide ?? null;
+        const sharedResolvedPrice = sharedBet.resolved_price_usd ?? (sharedMarket ? Number(sharedMarket.resolvedPriceMicroUsd) / 1000000 : null);
+        const sharedIsCurrentMarket = market !== null && market.address.toBase58() === sharedBet.market_address;
+        const sharedCurrentOdds = sharedIsCurrentMarket && house !== null
+          ? sharedBet.side === SIDE_YES ? house.yesOdds : house.noOdds
+          : null;
+        const sharedOddsMoved = sharedBet.locked_odds_milli !== null && sharedBet.locked_odds_milli !== undefined &&
+          sharedCurrentOdds !== null && Math.abs(sharedCurrentOdds - sharedBet.locked_odds_milli / 1000) >= 0.01;
+        return (
+          <section className="card" id="shared">
+            <h2>Shared bet</h2>
+            <h3 style={{ marginBottom: 4 }}>Will SOL close above ${sharedBet.threshold_usd.toFixed(2)} in {sharedSeries.label}?</h3>
+            <p>{sharedBet.side === SIDE_YES ? 'Yes' : 'No'} {sharedBet.stake_usdc.toFixed(2)} USDC{sharedBet.locked_odds_milli !== null && sharedBet.locked_odds_milli !== undefined ? ` at ${formatOdds(sharedBet.locked_odds_milli / 1000)}` : ''} · Threshold: ${sharedBet.threshold_usd.toFixed(2)} · Closes: {new Date(sharedBet.close_ts * 1000).toLocaleString()}</p>
+            {!sharedExpired && !sharedResolved && (
+              <p>Time left: {formatTimeLeft(sharedBet.close_ts - nowSecs)} · Shared {sharedBet.copied_count} {sharedBet.copied_count === 1 ? 'time' : 'times'}.</p>
+            )}
+            {sharedResolved && sharedWinningSide !== null && (
+              <p>Result: {sharedWinningSide === SIDE_YES ? 'Yes' : 'No'} won{sharedResolvedPrice !== null ? ` at $${sharedResolvedPrice.toFixed(2)}` : ''}. {sharedWinningSide === sharedBet.side ? 'This shared bet won.' : 'This shared bet lost.'}</p>
+            )}
+            {sharedExpired && !sharedResolved && (
+              <p>This market has closed. The result will show here once it settles.</p>
+            )}
+            {!sharedExpired && !sharedResolved && (
+              <div>
+                <button className="btn green" disabled={!!busy} onClick={copySharedBet}>
+                  Copy this bet
+                </button>
+                <p>Copy this bet fills in the same side and stake, {sharedBet.stake_usdc.toFixed(2)} USDC on {sharedBet.side === SIDE_YES ? 'Yes' : 'No'}, at the current odds.</p>
+                {sharedOddsMoved && sharedCurrentOdds !== null && sharedBet.locked_odds_milli !== null && (
+                  <p>The odds have moved since this bet was shared. It was {formatOdds(sharedBet.locked_odds_milli / 1000)}, now it is {formatOdds(sharedCurrentOdds)}.</p>
+                )}
+                {copiedShared && (
+                  <p>Copied. Your bet card is filled in with the same side and stake, at the current odds.</p>
+                )}
+                {!publicKey && (
+                  <p>Connect a wallet to place this bet.</p>
+                )}
+              </div>
+            )}
+          </section>
+        );
+      })()}
+
       <div className="desktop-grid">
       <div className="col-main">
       <section className="card" id="pick">
@@ -798,6 +1014,16 @@ export default function App() {
             )}
             {position && (
               <p>Your bet: {position.side === SIDE_YES ? 'Yes' : 'No'} {baseUnitsToUsdc(position.amountYes + position.amountNo)} USDC{isHouse && lockedOdds !== null ? ` at ${formatOdds(lockedOdds)}, pays ${payoutFor(positionStakeUsdc, lockedOdds).toFixed(2)} USDC if ${position.side === SIDE_YES ? 'Yes' : 'No'} wins` : ''}{position.claimed ? ' · Claimed' : ''}</p>
+            )}
+            {position && (
+              <div>
+                <button className="btn" disabled={!publicKey || !!shareBusy} onClick={shareCurrentBet}>
+                  {shareBusy ? 'Working' : 'Share this bet'}
+                </button>
+                {shareForCurrent && shareForCurrent.market_address === market.address.toBase58() && (
+                  <p>Share link: {shareForCurrent.link} <button className="btn" type="button" onClick={() => copyLink(shareForCurrent.link)}>Copy link</button></p>
+                )}
+              </div>
             )}
           </div>
         )}
@@ -934,7 +1160,11 @@ export default function App() {
                   <p>Result: waiting to settle.</p>
                 )}
                 <button className="btn" disabled={!publicKey || !!busy || !prevCanSettle} onClick={() => resolveMarket(prev)}>Settle</button>{' '}
-                <button className="btn green" disabled={!publicKey || !!busy || !prevCanClaim} onClick={() => { if (!prevCanClaim) return; run('Claim', async () => { return new Transaction().add(await claimIx(publicKey!, prev.address, prev.mode)); }, prev); }}>{prevIsRefund ? 'Claim refund' : 'Claim winnings'}</button>
+                <button className="btn green" disabled={!publicKey || !!busy || !prevCanClaim} onClick={() => { if (!prevCanClaim) return; run('Claim', async () => { return new Transaction().add(await claimIx(publicKey!, prev.address, prev.mode)); }, prev); }}>{prevIsRefund ? 'Claim refund' : 'Claim winnings'}</button>{' '}
+                <button className="btn" disabled={!publicKey || !!shareBusy} onClick={() => shareMyBet(row)}>Share</button>
+                {shareByMarket[row.market_address] && (
+                  <p>Share link: {shareByMarket[row.market_address].link} <button className="btn" type="button" onClick={() => copyLink(shareByMarket[row.market_address].link)}>Copy link</button></p>
+                )}
               </div>
             );
           })}
