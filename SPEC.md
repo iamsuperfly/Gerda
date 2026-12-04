@@ -65,7 +65,7 @@ on 4 Dec 2026. Anything not verified is marked as such.
 | 1 | PlaceBet | bettor (signer) | Bets devnet USDC on Yes (1) or No (2). Creates the position PDA on first bet. Fails after close or if the market is not open. |
 | 2 | Resolve | anyone (signer) | Reads the Pyth price update account, checks owner/feed/verification/confidence/freshness/settlement window, sets the winning side from price vs threshold. |
 | 3 | CancelStale | anyone (signer) | After the 7-day grace period, cancels an unresolved market. Bettors claim refunds. |
-| 4 | Claim | bettor (signer) | Resolved: winners split the pot parimutuel, in proportion to stake; losers get 0. Cancelled: full stake refund. Marks the position claimed first, then pays. |
+| 4 | Claim | bettor (signer) | Resolved: winners split the pot parimutuel, in proportion to stake; losers get 0. If nobody bet on the winning side, every bettor gets a full stake refund instead, so the pot can never get stuck in the vault. Cancelled: full stake refund. Marks the position claimed first, then pays. |
 
 ### Account order
 
@@ -135,7 +135,10 @@ Total: 90. Only one of amount_yes / amount_no is non-zero.
 Parimutuel: winner's share = `stake * pot / total_winning_side`,
 integer division. A few base units of dust can remain in the vault after
 everyone claims; that is by design, not a bug. Losers claim 0 (their
-position is still marked claimed so it cannot be replayed).
+position is still marked claimed so it cannot be replayed). If nobody bet
+on the winning side, every bettor claims a full refund of their stake
+instead, so the pot can never get stuck in the vault with nobody to pay
+it to.
 
 ## Error codes (21, codes 0-20)
 

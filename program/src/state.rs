@@ -23,8 +23,11 @@ pub const POSITION_SEED: &[u8] = b"position";
 
 /// Borsh size of a Market account. See the field table in SPEC.md.
 pub const MARKET_LEN: usize = 343;
-/// Borsh size of a Position account.
-pub const POSITION_LEN: usize = 90;
+/// Borsh size of a Position account, house mode (94 bytes, locked odds).
+/// Old parimutuel positions are 90 bytes and have no locked odds.
+pub const POSITION_LEN: usize = 94;
+/// Borsh size of a parimutuel Position account, before house mode.
+pub const POSITION_LEN_V1: usize = 90;
 
 /// Question text is stored fixed-size, UTF-8, zero padded.
 pub const MAX_QUESTION_LEN: usize = 160;
@@ -85,6 +88,29 @@ pub const DEFAULT_THRESHOLD_MICRO_USD: u64 = 70_000_000;
 pub const STATUS_OPEN: u8 = 0;
 pub const STATUS_RESOLVED: u8 = 1;
 pub const STATUS_CANCELLED: u8 = 2;
+
+/// Market mode, stored in reserved[8]. 0 parimutuel, 1 house odds.
+pub const MODE_PARIMUTUEL: u8 = 0;
+pub const MODE_HOUSE: u8 = 1;
+
+/// House odds limits, revised 4 Dec 2026 for max bet 10 USDC.
+/// Pool 100 USDC. A 10 USDC bet at 50.00x pays 500 USDC gross, so
+/// the liability cap, not the odds cap, is what binds.
+pub const HOUSE_MAX_BET_BASE: u64 = 10_000_000; // 10 USDC
+pub const HOUSE_MAX_BET_LAST_MIN_BASE: u64 = 1_000_000; // 1 USDC, last 60s
+pub const HOUSE_LAST_MIN_SECS: i64 = 60;
+pub const HOUSE_MAX_NET_LIABILITY_BASE: u64 = 20_000_000; // 20 USDC per market
+pub const HOUSE_MAX_TOTAL_STAKES_BASE: u64 = 100_000_000; // 100 USDC per market
+pub const HOUSE_POOL_TARGET_BASE: u64 = 100_000_000; // 100 USDC
+pub const HOUSE_MIN_ODDS_MILLI: u32 = 1010; // 1.01x
+pub const HOUSE_MAX_ODDS_MILLI: u32 = 50_000; // 50.00x
+pub const HOUSE_OVERROUND_BPS: u64 = 10500; // 1.05x, 5 percent margin
+pub const HOUSE_SIGMA_HOURLY_BPS: u64 = 150; // 1.5 percent per hour, x10000
+pub const HOUSE_FLOW_WEIGHT_BPS: u64 = 1500; // 0.15, x10000
+pub const HOUSE_CASHOUT_FEE_BPS: u64 = 500; // 5 percent house cut on cash out
+
+/// HousePool PDA seed.
+pub const HOUSE_SEED: &[u8] = b"house";
 
 /// Bet side.
 pub const SIDE_YES: u8 = 1;
@@ -186,13 +212,63 @@ impl Market {
             _ => 0,
         }
     }
+
+    /// Market mode, reserved[8]: 0 parimutuel, 1 house odds.
+    pub fn mode(&self) -> u8 {
+        self.reserved[8]
+    }
+
+    pub fn set_mode(&mut self, mode: u8) {
+        self.reserved[8] = mode;
+    }
+
+    /// Gross payout owed if Yes wins, reserved[9..17], house mode only.
+    pub fn yes_liability(&self) -> u64 {
+        u64::from_le_bytes(self.reserved[9..17].try_into().unwrap())
+    }
+
+    pub fn set_yes_liability(&mut self, v: u64) {
+        self.reserved[9..17].copy_from_slice(&v.to_le_bytes());
+    }
+
+    /// Gross payout owed if No wins, reserved[17..25], house mode only.
+    pub fn no_liability(&self) -> u64 {
+        u64::from_le_bytes(self.reserved[17..25].try_into().unwrap())
+    }
+
+    pub fn set_no_liability(&mut self, v: u64) {
+        self.reserved[17..25].copy_from_slice(&v.to_le_bytes());
+    }
+
+    /// Worst case net loss if `side` wins, after adding `amount` stake
+    /// at `odds_milli` on that side. Net loss = gross payout owed on
+    /// the winning side minus all stakes in the market.
+    pub fn net_loss_if_wins(&self, side: u8, amount: u64, odds_milli: u32) -> u64 {
+        let liability = match side {
+            SIDE_YES => self.yes_liability(),
+            SIDE_NO => self.no_liability(),
+            _ => 0,
+        };
+        let new_liability = liability.saturating_add(
+            (amount as u128)
+                .saturating_mul(odds_milli as u128)
+                .saturating_div(1000) as u64,
+        );
+        let pot = self
+            .total_pot()
+            .saturating_add(amount);
+        new_liability.saturating_sub(pot)
+    }
 }
 
-/// Position account, 90 bytes Borsh.
+/// Position account, 94 bytes Borsh, house mode.
 ///
 /// Field sizes: discriminator 8, market 32, bettor 32, side 1, claimed 1,
-/// amount_yes 8, amount_no 8. Total: 90. Only one of amount_yes /
-/// amount_no is non-zero: one position per bettor per market, one side.
+/// amount_yes 8, amount_no 8, locked_odds_milli 4. Total: 94. Only one of
+/// amount_yes / amount_no is non-zero: one position per bettor per market,
+/// one side. locked_odds_milli is the fixed odds locked at bet time,
+/// odds x 1000, for example 2810 for 2.81x. House mode only; old
+/// parimutuel positions are 90 bytes with no locked odds field.
 #[derive(BorshSerialize, BorshDeserialize, Debug, Clone, PartialEq, Eq)]
 pub struct Position {
     pub discriminator: [u8; 8],
@@ -202,6 +278,7 @@ pub struct Position {
     pub claimed: u8,
     pub amount_yes: u64,
     pub amount_no: u64,
+    pub locked_odds_milli: u32,
 }
 
 impl Position {
@@ -216,11 +293,19 @@ impl Position {
             claimed: 0,
             amount_yes: 0,
             amount_no: 0,
+            locked_odds_milli: 0,
         }
     }
 
     pub fn stake(&self) -> u64 {
         self.amount_yes.saturating_add(self.amount_no)
+    }
+
+    /// Gross payout if this position wins, house mode: stake x locked odds.
+    pub fn house_payout(&self) -> u64 {
+        (self.stake() as u128)
+            .saturating_mul(self.locked_odds_milli as u128)
+            .saturating_div(1000) as u64
     }
 
     pub fn is_claimed(&self) -> bool {
@@ -251,12 +336,13 @@ mod tests {
     }
 
     #[test]
-    fn position_borsh_size_is_90() {
+    fn position_borsh_size_is_94() {
         let p = Position::new(Pubkey::new_unique(), Pubkey::new_unique(), SIDE_YES);
         let bytes = borsh::to_vec(&p).unwrap();
-        assert_eq!(bytes.len(), POSITION_LEN, "Position must be 90 bytes");
+        assert_eq!(bytes.len(), POSITION_LEN, "Position must be 94 bytes");
         assert_eq!(p.stake(), 0);
         assert!(!p.is_claimed());
+        assert_eq!(p.locked_odds_milli, 0);
     }
 
     #[test]

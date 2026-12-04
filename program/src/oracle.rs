@@ -128,7 +128,107 @@ pub fn validate_price_update(
     Ok(price)
 }
 
-/// Parimutuel payout: a winner's share of the pot, in proportion to stake.
+/// Standard normal CDF, Abramowitz and Stegun 7.1.26, same formula as
+/// frontend/src/lib/houseOdds.ts, so the program and the frontend agree
+/// on odds to within 0.02.
+pub fn norm_cdf(z: f64) -> f64 {
+    let sign = if z < 0.0 { -1.0 } else { 1.0 };
+    let x = z.abs() / std::f64::consts::SQRT_2;
+    let t = 1.0 / (1.0 + 0.3275911 * x);
+    let erf = 1.0
+        - (((((1.061405429 * t - 1.453152027) * t + 1.421413741) * t - 0.284496736)
+            * t
+            + 0.254829592)
+            * t
+            * (-x * x).exp());
+    0.5 * (1.0 + sign * erf)
+}
+
+/// House odds for one side, in milli odds (odds x 1000, 2810 = 2.81x).
+/// Same formula as HOUSE_ODDS_DESIGN.md section 2 and houseOdds.ts:
+/// lognormal base probability from price distance and time left,
+/// money flow adjustment, 5 percent overround, clamped 1.01 to 50.00.
+pub fn house_odds_milli(
+    price_micro_usd: i64,
+    threshold_micro_usd: u64,
+    time_left_secs: i64,
+    total_yes: u64,
+    total_no: u64,
+    side: u8,
+) -> Result<u32, PredictionMarketError> {
+    if price_micro_usd <= 0 || threshold_micro_usd == 0 {
+        return Err(PredictionMarketError::OraclePriceNonPositive);
+    }
+    let tau = (time_left_secs.max(30) as f64).max(30.0);
+    let sigma = 0.015 * (tau / 3600.0).sqrt();
+    let z = ((price_micro_usd as f64) / (threshold_micro_usd as f64)).ln() / sigma;
+    let mut p_yes = norm_cdf(z);
+    let pot = total_yes.saturating_add(total_no);
+    if pot > 0 {
+        let imbalance =
+            (total_yes as f64 - total_no as f64) / (pot as f64);
+        p_yes = (p_yes + 0.15 * imbalance).clamp(0.01, 0.99);
+    }
+    let p = if side == crate::state::SIDE_YES {
+        p_yes
+    } else {
+        1.0 - p_yes
+    };
+    let odds = (1.0 / p / 1.05).clamp(1.01, 50.0);
+    Ok((odds * 1000.0).round() as u32)
+}
+
+/// House claim payout: resolved, winner gets stake x locked odds from
+/// the pool, loser gets 0. Cancelled: full stake refund from the pool.
+/// In house mode a market with no bets on the winning side is a house
+/// profit, not a stuck pot: the house simply pays nobody and keeps
+/// every stake already in the pool.
+pub fn house_claim_payout(
+    status: u8,
+    position_side: u8,
+    winning_side: u8,
+    stake: u64,
+    locked_odds_milli: u32,
+) -> Result<u64, PredictionMarketError> {
+    match status {
+        crate::state::STATUS_CANCELLED => Ok(stake),
+        crate::state::STATUS_RESOLVED => {
+            if position_side == winning_side {
+                Ok((stake as u128)
+                    .saturating_mul(locked_odds_milli as u128)
+                    .saturating_div(1000) as u64)
+            } else {
+                Ok(0)
+            }
+        }
+        _ => Err(PredictionMarketError::NotResolved),
+    }
+}
+
+/// Cash out, early withdraw, SportyBet style: the house buys your bet
+/// back before close, at the current odds, with a 5 percent house cut.
+/// cashout = stake x locked_odds / current_odds x 0.95, capped at the
+/// full locked payout, floor 0. If the price moved your way, current
+/// odds are shorter, so you get back more than your stake. If it moved
+/// against you, current odds are longer, so you get back less.
+pub fn cashout_payout(
+    stake: u64,
+    locked_odds_milli: u32,
+    current_odds_milli: u32,
+) -> Result<u64, PredictionMarketError> {
+    if current_odds_milli == 0 || locked_odds_milli == 0 {
+        return Err(PredictionMarketError::ArithmeticOverflow);
+    }
+    let full = (stake as u128)
+        .saturating_mul(locked_odds_milli as u128)
+        .saturating_div(1000);
+    let value = (stake as u128)
+        .saturating_mul(locked_odds_milli as u128)
+        .saturating_div(current_odds_milli as u128)
+        .saturating_mul(9500)
+        .saturating_div(10000);
+    Ok(std::cmp::min(value, full) as u64)
+}
 /// `amount` is the winner's stake on the winning side, `total_winning` the
 /// total staked on the winning side, `pot` the whole pot. Integer division:
 /// a few base units of dust can remain in the vault, by design.
@@ -145,6 +245,34 @@ pub fn parimutuel_share(
         .and_then(|v| v.checked_div(total_winning as u128))
         .ok_or(PredictionMarketError::ArithmeticOverflow)?;
     u64::try_from(share).map_err(|_| PredictionMarketError::ArithmeticOverflow)
+}
+
+/// Claim payout for one position, in USDC base units.
+/// Resolved with no bets on the winning side: full refund of stake, so the
+/// pot can never get stuck in the vault with nobody to pay it to.
+/// Resolved with winners: winners split the pot parimutuel, losers get 0.
+/// Cancelled: full stake refund. Anything else is NotResolved.
+pub fn claim_payout(
+    status: u8,
+    position_side: u8,
+    winning_side: u8,
+    stake: u64,
+    total_winning: u64,
+    pot: u64,
+) -> Result<u64, PredictionMarketError> {
+    match status {
+        crate::state::STATUS_CANCELLED => Ok(stake),
+        crate::state::STATUS_RESOLVED => {
+            if total_winning == 0 {
+                Ok(stake)
+            } else if position_side == winning_side {
+                parimutuel_share(stake, total_winning, pot)
+            } else {
+                Ok(0)
+            }
+        }
+        _ => Err(PredictionMarketError::NotResolved),
+    }
 }
 
 #[cfg(test)]
@@ -230,6 +358,79 @@ mod tests {
             parimutuel_share(10, 0, 100),
             Err(PredictionMarketError::ArithmeticOverflow)
         );
+    }
+
+    #[test]
+    fn claim_payout_refunds_when_no_winner() {
+        // Resolved, winning side has zero bets: every bettor gets a full refund.
+        assert_eq!(
+            claim_payout(crate::state::STATUS_RESOLVED, crate::state::SIDE_NO, crate::state::SIDE_YES, 5_000_000, 0, 5_000_000).unwrap(),
+            5_000_000
+        );
+        // Resolved with winners: winner splits the pot, loser gets 0.
+        assert_eq!(
+            claim_payout(crate::state::STATUS_RESOLVED, crate::state::SIDE_YES, crate::state::SIDE_YES, 30_000_000, 60_000_000, 100_000_000).unwrap(),
+            50_000_000
+        );
+        assert_eq!(
+            claim_payout(crate::state::STATUS_RESOLVED, crate::state::SIDE_NO, crate::state::SIDE_YES, 40_000_000, 60_000_000, 100_000_000).unwrap(),
+            0
+        );
+        // Cancelled: full stake refund.
+        assert_eq!(
+            claim_payout(crate::state::STATUS_CANCELLED, crate::state::SIDE_NO, 0, 5_000_000, 0, 5_000_000).unwrap(),
+            5_000_000
+        );
+        // Open: not claimable yet.
+        assert_eq!(
+            claim_payout(crate::state::STATUS_OPEN, crate::state::SIDE_YES, 0, 5_000_000, 0, 5_000_000),
+            Err(PredictionMarketError::NotResolved)
+        );
+    }
+
+    #[test]
+    fn house_odds_match_design_vectors() {
+        // Design doc section 7 vectors, odds within 0.02.
+        let yes = |p: i64, t: u64, tau: i64, y: u64, n: u64| {
+            house_odds_milli(p, t, tau, y, n, crate::state::SIDE_YES).unwrap() as f64 / 1000.0
+        };
+        let no = |p: i64, t: u64, tau: i64, y: u64, n: u64| {
+            house_odds_milli(p, t, tau, y, n, crate::state::SIDE_NO).unwrap() as f64 / 1000.0
+        };
+        assert!((yes(65_710_000, 66_000_000, 1800, 0, 0) - 2.81).abs() < 0.02);
+        assert!((no(65_710_000, 66_000_000, 1800, 0, 0) - 1.44).abs() < 0.02);
+        assert!((yes(64_680_000, 66_000_000, 750, 0, 0) - 50.0).abs() < 0.02);
+        assert!((no(64_680_000, 66_000_000, 750, 0, 0) - 1.01).abs() < 0.02);
+        assert!((yes(67_000_000, 66_000_000, 1800, 0, 0) - 1.03).abs() < 0.02);
+        assert!((no(67_000_000, 66_000_000, 1800, 0, 0) - 12.19).abs() < 0.02);
+        assert!((yes(66_000_000, 66_000_000, 1800, 0, 0) - 1.90).abs() < 0.02);
+        assert!((yes(65_710_000, 66_000_000, 1800, 80_000_000, 20_000_000) - 2.22).abs() < 0.02);
+        assert!((no(65_710_000, 66_000_000, 1800, 80_000_000, 20_000_000) - 1.67).abs() < 0.02);
+    }
+
+    #[test]
+    fn house_claim_and_cashout() {
+        // Winner: 5 USDC at 2.81x pays 14.05 USDC from the pool.
+        assert_eq!(
+            house_claim_payout(crate::state::STATUS_RESOLVED, crate::state::SIDE_YES, crate::state::SIDE_YES, 5_000_000, 2810).unwrap(),
+            14_050_000
+        );
+        // Loser: 0. Losing stakes stay in the pool.
+        assert_eq!(
+            house_claim_payout(crate::state::STATUS_RESOLVED, crate::state::SIDE_NO, crate::state::SIDE_YES, 5_000_000, 1440).unwrap(),
+            0
+        );
+        // Cancelled: full refund.
+        assert_eq!(
+            house_claim_payout(crate::state::STATUS_CANCELLED, crate::state::SIDE_YES, 0, 5_000_000, 2810).unwrap(),
+            5_000_000
+        );
+        // Cash out, price moved your way: bet 10 at 2.81, now 1.44, value
+        // 10 x 2.81 / 1.44 x 0.95 = 18.54 USDC, under the 28.10 cap.
+        assert_eq!(cashout_payout(10_000_000, 2810, 1440).unwrap(), 18_538_193);
+        // Cash out, price moved against you: bet 10 at 2.81, now 5.00,
+        // value 10 x 2.81 / 5.00 x 0.95 = 5.34 USDC.
+        assert_eq!(cashout_payout(10_000_000, 2810, 5000).unwrap(), 5_339_000);
     }
 
     #[test]

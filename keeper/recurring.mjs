@@ -22,6 +22,9 @@ import { TOKEN_PROGRAM_ID } from '@solana/spl-token';
 //
 // Id layout, per series:
 //   30m: base 1000000, 1h: base 2000000, 4h: base 3000000, 1d: base 4000000
+//   House mode, mode 1: 30m base 5000000, 1h base 6000000,
+//   4h base 7000000, 1d base 8000000. House series are off until
+//   HOUSE_ENABLED flips after the v2 program redeploy.
 //   id = base + floor(now / duration)
 //   close = (epoch + 1) * duration
 //   question = Will SOL close above $X in 30m / 1h / 4h / 1d?
@@ -49,11 +52,26 @@ const PYTH_FEED_ID_HEX = 'ef0d8b6fda2ceba41da15d4095d1da392a0d2f8ed0c6c7bc0f4cfa
 const SETTLE_WINDOW_SECS = 600;
 
 const SERIES = [
-  { label: '30m', seconds: 1800, baseId: 1000000 },
-  { label: '1h', seconds: 3600, baseId: 2000000 },
-  { label: '4h', seconds: 14400, baseId: 3000000 },
-  { label: '1d', seconds: 86400, baseId: 4000000 },
+  { label: '30m', seconds: 1800, baseId: 1000000, mode: 0 },
+  { label: '1h', seconds: 3600, baseId: 2000000, mode: 0 },
+  { label: '4h', seconds: 14400, baseId: 3000000, mode: 0 },
+  { label: '1d', seconds: 86400, baseId: 4000000, mode: 0 },
 ];
+
+// House mode series, mode 1. Same durations, separate base ids so a
+// market is never mixed mode mid flight, and old parimutuel markets
+// settle parimutuel.
+const HOUSE_SERIES = [
+  { label: '30m', seconds: 1800, baseId: 5000000, mode: 1 },
+  { label: '1h', seconds: 3600, baseId: 6000000, mode: 1 },
+  { label: '4h', seconds: 14400, baseId: 7000000, mode: 1 },
+  { label: '1d', seconds: 86400, baseId: 8000000, mode: 1 },
+];
+
+// Do not create house markets before the program redeploy. The old
+// program would settle them parimutuel and the house odds display
+// would be a lie. Flip to true only after the v2 program is live.
+const HOUSE_ENABLED = false;
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const KEYPAIR_PATH = path.join(__dirname, '..', 'hidden_files', 'deploy-wallet.json');
@@ -113,9 +131,14 @@ function instructionData(discriminant, ...parts) {
   return Buffer.from(concatParts([disc, ...parts]));
 }
 
-function createMarketIx(creator, id, question, thresholdMicroUsd, closeTs) {
+function createMarketIx(creator, id, question, thresholdMicroUsd, closeTs, mode = 0) {
   const [market] = marketPda(creator, id);
   const [vault] = vaultPda(market);
+  // v1 program on chain accepts no trailing mode byte. Only send it for
+  // house mode, after the v2 program is redeployed. Sending it now breaks
+  // every parimutuel market creation with invalid instruction data.
+  const parts = [borshU64(id), borshString(question), borshU64(thresholdMicroUsd), borshI64(closeTs)];
+  if (mode === 1) parts.push(new Uint8Array([mode]));
   return new TransactionInstruction({
     programId: PROGRAM_ID,
     keys: [
@@ -127,7 +150,7 @@ function createMarketIx(creator, id, question, thresholdMicroUsd, closeTs) {
       { pubkey: SystemProgram.programId, isSigner: false, isWritable: false },
       { pubkey: SYSVAR_RENT_PUBKEY, isSigner: false, isWritable: false },
     ],
-    data: instructionData(0, borshU64(id), borshString(question), borshU64(thresholdMicroUsd), borshI64(closeTs)),
+    data: instructionData(0, ...parts),
   });
 }
 
@@ -217,8 +240,12 @@ async function main() {
   }
   const thresholdUsd = Math.max(0.01, Math.round(live.priceUsd * 100) / 100);
   log({ livePriceUsd: live.priceUsd, thresholdUsd, publishTime: live.publishTime });
+  // House markets stay off until HOUSE_ENABLED flips after the v2
+  // program redeploy. Until then only the parimutuel series run.
+  const activeSeries = HOUSE_ENABLED ? [...SERIES, ...HOUSE_SERIES] : SERIES;
+  log({ houseEnabled: HOUSE_ENABLED, series: activeSeries.map((s) => `${s.label}:${s.baseId}:mode${s.mode}`) });
 
-  for (const series of SERIES) {
+  for (const series of activeSeries) {
     const epoch = Math.floor(now / series.seconds);
     const id = series.baseId + epoch;
     const closeTs = (epoch + 1) * series.seconds;
@@ -231,10 +258,10 @@ async function main() {
     } else if (closeTs <= now + 600) {
       log({ series: series.label, id, action: 'skip, less than 10 minutes left in this epoch, next epoch will be created' });
     } else if (dryRun) {
-      log({ series: series.label, id, action: 'would create', question, closeTs });
+      log({ series: series.label, id, mode: series.mode, action: 'would create', question, closeTs });
     } else {
       const tx = new Transaction().add(
-        createMarketIx(keeper.publicKey, id, question, BigInt(Math.round(thresholdUsd * 1000000)), closeTs),
+        createMarketIx(keeper.publicKey, id, question, BigInt(Math.round(thresholdUsd * 1000000)), closeTs, series.mode),
       );
       const sig = await sendAndConfirmHttps(connection, tx, [keeper], 'CreateMarket');
       log({ series: series.label, id, action: 'created', question, closeTs, signature: sig });

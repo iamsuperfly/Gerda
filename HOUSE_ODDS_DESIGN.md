@@ -1,0 +1,697 @@
+# Gerda house odds, v2 design
+
+Status: built, 4 Dec 2026, program implemented and tested, NOT deployed,
+NOT pushed, no funds moved. Max bet is now 10 USDC, revised 4 Dec 2026
+at Superfly's say so, because we are on devnet and the liquidity pool
+is small. Settlement on the live site today is still parimutuel,
+winners split the pot, until the program is redeployed and the keeper
+creates house series markets.
+
+## 1. What changes, in one paragraph
+
+Gerda stops being parimutuel and becomes a bookmaker, SportyBet style.
+Odds are fixed at bet time, locked in, payout = stake x odds, no matter
+who else bets or how big the pot gets. The house is the deploy wallet.
+The house takes the other side of every bet, keeps the losing stakes,
+pays the winning payouts out of its pool, and keeps a 5 percent margin
+(the overround) so that, over many markets, a balanced book pays the
+house even when it loses individual markets.
+
+Parimutuel code is NOT deleted. Every v2 change below is additive, and
+each market carries a mode flag, 0 parimutuel, 1 house, so old markets
+settle the old way and we can revert by flipping the keeper back to
+parimutuel series ids.
+
+## 2. The odds formula
+
+Inputs at bet time, all of which the program can verify on chain:
+
+- P, live SOL price in USD, from the Pyth push feed account.
+- T, market threshold in USD, two decimals, set at market creation.
+- tau, seconds left until close, closeTs minus now.
+- totalYes, totalNo, USDC staked on each side so far, in base units.
+
+### 2.1 Base probability, from price distance and time left
+
+SOL close price is modelled as lognormal around the live price. The
+volatility used is sigma_hour = 0.015, that is 1.5 percent per hour.
+That is a design constant, not a market fact. SOL hourly moves are
+typically about 1 to 2 percent. It must be calibrated from recent
+realised volatility before mainnet, and it is the single most important
+tuning knob in the whole model. If sigma is too small, odds get extreme
+too fast and the house gives away juicy odds it should not. If sigma
+is too big, odds stay near even and the house never offers a price
+anyone wants.
+
+```
+sigma_tau = 0.015 * sqrt(max(tau, 30) / 3600)
+z = ln(P / T) / sigma_tau
+p_yes = Phi(z)
+p_no = 1 - p_yes
+```
+
+Phi is the standard normal CDF. tau is floored at 30 seconds so the
+last half minute does not divide by zero. z is the distance to the
+threshold measured in standard deviations of price movement left.
+
+Worked examples, pot empty, no money flow yet:
+
+| Live P | Threshold T | Time left | p Yes | Fair Yes | Offered Yes | Offered No |
+|---|---|---|---|---|---|---|
+| $65.71 | $66.00 | 30m | 0.339 | 2.95 | 2.81 | 1.44 |
+| $64.68 | $66.00 | 12m 30s | 0.002 | 625 | 50.00 (capped) | 1.01 (floored) |
+| $67.00 | $66.00 | 30m | 0.922 | 1.08 | 1.03 | 12.19 |
+| $66.00 | $66.00 | 30m | 0.500 | 2.00 | 1.90 | 1.90 |
+| $65.71 | $66.00 | 60s | 0.012 | 86 | 50.00 (capped) | 1.01 (floored) |
+
+Read the second row as the SportyBet late match case Superfly
+described. Twelve minutes left, price $64.68, threshold $66.00, the
+price is 2 percent below the line with almost no time to get back.
+Yes is nearly dead, so Yes gets the juicy 50.00 odds, and No is
+shrunk to 1.01. That is the point. The unlikely side pays a lot,
+because it almost never happens, and the likely side pays almost
+nothing, because it almost always happens.
+
+### 2.2 Time decay, why odds explode late
+
+Time decay is already inside sigma_tau. As tau shrinks, sigma_tau
+shrinks with the square root of time left, so the same price distance
+is more standard deviations away, z grows in magnitude, and p_yes
+runs to 0 or 1. That is exactly SportyBet late in a match: with 90
+minutes left a 1 goal lead is not safe, with 2 minutes left it is.
+No separate time decay factor is needed, and none is added, because
+adding one would double count time. The floor at tau = 30 seconds
+stops the last seconds going to infinity, and the odds cap below
+does the rest.
+
+### 2.3 Money flow adjustment, the book balancing
+
+If money piles onto one side, the house shortens that side and
+lengthens the other, to attract money to the other side and balance
+the book. This is the second reason odds move on SportyBet, after
+new information, which in our case is the live price moving.
+
+```
+pot = totalYes + totalNo
+imbalance i = (totalYes - totalNo) / pot, in [-1, 1], 0 when pot is 0
+p_adj_yes = clamp(p_yes + 0.15 * i, 0.01, 0.99)
+p_adj_no = 1 - p_adj_yes
+```
+
+The weight 0.15 is a design parameter, not a law. It is strong enough
+to move odds visibly when a side is 80/20, and weak enough that a
+single 5 USDC bet does not swing the market.
+
+Worked example, same market as row 1 above, p_yes = 0.339, but
+80 USDC is already on Yes and 20 USDC on No, i = 0.6:
+
+```
+p_adj_yes = 0.339 + 0.15 * 0.6 = 0.429
+offered Yes = 2.22 (was 2.81), offered No = 1.67 (was 1.44)
+```
+
+Yes got shorter because everyone is backing it, No got longer to
+pull money the other way. If the flow reverses, the odds reverse.
+
+### 2.4 Overround, 5 percent
+
+```
+offered_odds = clamp(fair_odds / 1.05, 1.01, 50.00)
+fair_odds = 1 / p_adj
+```
+
+Dividing by 1.05 makes the implied probabilities sum to about 1.05,
+that is the 5 percent overround, the house margin. When one side is
+floored at 1.01 or capped at 50.00, the effective overround is less
+than 5 percent on that market. That is accepted, and it is realistic:
+no book offers odds below 1.01, and the house edge shrinks on
+near certain outcomes. The house still never offers a price below
+1.01, and never above 50.00.
+
+Effective overround for the worked rows, pot empty:
+
+| Row | Offered Yes | Offered No | Implied sum |
+|---|---|---|---|
+| $65.71, 30m | 2.81 | 1.44 | 1.05 |
+| $64.68, 12m 30s | 50.00 | 1.01 | 1.01 |
+| $67.00, 30m | 1.03 | 12.19 | 1.05 |
+| $66.00, 30m | 1.90 | 1.90 | 1.05 |
+
+### 2.6 Sentiment shift, the crowd moving the odds
+
+Sentiment is part of what moves the odds, Superfly confirmed 4 Dec
+2026. It is NOT a static card. It is a shift, per timeframe: Fear
+and Greed now minus Fear and Greed at market open, for the same
+30m, 1h, 4h or 1d window as the market. The frontend tracks it in
+`frontend/src/lib/sentiment.ts`, from the CoinMarketCap keyless
+public API, Fear and Greed latest, with samples recorded per fetch
+and a baseline at market open. The shift row says, for example,
+"Sentiment in this 30m: Extreme fear 4, down 6 from Extreme fear 10
+at open, SOL $64.68, down 1.20% in the same window."
+
+Definition:
+
+```
+delta = FearGreed(now) - FearGreed(market open), in points, -100 to +100
+p_adj_yes = clamp(p_yes + 0.10 * delta / 100, 0.01, 0.99)
+p_adj_no = 1 - p_adj_yes
+```
+
+The weight 0.10 is a tuning knob, starting small on purpose. A
+10 point sentiment move shifts p_yes by 0.01. Sentiment is market
+wide, not SOL specific, and it is a slow signal, the Fear and Greed
+index updates far less often than the price, so it must never
+dominate the price based probability in section 2.1. If it ever
+does, lower the weight, do not raise sigma.
+
+Direction, in plain words:
+
+- Sentiment rising, greed rising, delta positive: the crowd is
+  getting more bullish, so Yes gets more likely. p_yes goes up,
+  Yes odds shorten, No odds lengthen. A 6 point rise on the worked
+  market below takes Yes from 2.81 to 2.76 and No from 1.44 to 1.45.
+- Sentiment falling, fear deepening, delta negative: the crowd is
+  getting more fearful, so Yes gets less likely. p_yes goes down,
+  Yes odds lengthen, No odds shorten. Extreme fear falling further
+  is exactly this case. A 6 point fall takes Yes from 2.81 to 2.86
+  and No from 1.44 to 1.43. The move is small, because the weight
+  is small and the price is still the main driver.
+- A 20 point fall, a real panic in one window, takes Yes from
+  2.81 to 2.99 and No from 1.44 to 1.40. A 50 point swing, the
+  largest possible in one window, takes Yes to 3.30 or 2.45.
+  Sentiment moves odds, it does not set them.
+
+Order of adjustments: base probability from price and time (2.1),
+then money flow (2.3), then sentiment (this section), then the
+5 percent overround and the 1.01 to 50.00 caps (2.4, 2.5). Each
+step clamps p_yes to [0.01, 0.99]. The clamp matters late in a
+market: with 12m 30s left, $64.68 against $66.00, p_yes is already
+0.002, clamped to 0.01, so a further 6 point sentiment fall cannot
+push it any lower and the odds stay 50.00 and 1.01. Sentiment
+cannot break the floor.
+
+Worked examples, base market $65.71 against $66.00, 30m left,
+pot empty, p_yes 0.339, offered Yes 2.81, No 1.44:
+
+| Sentiment delta | p Yes | Offered Yes | Offered No |
+|---|---|---|---|
+| 0 | 0.339 | 2.81 | 1.44 |
+| -6, fear deepening | 0.333 | 2.86 | 1.43 |
+| +6, greed rising | 0.345 | 2.76 | 1.45 |
+| +10 | 0.349 | 2.73 | 1.46 |
+| -20, panic in the window | 0.319 | 2.99 | 1.40 |
+| -50, largest possible swing | 0.289 | 3.30 | 1.34 |
+| +50, largest possible swing | 0.389 | 2.45 | 1.56 |
+
+With money flow on top, 80 USDC Yes and 20 USDC No, p_yes 0.429,
+offered Yes 2.22, No 1.67: a 6 point sentiment fall takes p_yes
+to 0.423, Yes 2.25, No 1.65.
+
+What sentiment is not: it is not a second market, it is not a
+sentiment bet, and it is not the resolution input. Resolution is
+still the Pyth price at close against the threshold, section 5.6.
+Sentiment only moves the price of a bet, never the outcome of one.
+The frontend shows a note under the house odds when the delta is
+non zero, "Odds move with sentiment: down 6 in this 30m", so the
+bettor can see why the odds moved. When the delta is 0, or no
+sentiment reading exists yet, no note is shown and the odds are
+exactly the price, time and flow odds, unchanged.
+
+Honest limit, verified live 4 Dec 2026: CoinMarketCap Fear and
+Greed is a daily index, one value per day, and its historical
+endpoint returns daily points too. Inside a 30m, 1h or 4h window
+the delta is usually 0, because the index has not updated yet,
+and the odds do not move on sentiment at all in that window. The
+shift only really moves across days, in the 1d window, or when a
+new daily value lands mid window. The live reaction inside a
+short window is the SOL price shift, which updates every 10
+seconds, not the Fear and Greed shift. That is why the weight
+in this section is small, and why the odds formula must work
+with delta 0, which it does, as the default. A real intraday
+sentiment feed, per coin social volume or trending, would need a
+different source, for example CMC community trending, which is
+not in the keyless set, or a separate sentiment provider. Until
+then, sentiment is a slow daily input to the odds, not a live
+one, and the doc must not claim otherwise.
+
+### 2.5 Caps and floors, the guardrails
+
+- Min odds 1.01, max odds 50.00, both hard caps in the program, not
+  just the frontend. A bettor can never be offered less than 1.01 or
+  more than 50.00.
+- Max bet, 10 USDC, see section 4. A 50.00 winner on a 10 USDC
+  bet pays 500 USDC gross, which is why the liability cap below matters
+  more than the odds cap.
+- Odds are computed at bet time and locked into the position. Later
+  odds moves do not change a bet already placed. That is the whole
+  point of fixed odds, and it is what the frontend preview must say.
+
+## 3. The house pool, and the SOL problem
+
+### 3.1 The flag, read this first
+
+The house wallet is the deploy wallet,
+2L2rThbRv4vBgWQfMhTVoq5BgeEUjbC9gwdQ7BN49hDb, balance about
+11.87 SOL, 0 USDC. Payouts are in devnet USDC. SOL alone cannot pay
+USDC winners. A pool of 11.87 SOL is not a USDC pool. Until USDC is
+put in the pool, the house version cannot pay anyone, no matter how
+good the odds are.
+
+### 3.2 Funding step, exact, not done yet
+
+Do NOT move funds until Superfly approves the amount and the limits
+in section 4. The step, when approved, is:
+
+1. Claim devnet USDC from the Circle faucet, faucet.circle.com,
+   token USDC, chain Solana Devnet, to the house wallet address
+   2L2rThbRv4vBgWQfMhTVoq5BgeEUjbC9gwdQ7BN49hDb.
+2. The faucet gave 20 USDC per claim earlier today, to the bettor
+   wallet. To fund a 100 USDC pool, that is 5 claims of 20 USDC.
+   If the faucet caps claims per day, fund what it allows and scale
+   the limits in section 4 down in proportion, do not run a 100 USDC
+   limit book on a 20 USDC pool.
+3. The bettor wallet still holds 10 USDC, Ak1xi5xqaEA6XKad1tujvqZEPF2A7MZ7a4LsWdBvE4pD.
+   That is not house money unless Superfly says so, do not move it
+   without his say so.
+4. In the full v2 program, the pool lives in a HousePool token
+   account, a PDA owned by the program, funded once from the house
+   wallet by a FundPool instruction, or by a plain USDC transfer to
+   the pool ATA. The pool ATA address must be published in the README
+   so anyone can verify the pool balance on chain. The house wallet
+   itself must never be the pool, because the program cannot spend
+   from a wallet it does not own.
+
+Proposed pool size: 100 USDC. That is the number the limits in
+section 4 are sized against. Smaller pool, smaller limits, same
+ratios.
+
+### 3.3 SOL pool variant, not recommended
+
+Paying winners in SOL instead would let the 11.87 SOL be the pool
+with no faucet step. It is not recommended. Bets are in USDC, odds
+are in USDC, the market question is in USD, and paying in SOL adds
+a second price, SOL per USDC, at claim time, which changes the payout
+after the bet is locked. It also splits the product in two currencies
+for no benefit on a devnet demo. Keep USDC, fund the pool with the
+faucet, it is free testnet money.
+
+### 3.4 Pool accounting
+
+- Stakes go into the pool. Payouts come out of the pool.
+- House profit or loss per market, if Yes wins:
+  net = (totalYes + totalNo) - totalYes * oddsYes_locked_per_bettor,
+  summed over Yes bettors, each at their own locked odds.
+  If No wins, the same with No.
+- The pool grows when the book is balanced and the overround does
+  its work, and shrinks when a one sided market goes the wrong way.
+  That is the house risk, and it is real, see section 4.
+- The pool balance must be shown on the site, live, from the chain,
+  so bettors can see the house can pay. A house that hides its pool
+  is not trusted.
+
+### 3.5 Where the money goes if the person loses, house mode
+
+This is the question Superfly asked, and the answer is explicit:
+losing stakes stay in the HousePool. They are not sent anywhere,
+not burned, not paid to the creator, not paid to the deploy wallet.
+They sit in the pool and fund future winner payouts and house profit.
+
+- You bet 10 USDC on Yes, Yes loses: your 10 USDC stays in the pool.
+  The No winners are paid out of the pool, your 10 is part of what
+  pays them. Whatever is left after the winners are paid is house
+  profit, still in the pool, and it funds the next market.
+- Nobody bet the winning side and that side wins: the house pays
+  nobody and keeps every stake. That is a house profit, not a stuck
+  pot, because the house is the counterparty, not the pot.
+- You cash out early: the house pays you the cash out value from
+  the pool, and the rest of your stake, the part you did not get
+  back, stays in the pool.
+- Market cancelled: full stake refund from the pool, losers and
+  winners alike, nobody loses on a cancelled market.
+
+## 4. Risk limits, revised 4 Dec 2026, max bet 10 USDC
+
+These numbers are proposed, not set. Superfly must approve them
+before the program is written, because they are the difference
+between a fun demo and a drained pool.
+
+| Limit | Proposed value | Why |
+|---|---|---|
+| House pool, initial | 100 USDC | 5 faucet claims of 20 USDC |
+| Max bet, per bet | 10 USDC | Revised 4 Dec 2026, devnet, pool is small. A 10 USDC bet at 50.00x pays 500 USDC gross, so the liability cap below is what actually binds |
+| Max liability, per market, worst case net loss | 20 USDC | One bad market costs at most 20 percent of the pool. Unchanged, even though max bet doubled, because the cap is on net loss, not on stake |
+| Max total stakes, per market | 100 USDC | Raised from 50, to match the 100 USDC pool. Stops a market growing past the liability cap |
+| Max open markets | 4, one per series | 4 x 20 USDC worst case = 80 USDC, still under the 100 USDC pool |
+| Max odds | 50.00 | A 10 USDC bet at 50.00 pays 500 USDC gross, so the liability cap, not the odds cap, is what actually binds |
+| Min odds | 1.01 | No book offers less |
+| Overround | 5 percent | Target, effective overround is lower when floored or capped |
+| Bets in the last 60 seconds | Allowed, max bet 1 USDC | Odds are extreme late, so shrink the stake, do not ban the bet. A 1 USDC bet at 50.00x still pays 50 USDC gross, so the liability cap still binds and will reject it unless the market already has enough stakes on the other side to cover it |
+
+How the liability cap is enforced, on chain, in PlaceBet: before
+accepting a bet, the program computes the worst case net loss if
+the bettor's side wins, using every locked odds in that market
+plus this bet, and rejects the bet if that loss would exceed
+20 USDC. The frontend must show the same check before the bettor
+signs, so a rejected bet is never a surprise. A bet on the other
+side, which reduces the worst case loss, is always allowed, up to
+the max bet.
+
+Attack to design against: a bettor who knows the close price early,
+or a whale who bets 10 USDC at 50.00 on the nearly dead side in the
+last minute. If that side wins, the house pays 500 USDC gross on
+10 USDC staked. The liability cap stops this, because that single
+bet already creates a worst case loss far over 20 USDC, so the
+program rejects it, or accepts it only for a tiny stake. Worked out:
+a bet at 50.00x fits the 20 USDC net loss cap only if the stake is
+about 0.40 USDC or less on an empty pot, because 0.40 x 50 = 20 gross,
+net about 19.60 after the stake. In practice the cap means juicy
+50.00 odds are mostly display only, unless the pool is large. That
+is honest, and it must be said on the site: high odds, small max stake.
+
+Revised liability maths, max bet 10 USDC, pool 100 USDC:
+- One bet, empty pot, Yes at 2.81x, 10 USDC: gross payout 28.10,
+  net loss if Yes wins 28.10 - 10 = 18.10 USDC, under the 20 cap, allowed.
+- One bet, empty pot, Yes at 3.00x, 10 USDC: gross 30.00, net 20.00,
+  exactly at the cap, allowed.
+- One bet, empty pot, Yes at 3.10x, 10 USDC: gross 31.00, net 21.00,
+  over the cap, rejected. The bettor must stake less, about 9.40 USDC
+  or less at 3.10x, to fit.
+- One bet, empty pot, Yes at 50.00x, 10 USDC: gross 500.00, net
+  490.00, rejected. At 50.00x the biggest stake that fits is about
+  0.40 USDC.
+- Four open markets, each at the 20 USDC worst case, total worst
+  case 80 USDC, still under the 100 USDC pool, so the house can pay
+  even if it loses every open market at once.
+
+## 5. Program changes needed, not implemented yet
+
+Do not implement these until Superfly approves the limits in
+section 4 and the funding in section 3.2.
+
+### 5.1 New account: HousePool
+
+- PDA seeds: ["house", program_id], token account, owner is the
+  program, mint is devnet USDC only.
+- Funded once from the house wallet. Balance is public, shown live.
+- All stakes go in, all payouts and refunds come out.
+
+### 5.2 Market layout change, mode flag
+
+Market is 343 bytes with 35 reserved bytes. Use reserved[8] as mode:
+0 parimutuel, 1 house. Use reserved[9..13] for house odds at creation
+if needed, or compute odds at bet time and do not store them in the
+market at all. Mode 0 markets settle parimutuel exactly as today,
+including the no winner refund. Mode 1 markets settle house odds.
+This is the fallback and the revert path.
+
+### 5.3 Position layout change, locked odds
+
+Position is 90 bytes with no reserved space. Add locked_odds_milli,
+u32, odds x 1000, for example 2810 for 2.81, at the end, making the
+position 94 bytes. Old 90 byte positions will not deserialize into
+the new struct, so v2 markets must be new markets, created after the
+redeploy, with new series base ids, proposed 5000000 for 30m, 6000000
+for 1h, 7000000 for 4h, 8000000 for 1d. Old parimutuel series wind
+down and settle first. Do not mix modes in one series.
+
+### 5.4 PlaceBet, v2
+
+- Takes the Pyth price update account as an extra account, so the
+  program can read the live price at bet time and compute the odds
+  itself. The frontend must never be trusted to report the odds.
+- Program computes p_yes from ln(P/T), sigma_tau, tau, applies the
+  money flow adjustment from totalYes and totalNo, applies the
+  5 percent overround, clamps to 1.01 to 50.00, and locks the result
+  into the position.
+- Program runs the liability check, section 4, and rejects the bet
+  if worst case net loss would exceed 20 USDC.
+- Stake moves bettor token account to HousePool, not to the market
+  vault. Market totalYes and totalNo are still updated, for flow
+  and for display.
+- The same Rust formula must be used in the frontend, same
+  constants, and the two must be tested against the same vectors,
+  section 7.
+
+### 5.5 Claim, v2
+
+- Resolved, house mode: payout = stake x locked_odds, paid from
+  HousePool, not from the market vault. Losers get 0.
+- Resolved, house mode, no winner is impossible in the parimutuel
+  sense, because the house pays, not the pot. If nobody bet Yes and
+  Yes wins, the house pays nobody and keeps every stake. That is
+  the house edge case, and it is a profit, not a stuck pot.
+- Cancelled: full stake refund from HousePool.
+- If HousePool cannot cover a payout, Claim must fail loudly, never
+  partially pay. The liability cap in PlaceBet is what prevents this
+  from ever happening.
+
+### 5.6 Resolve and CancelStale
+
+No change. Resolve still reads the Pyth price at close, sets the
+winning side, strictly greater wins Yes. CancelStale still cancels
+after 7 days, refunds follow from HousePool in house mode.
+
+### 5.7 Cash out, early withdraw, implemented
+
+New instruction CashOut, discriminant 5. A bettor can sell their
+position back to the house any time before close, while the market
+is still Open. The house buys the bet back, SportyBet style, at the
+current odds, with a 5 percent house cut.
+
+Formula, computed on chain from the live Pyth price at cash out time,
+same odds formula as PlaceBet, the frontend shows the same number
+but the program never trusts it:
+
+```
+cashout = stake x locked_odds / current_odds x 0.95
+capped at stake x locked_odds, floor 0
+```
+
+Worked examples, 10 USDC bet at 2.81x locked:
+- Price moves your way, current Yes odds 1.44x: cash out
+  10 x 2.81 / 1.44 x 0.95 = 18.54 USDC. You lock in a profit
+  before close, the house keeps the rest of the upside.
+- Price moves against you, current Yes odds 5.00x: cash out
+  10 x 2.81 / 5.00 x 0.95 = 5.34 USDC. You cut your loss, you get
+  back about half your stake instead of risking all 10.
+- Current odds equal locked odds: cash out 10 x 0.95 = 9.50 USDC,
+  the 5 percent cut is the price of exiting early.
+
+Cash out marks the position claimed, so it cannot be claimed again
+at resolve, removes the stake from the market totals and removes
+the position's gross liability from the market, and pays from the
+HousePool. If the pool cannot cover the cash out, it fails loudly,
+never partially pays. Cash out is house mode only, parimutuel
+positions cannot cash out, they settle at resolve as before.
+
+### 5.8 Keeper
+
+No new instruction is needed to create a house market, CreateMarket
+already takes id, question, threshold and close. The keeper needs
+a mode flag per series, and new base ids for house series, section
+5.3. It must not create house markets before the program redeploy,
+because the old program would settle them parimutuel and the odds
+display would be a lie.
+
+### 5.9 Sentiment on chain, design only, NOT implemented
+
+The frontend sentiment shift in section 2.6 moves the displayed
+odds today, and in house mode the program locks the odds at bet
+time, so the program and the frontend must agree. Right now they
+cannot agree on sentiment, because the program has no sentiment
+input at all: `house_odds_milli` in `program/src/oracle.rs` takes
+price, threshold, time left and money flow, and nothing else.
+That is deliberate for v2. Do NOT wire frontend sentiment into a
+program bet until this section is built, or the odds on screen
+and the odds locked on chain will differ, and bettors will see
+one odd and be charged another.
+
+Why the frontend cannot be trusted for on chain odds: the program
+can verify the Pyth price because it reads a signed Pyth price
+update account, and it can verify money flow because it reads the
+market account. It cannot verify a Fear and Greed number the
+frontend fetched from CoinMarketCap over HTTPS, because the
+frontend can send any number it likes, and a bettor can call the
+program directly with a hand built transaction and any sentiment
+delta they like. A sentiment input that the bettor supplies is a
+free odds machine: claim sentiment fell 50 points and take Yes
+at 3.30 instead of 2.81, every time.
+
+Three ways to make sentiment trustworthy on chain, in order of
+preference. None is built yet.
+
+1. Keeper signed sentiment, recommended. The keeper already runs
+   every 5 minutes and already signs market creation. It fetches
+   Fear and Greed from CoinMarketCap, computes the delta against
+   market open, and writes it into the market account, or passes
+   it as a signed instruction argument that the program verifies
+   against the keeper's public key, which is the market creator
+   key already stored on the market. PlaceBet then reads the
+   keeper written delta from the market, never from the bettor.
+   The keeper is a trusted party, same as it is for market
+   creation and resolution today. Cost: one extra write per
+   market per sentiment update, and the delta is at most 5
+   minutes stale, which is fine, because Fear and Greed itself
+   updates far less often than that.
+2. Oracle published sentiment. A Pyth style publisher, or a
+   Switchboard feed, publishes the Fear and Greed value on
+   chain, and the program reads it from that account the same
+   way it reads Pyth prices. No such feed exists for Fear and
+   Greed today, so this is a build, not a switch, and it is
+   out of scope for the hackathon.
+3. Bettor supplied delta with a cap and a check. The bettor
+   passes a delta, the program clamps it hard, for example to
+   plus or minus 10 points, and checks it against the last
+   keeper written value, rejecting anything more than a few
+   points away. This still trusts the bettor within a band, and
+   a bettor will always pick the edge of the band that favours
+   them, so it is the weakest option and is not recommended.
+
+Until option 1 is built, the rule is: sentiment moves the
+frontend preview odds only, and the program locks odds without
+sentiment. The frontend note, "Odds move with sentiment: down 6
+in this 30m", must say preview in parimutuel mode, and in house
+mode the program is the authority, so if the two disagree, the
+program wins and the frontend must show the locked odds from the
+position, which it already does. The cash out formula has the
+same split: the frontend previews cash out with sentiment
+adjusted current odds, the program computes cash out from its
+own odds, without sentiment, until option 1 lands. The 1 base
+unit float versus integer difference already seen in cash out
+testing is the same class of problem, and sentiment would make
+it bigger, not smaller, which is why this is design only for now.
+
+## 6. Frontend changes
+
+### 6.1 Implemented now, preview only
+
+- New file frontend/src/lib/houseOdds.ts, pure functions, no
+  dependencies, same formula as section 2, same constants:
+  sigma_hour 0.015, overround 1.05, flow weight 0.15, min odds
+  1.01, max odds 50.00, tau floor 30 seconds.
+- App.tsx bet card shows live house odds beside the bet buttons,
+  Yes 2.81x, No 1.44x, updating with the live price every 10 seconds
+  and with time left every second. It also shows the potential payout
+  for the entered amount, for example 5 USDC on Yes at 2.81x pays
+  14.05 USDC if Yes wins.
+- The display is labelled HOUSE ODDS, PREVIEW, and it says in plain
+  text that odds are locked at bet time in v2, and settlement today
+  is still parimutuel, winners split the pot. The display must never
+  claim a payout the program does not yet pay.
+- Parimutuel percentages, Yes 50 percent, No 50 percent, pot, and
+  the Claim button are untouched.
+
+### 6.2 Still to do, when the program lands
+
+- Show the house pool balance live, from the chain.
+- Show the liability remaining per market, so a bettor knows when
+  a side is closed to new bets.
+- Bet button shows the locked odds for that bet, and the
+  confirmation notice repeats them, so the bettor has a record.
+- When a side is capped by liability, disable that side's button
+  with a plain reason, for example House limit reached on Yes.
+
+## 7. Test plan
+
+### 7.1 Unit vectors, odds formula, same vectors in Rust and TS
+
+| Live P | Threshold T | Time left | Pot Yes/No | Expected Yes odds | Expected No odds |
+|---|---|---|---|---|---|
+| $65.71 | $66.00 | 30m | 0 / 0 | 2.81 | 1.44 |
+| $64.68 | $66.00 | 12m 30s | 0 / 0 | 50.00 | 1.01 |
+| $67.00 | $66.00 | 30m | 0 / 0 | 1.03 | 12.19 |
+| $66.00 | $66.00 | 30m | 0 / 0 | 1.90 | 1.90 |
+| $65.71 | $66.00 | 60s | 0 / 0 | 50.00 | 1.01 |
+| $65.71 | $66.00 | 30m | 80 / 20 | 2.22 | 1.67 |
+
+Tolerances: odds within 0.02, probabilities within 0.005. The
+normal CDF approximation must be the same in both languages to
+that tolerance, or the frontend and the program will disagree and
+bettors will see one odd and be charged another.
+
+### 7.2 Program tests, cargo test
+
+- Odds at the boundary, P exactly T, p 0.5, odds 1.90 each.
+- Odds floor and cap, near certain Yes gives 1.01, near certain No
+  gives 50.00 on the other side.
+- Liability cap, a bet that would push worst case loss over 20 USDC
+  is rejected, a bet on the other side that reduces it is accepted.
+- Locking, two bets at different times get different locked odds,
+  and Claim pays each at its own locked odds.
+- House profit, balanced book with 5 percent overround, house keeps
+  the margin whichever side wins.
+- House loss, one sided market goes the wrong way, loss is capped
+  at 20 USDC per market.
+- No winner, house mode, nobody bet Yes and Yes wins, house keeps
+  every stake, no stuck pot, no refund owed.
+- Cancelled, full refund from the pool.
+
+### 7.3 End to end, devnet, after redeploy
+
+1. Fund the pool, 100 USDC, verify the pool ATA balance on chain.
+2. Create a house market, bet Yes and No from two wallets at
+   different times, check the locked odds differ.
+3. Resolve, claim both sides, check the winner is paid
+   stake x locked odds from the pool, the loser gets 0, and the
+   pool balance moves by exactly the net.
+4. One sided market, bet only No, resolve Yes, check the house
+   keeps the stakes and the pool grows.
+5. Liability test, try to place a bet that would break the cap,
+   check it is rejected with a plain reason.
+6. Old parimutuel market, created before the redeploy, still
+   settles parimutuel, winners split the pot.
+
+### 7.4 Frontend tests
+
+- Odds update when the live price ticks, and when the clock ticks.
+- Odds at the last minute show the juicy side at 50.00 and the
+  likely side at 1.01, with the preview label still visible.
+- Payout preview maths, 5 USDC at 2.81x shows 14.05 USDC.
+- No em dashes, no emojis, in any new file.
+
+## 8. Fallback and revert
+
+- Parimutuel code stays in the program and in the frontend. No
+  file that implements parimutuel is deleted or rewritten, only
+  branched on by the mode flag.
+- To revert, the keeper stops creating house series markets and
+  goes back to parimutuel series ids, 1000000 to 4000000. House
+  markets already open settle house odds, because their positions
+  already locked odds, and the pool pays them. No market is ever
+  switched mid flight.
+- If the pool runs dry, PlaceBet stops accepting new bets by the
+  liability cap, existing bets still pay, because their worst case
+  was already reserved at bet time. A dry pool is a stop, not a
+  default.
+
+## 9. Approvals needed before building the program
+
+1. Pool size, proposed 100 USDC, and funding, 5 faucet claims of
+   20 USDC to 2L2rThbRv4vBgWQfMhTVoq5BgeEUjbC9gwdQ7BN49hDb.
+   Superfly must approve the amount and do, or approve, the faucet
+   claims. No funds have been moved.
+2. Limits in section 4, max bet 10 USDC, max liability 20 USDC per
+   market, max stakes 100 USDC per market, last minute max bet
+   1 USDC. Revised 4 Dec 2026 at Superfly's say so.
+3. Volatility constant, sigma_hour 0.015, and flow weight 0.15.
+   These are tuning knobs, approve the starting values, expect
+   them to change after the first real markets.
+4. Redeploy, same program ID
+   13NXgDuZUdnjrRcmbDhQUhcoa6fGBcjr8dKh7HfvCpjv, same upgrade
+   authority, the deploy wallet, after the program change is built
+   and tested.
+5. Push, to iamsuperfly/Gerda main, Vercel auto deploys the frontend.
+
+## 10. Open questions
+
+- Should the house pool be per market or one pool for all markets?
+  This design uses one pool for all markets, simpler, and the
+  4 x 20 USDC worst case maths in section 4 depends on it.
+- Should odds be shown as decimal, 2.81x, or as implied probability,
+  35 percent? This design shows decimal, SportyBet style, with the
+  parimutuel percent kept alongside it for now, so the two are not
+  confused.
+- Should the keeper set the opening odds, or should the first bet
+  set them? This design computes odds at bet time from the live
+  price, so there is no opening odds to set, the first bettor gets
+  the odds at that second.

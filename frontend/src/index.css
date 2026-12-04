@@ -32,7 +32,20 @@ h1.hero em { font-family: Georgia, serif; font-style: italic; text-transform: no
 .pricecard { border: 3px solid #000; background: #ffd400; color: #000; padding: 16px; box-shadow: 8px 8px 0 #fff; margin: 16px 0; }
 .pricecard .lbl { font-family: ui-monospace, monospace; font-size: 12px; letter-spacing: 0.12em; }
 .price { font-size: 56px; line-height: 1; margin: 8px 0 4px; letter-spacing: -0.03em; }
+.price .pct-up, .price .pct-down { font-size: 0.35em; vertical-align: middle; font-family: ui-monospace, monospace; font-weight: 700; }
+.pct-up { color: #4ade80; font-weight: 700; }
+.pct-down { color: #f87171; font-weight: 700; }
+.pricecard .pct-up { color: #166534; }
+.pricecard .pct-down { color: #991b1b; }
 .pricecard .meta { font-family: ui-monospace, monospace; font-size: 13px; }
+.sentiment-shift { font-family: ui-monospace, monospace; font-size: 13px; line-height: 1.6; margin-top: 10px; border-top: 2px solid #000; padding-top: 10px; }
+.sent-dot { display: inline-block; width: 10px; height: 10px; border-radius: 50%; margin-right: 6px; border: 2px solid #000; vertical-align: middle; }
+.sent-extreme-fear { background: #dc2626; }
+.sent-fear { background: #ea580c; }
+.sent-neutral { background: #a16207; }
+.sent-greed { background: #16a34a; }
+.sent-extreme-greed { background: #15803d; }
+.sent-note { color: #333; }
 .card { border: 3px solid #000; background: #fff; color: #000; padding: 16px; box-shadow: 6px 6px 0 #ffd400; margin-bottom: 16px; }
 .card h2 { margin: 0 0 8px; font-size: 22px; text-transform: uppercase; }
 .card p { font-family: Georgia, serif; font-size: 15px; line-height: 1.5; }
@@ -49,6 +62,11 @@ h1.hero em { font-family: Georgia, serif; font-style: italic; text-transform: no
 .side.no { background: #ffb300; color: #000; }
 .side.off { background: #fff; color: #999; box-shadow: 2px 2px 0 #999; }
 .oddsbar { display: flex; height: 28px; border: 3px solid #000; margin: 10px 0; overflow: hidden; }
+.house-odds { border: 3px solid #000; background: #0d0d0d; color: #f5f5f0; padding: 12px; margin: 4px 0 12px; }
+.house-odds-title { font-family: ui-monospace, monospace; font-size: 11px; letter-spacing: 0.1em; text-transform: uppercase; color: #ffd400; }
+.house-odds-row { display: flex; gap: 24px; font-size: 22px; font-weight: 900; margin: 8px 0 4px; }
+.house-odds-row b { color: #ffd400; }
+.house-odds p { font-size: 13px; color: #bdbdbd; margin: 4px 0 0; }
 .oddsbar .y { background: #22c55e; }
 .oddsbar .n { background: #ffb300; }
 .mono { font-family: ui-monospace, monospace; font-size: 12px; color: #555; overflow-wrap: anywhere; }
@@ -70,6 +88,9 @@ footer nav a { font-size: 13px; color: #bdbdbd; text-decoration: none; font-fami
 footer nav a:hover { text-decoration: underline; }
 .footer-note { margin: 16px 0 0; font-size: 13px; color: #bdbdbd; font-family: ui-monospace, monospace; }
 .footer-giant { font-weight: 900; font-size: clamp(70px, 18vw, 300px); line-height: 0.74; letter-spacing: -0.05em; color: #ffd400; opacity: 0.14; text-align: center; white-space: nowrap; user-select: none; width: 100%; margin: 16px 0 -0.13em; padding: 0; }
+.footer-powered { margin: 0.13em 0 0; padding: 16px 20px 20px; text-align: center; font-family: ui-monospace, monospace; font-size: 12px; color: #bdbdbd; }
+.footer-powered a { color: #ffd400; text-decoration: none; font-weight: 600; }
+.footer-powered a:hover { text-decoration: underline; }
 @media (min-width: 720px) {
   h1.hero { font-size: 68px; }
   .steps { grid-template-columns: 1fr 1fr 1fr; }

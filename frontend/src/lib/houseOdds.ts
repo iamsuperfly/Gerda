@@ -1,0 +1,135 @@
+// Gerda house odds, v2. Same formula as HOUSE_ODDS_DESIGN.md section 2,
+// same constants. In parimutuel markets this is a preview only:
+// settlement there is still parimutuel, winners split the pot, and
+// these odds do not change what Claim pays. In house mode markets
+// the same formula drives the live odds display and the cash out
+// value; the program locks the odds on chain at bet time. Do not use
+// this file to settle anything.
+
+export const HOUSE_SIGMA_HOURLY = 0.015;
+export const HOUSE_OVERROUND = 1.05;
+export const HOUSE_FLOW_WEIGHT = 0.15;
+// Sentiment shift weight, section 2.6 of HOUSE_ODDS_DESIGN.md.
+// Fear and Greed now minus Fear and Greed at market open, in
+// points, -100 to +100. A 0.10 weight means a 10 point sentiment
+// move shifts p_yes by 0.01. Tuning knob, start small: sentiment
+// is market wide, not SOL specific, so it must never dominate the
+// price based probability.
+export const HOUSE_SENTIMENT_WEIGHT = 0.10;
+export const HOUSE_MIN_ODDS = 1.01;
+export const HOUSE_MAX_ODDS = 50.0;
+export const HOUSE_TAU_FLOOR_SECS = 30;
+// Cash out: the house buys the bet back at a 5 percent discount.
+export const HOUSE_CASHOUT_MULTIPLIER = 0.95;
+
+export interface HouseOddsInput {
+  livePriceUsd: number;
+  thresholdUsd: number;
+  timeLeftSecs: number;
+  totalYesUsdc: number;
+  totalNoUsdc: number;
+  // Optional sentiment shift, Fear and Greed now minus Fear and
+  // Greed at market open, in points, -100 to +100. Default 0, no
+  // shift, so existing callers and vectors are unchanged.
+  sentimentDelta?: number;
+}
+
+export interface HouseOdds {
+  yesProb: number;
+  noProb: number;
+  yesOdds: number;
+  noOdds: number;
+  overround: number;
+}
+
+// Standard normal CDF, Abramowitz and Stegun 7.1.26, error under 1.5e-7.
+// No dependency, and the Rust version in v2 must match these vectors.
+export function normCdf(z: number): number {
+  const sign = z < 0 ? -1 : 1;
+  const x = Math.abs(z) / Math.SQRT2;
+  const t = 1 / (1 + 0.3275911 * x);
+  const erf =
+    1 -
+    (((((1.061405429 * t - 1.453152027) * t + 1.421413741) * t -
+      0.284496736) *
+      t +
+      0.254829592) *
+      t *
+      Math.exp(-x * x));
+  return 0.5 * (1 + sign * erf);
+}
+
+function clamp(v: number, lo: number, hi: number): number {
+  return Math.min(hi, Math.max(lo, v));
+}
+
+export function houseOdds(input: HouseOddsInput): HouseOdds {
+  const tau = Math.max(input.timeLeftSecs, HOUSE_TAU_FLOOR_SECS);
+  const sigma = HOUSE_SIGMA_HOURLY * Math.sqrt(tau / 3600);
+  const z = Math.log(input.livePriceUsd / input.thresholdUsd) / sigma;
+  let yesProb = normCdf(z);
+  const pot = input.totalYesUsdc + input.totalNoUsdc;
+  if (pot > 0) {
+    const imbalance = (input.totalYesUsdc - input.totalNoUsdc) / pot;
+    yesProb = clamp(
+      yesProb + HOUSE_FLOW_WEIGHT * imbalance,
+      0.01,
+      0.99,
+    );
+  }
+  // Sentiment shift, section 2.6. Rising sentiment (greed rising,
+  // delta positive) lifts p_yes, so Yes odds shorten and No odds
+  // lengthen. Falling sentiment (fear deepening, delta negative)
+  // does the opposite: Yes odds lengthen, No odds shorten. Applied
+  // after money flow, before the overround, clamped the same way.
+  const sentimentDelta = input.sentimentDelta ?? 0;
+  if (sentimentDelta !== 0) {
+    yesProb = clamp(
+      yesProb + HOUSE_SENTIMENT_WEIGHT * (sentimentDelta / 100),
+      0.01,
+      0.99,
+    );
+  }
+  const noProb = 1 - yesProb;
+  const yesOdds = clamp(
+    1 / yesProb / HOUSE_OVERROUND,
+    HOUSE_MIN_ODDS,
+    HOUSE_MAX_ODDS,
+  );
+  const noOdds = clamp(
+    1 / noProb / HOUSE_OVERROUND,
+    HOUSE_MIN_ODDS,
+    HOUSE_MAX_ODDS,
+  );
+  return {
+    yesProb,
+    noProb,
+    yesOdds,
+    noOdds,
+    overround: 1 / yesOdds + 1 / noOdds,
+  };
+}
+
+export function formatOdds(odds: number): string {
+  return `${odds.toFixed(2)}x`;
+}
+
+export function payoutFor(stakeUsdc: number, odds: number): number {
+  return stakeUsdc * odds;
+}
+
+// Cash out value, SportyBet style: the house buys the bet back at
+// the current odds, with a 5 percent discount. Capped at the full
+// locked payout (stake x locked odds), floored at 0. currentOdds is
+// the live odds for the position's side right now, from houseOdds().
+export function cashOutFor(
+  stakeUsdc: number,
+  lockedOdds: number,
+  currentOdds: number,
+): number {
+  if (stakeUsdc <= 0 || lockedOdds <= 0 || currentOdds <= 0) return 0;
+  const gross = stakeUsdc * lockedOdds;
+  const value =
+    ((stakeUsdc * lockedOdds) / currentOdds) * HOUSE_CASHOUT_MULTIPLIER;
+  return Math.max(0, Math.min(gross, value));
+}

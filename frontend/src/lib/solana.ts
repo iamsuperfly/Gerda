@@ -62,10 +62,23 @@ export const SOL_USD_FEED_ID_HEX =
 
 export const SIDE_YES = 1;
 export const SIDE_NO = 2;
+export const MODE_PARIMUTUEL = 0;
+export const MODE_HOUSE = 1;
 export const MARKET_LEN = 343;
-export const POSITION_LEN = 90;
+export const POSITION_LEN = 94;
+export const POSITION_LEN_V1 = 90;
 export const SETTLEMENT_WINDOW_SECS = 600;
 export const GRACE_PERIOD_SECS = 7 * 24 * 60 * 60;
+
+// House odds limits, revised 4 Dec 2026 for max bet 10 USDC.
+// Pool 100 USDC. A 10 USDC bet at 50.00x pays 500 USDC gross, so
+// the liability cap, not the odds cap, is what binds.
+export const HOUSE_MAX_BET_USDC = 10;
+export const HOUSE_MAX_BET_LAST_MIN_USDC = 1;
+export const HOUSE_LAST_MIN_SECS = 60;
+export const HOUSE_MAX_NET_LIABILITY_USDC = 20;
+export const HOUSE_MAX_TOTAL_STAKES_USDC = 100;
+export const HOUSE_POOL_TARGET_USDC = 100;
 
 export const FIRST_MARKET_QUESTION = 'Will SOL close above $70 by Friday?';
 export const FIRST_MARKET_THRESHOLD_MICRO_USD = 70_000_000; // $70.00
@@ -221,6 +234,25 @@ export function positionPda(
   );
 }
 
+// HousePool PDA, seeds ["house"]. The pool is the devnet USDC token
+// account at this address, owned by the house PDA. Stakes go in,
+// winner payouts and refunds come out. The program signs for it
+// with the ["house"] seeds.
+export function housePoolPda(): [PublicKey, number] {
+  return PublicKey.findProgramAddressSync(
+    [Buffer.from('house')],
+    PROGRAM_ID,
+  );
+}
+
+// Amount (u64, base units) held in an SPL token account, or null if
+// the data is not a token account. Token account layout: mint 0..32,
+// owner 32..64, amount 64..72.
+export function decodeTokenAccountAmount(data: Uint8Array): bigint | null {
+  if (data.length < 72) return null;
+  return new DataView(data.buffer, data.byteOffset, data.byteLength).getBigUint64(64, true);
+}
+
 export interface MarketState {
   address: PublicKey;
   creator: PublicKey;
@@ -235,6 +267,12 @@ export interface MarketState {
   winningSide: number;
   resolvedPriceMicroUsd: bigint;
   resolvedAt: bigint;
+  // House mode, read from reserved: mode at offset 316 (reserved[8]),
+  // 0 parimutuel, 1 house. Gross payout owed if Yes wins at 317
+  // (reserved[9..17]), if No wins at 325 (reserved[17..25]).
+  mode: number;
+  yesLiability: bigint;
+  noLiability: bigint;
 }
 
 function readU64(d: DataView, off: number): bigint {
@@ -269,6 +307,9 @@ export function decodeMarket(address: PublicKey, data: Uint8Array): MarketState 
     winningSide: data[289],
     resolvedPriceMicroUsd: readI64(d, 290),
     resolvedAt: readI64(d, 298),
+    mode: data.length > 316 ? data[316] : MODE_PARIMUTUEL,
+    yesLiability: data.length >= 325 ? readU64(d, 317) : 0n,
+    noLiability: data.length >= 333 ? readU64(d, 325) : 0n,
   };
 }
 
@@ -279,6 +320,9 @@ export interface PositionState {
   claimed: boolean;
   amountYes: bigint;
   amountNo: bigint;
+  // Locked odds x 1000, for example 2810 for 2.81x, at offset 90.
+  // Only present on 94 byte house mode positions, 0 otherwise.
+  lockedOddsMilli: number;
 }
 
 export function decodePosition(data: Uint8Array): PositionState {
@@ -290,6 +334,7 @@ export function decodePosition(data: Uint8Array): PositionState {
     claimed: data[73] !== 0,
     amountYes: readU64(d, 74),
     amountNo: readU64(d, 82),
+    lockedOddsMilli: data.length >= 94 ? d.getUint32(90, true) : 0,
   };
 }
 
@@ -334,6 +379,7 @@ export function createMarketIx(
   question: string,
   thresholdMicroUsd: bigint,
   closeTs: bigint,
+  mode: number = MODE_PARIMUTUEL,
 ): TransactionInstruction {
   const [market] = marketPda(creator, id);
   const [vault] = vaultPda(market);
@@ -354,6 +400,7 @@ export function createMarketIx(
       borshString(question),
       borshU64(thresholdMicroUsd),
       borshI64(closeTs),
+      ...(mode === MODE_HOUSE ? [new Uint8Array([mode])] : []),
     ),
   });
 }
@@ -363,22 +410,33 @@ export async function placeBetIx(
   market: PublicKey,
   side: number,
   amountUsdcBaseUnits: bigint,
+  mode: number = MODE_PARIMUTUEL,
 ): Promise<TransactionInstruction> {
   const [position] = positionPda(market, bettor);
   const [vault] = vaultPda(market);
   const bettorAta = await getAssociatedTokenAddress(USDC_MINT_DEVNET, bettor);
+  const keys = [
+    { pubkey: bettor, isSigner: true, isWritable: true },
+    { pubkey: market, isSigner: false, isWritable: true },
+    { pubkey: position, isSigner: false, isWritable: true },
+    { pubkey: bettorAta, isSigner: false, isWritable: true },
+    { pubkey: vault, isSigner: false, isWritable: true },
+    { pubkey: TOKEN_PROGRAM_ID, isSigner: false, isWritable: false },
+    { pubkey: SystemProgram.programId, isSigner: false, isWritable: false },
+    { pubkey: SYSVAR_RENT_PUBKEY, isSigner: false, isWritable: false },
+  ];
+  if (mode === MODE_HOUSE) {
+    // House mode needs the live price to lock the odds, and the pool
+    // to take the stake, as two trailing accounts after rent.
+    const [pool] = housePoolPda();
+    keys.push(
+      { pubkey: SOL_USD_PUSH_FEED_ACCOUNT, isSigner: false, isWritable: false },
+      { pubkey: pool, isSigner: false, isWritable: true },
+    );
+  }
   return new TransactionInstruction({
     programId: PROGRAM_ID,
-    keys: [
-      { pubkey: bettor, isSigner: true, isWritable: true },
-      { pubkey: market, isSigner: false, isWritable: true },
-      { pubkey: position, isSigner: false, isWritable: true },
-      { pubkey: bettorAta, isSigner: false, isWritable: true },
-      { pubkey: vault, isSigner: false, isWritable: true },
-      { pubkey: TOKEN_PROGRAM_ID, isSigner: false, isWritable: false },
-      { pubkey: SystemProgram.programId, isSigner: false, isWritable: false },
-      { pubkey: SYSVAR_RENT_PUBKEY, isSigner: false, isWritable: false },
-    ],
+    keys,
     data: instructionData(1, new Uint8Array([side]), borshU64(amountUsdcBaseUnits)),
   });
 }
@@ -419,9 +477,41 @@ export function cancelStaleIx(
 export async function claimIx(
   bettor: PublicKey,
   market: PublicKey,
+  mode: number = MODE_PARIMUTUEL,
 ): Promise<TransactionInstruction> {
   const [position] = positionPda(market, bettor);
   const [vault] = vaultPda(market);
+  const bettorAta = await getAssociatedTokenAddress(USDC_MINT_DEVNET, bettor);
+  const keys = [
+    { pubkey: bettor, isSigner: true, isWritable: true },
+    { pubkey: market, isSigner: false, isWritable: true },
+    { pubkey: position, isSigner: false, isWritable: true },
+    { pubkey: vault, isSigner: false, isWritable: true },
+    { pubkey: bettorAta, isSigner: false, isWritable: true },
+    { pubkey: TOKEN_PROGRAM_ID, isSigner: false, isWritable: false },
+  ];
+  if (mode === MODE_HOUSE) {
+    // House mode pays winners from the pool, not the market vault,
+    // so the pool is a trailing account after the token program.
+    const [pool] = housePoolPda();
+    keys.push({ pubkey: pool, isSigner: false, isWritable: true });
+  }
+  return new TransactionInstruction({
+    programId: PROGRAM_ID,
+    keys,
+    data: instructionData(4),
+  });
+}
+
+// Cash out a house mode position before the market closes. The house
+// buys the bet back at a discount, marks the position claimed, and
+// pays from the pool. No args, discriminant 5.
+export async function cashOutIx(
+  bettor: PublicKey,
+  market: PublicKey,
+): Promise<TransactionInstruction> {
+  const [position] = positionPda(market, bettor);
+  const [pool] = housePoolPda();
   const bettorAta = await getAssociatedTokenAddress(USDC_MINT_DEVNET, bettor);
   return new TransactionInstruction({
     programId: PROGRAM_ID,
@@ -429,11 +519,30 @@ export async function claimIx(
       { pubkey: bettor, isSigner: true, isWritable: true },
       { pubkey: market, isSigner: false, isWritable: true },
       { pubkey: position, isSigner: false, isWritable: true },
-      { pubkey: vault, isSigner: false, isWritable: true },
+      { pubkey: pool, isSigner: false, isWritable: true },
       { pubkey: bettorAta, isSigner: false, isWritable: true },
       { pubkey: TOKEN_PROGRAM_ID, isSigner: false, isWritable: false },
+      { pubkey: SOL_USD_PUSH_FEED_ACCOUNT, isSigner: false, isWritable: false },
     ],
-    data: instructionData(4),
+    data: instructionData(5),
+  });
+}
+
+// Fund the house pool once, creating the pool token account owned by
+// the house PDA. No args, discriminant 6.
+export function fundPoolIx(funder: PublicKey): TransactionInstruction {
+  const [pool] = housePoolPda();
+  return new TransactionInstruction({
+    programId: PROGRAM_ID,
+    keys: [
+      { pubkey: funder, isSigner: true, isWritable: true },
+      { pubkey: pool, isSigner: false, isWritable: true },
+      { pubkey: USDC_MINT_DEVNET, isSigner: false, isWritable: false },
+      { pubkey: TOKEN_PROGRAM_ID, isSigner: false, isWritable: false },
+      { pubkey: SystemProgram.programId, isSigner: false, isWritable: false },
+      { pubkey: SYSVAR_RENT_PUBKEY, isSigner: false, isWritable: false },
+    ],
+    data: instructionData(6),
   });
 }
 

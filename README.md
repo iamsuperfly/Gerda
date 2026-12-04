@@ -52,7 +52,7 @@ Solana makes this practical: fees are tiny, settlement is fast, and a market wor
 | **Pick** | Choose 30m, 1h, 4h or 1d. The market for that time is already live. | No, read only |
 | **Bet** | Bet devnet USDC on Yes or No. One position per bettor per market, one side only. | Yes, `PlaceBet` |
 | **Resolve** | Anyone can settle it in the 10 minutes after close, using a Pyth price published in that window. | Yes, `Resolve` |
-| **Claim** | Winners get their parimutuel share of the pot. Losers get nothing back. | Yes, `Claim` |
+| **Claim** | Winners get their parimutuel share of the pot. Losers get nothing back. If nobody bet on the winning side, every bettor gets a full refund. | Yes, `Claim` |
 | **Cancel** | If nobody resolves in time, anyone can cancel after 7 days and every bettor gets a full refund. | Yes, `CancelStale` |
 
 If the Pyth price is not Fully verified, or its confidence is above 1%, Resolve fails and the market stays open until the grace period ends.

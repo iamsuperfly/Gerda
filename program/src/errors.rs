@@ -54,6 +54,14 @@ pub enum PredictionMarketError {
     ArithmeticOverflow = 19,
     /// Token mint is not the devnet USDC mint.
     InvalidMint = 20,
+    /// A house bet would push the worst case net loss over the cap.
+    HouseLiabilityExceeded = 21,
+    /// The house pool cannot cover a payout.
+    PoolInsufficient = 22,
+    /// Market mode is not 0 parimutuel or 1 house.
+    InvalidMode = 23,
+    /// Bet amount is over the max bet for this market and time left.
+    MaxBetExceeded = 24,
 }
 
 impl From<PredictionMarketError> for ProgramError {
