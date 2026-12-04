@@ -88,6 +88,36 @@ export function connection(url: string = RPC_URL): Connection {
   return new Connection(url, 'confirmed');
 }
 
+// A wallet's USDC balance on devnet, in USDC, for the profile
+// card. It reads the wallet's USDC token account only, never the
+// chain for bet stats: the stats come from Supabase, this is just
+// the balance. Returns null when the wallet has no USDC account
+// yet, or the read fails, so the profile shows a dash instead of
+// a wrong zero, and a failed balance never blocks the stats.
+export async function fetchWalletUsdcBalance(
+  conn: Connection,
+  wallet: PublicKey,
+): Promise<number | null> {
+  try {
+    const ata = await getAssociatedTokenAddress(USDC_MINT_DEVNET, wallet);
+    const res = await conn.getTokenAccountBalance(ata);
+    const amount = Number(res.value.amount) / 1000000;
+    return Number.isFinite(amount) ? amount : null;
+  } catch {
+    // A missing token account means a true zero: the wallet
+    // simply holds no USDC yet. Any other failure is unknown,
+    // so return null and let the profile show it could not be
+    // read, instead of a wrong zero.
+    try {
+      const ata = await getAssociatedTokenAddress(USDC_MINT_DEVNET, wallet);
+      const info = await conn.getAccountInfo(ata);
+      return info ? null : 0;
+    } catch {
+      return null;
+    }
+  }
+}
+
 function connectionFor(url: string): Connection {
   return new Connection(url, 'confirmed');
 }

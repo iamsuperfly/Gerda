@@ -21,6 +21,7 @@ import {
   decodeMultiBet,
   decodePosition,
   fetchAccountInfoWithRetry,
+  fetchWalletUsdcBalance,
   marketPda,
   microUsdToUsd,
   multiPda,
@@ -265,9 +266,12 @@ export default function App() {
   // not on every 30 second reload, because it reads all eight
   // series. The selected series diff below runs every load.
   const fullBackfillWallet = useRef<string | null>(null);
-  // The profile is refreshed once when a stored sign-in is
-  // restored, so the card is never stale on load.
-  const profileRefreshedFor = useRef<string | null>(null);
+  // The profile is refreshed every time a stored sign-in is
+  // restored, on every load, not only once per wallet per page
+  // session. Before this it was refreshed once, so a bet placed
+  // before Supabase could record it, or a save that failed,
+  // stayed missing from the profile until the next bet or a
+  // manual Refresh tap.
   const authRef = useRef<BetAuth | null>(null);
   // The long session token, issued at sign-in, valid 30 days.
   // It is the first proof getAuth tries, so a signed-in wallet
@@ -331,6 +335,15 @@ export default function App() {
   // incentive on it. Signing out clears the sign-in, the wallet
   // stays registered.
   const [signedIn, setSignedIn] = useState<SignedIn | null>(null);
+  // True while a profile refresh is in flight, so the profile
+  // section can say it is updating instead of showing old
+  // totals with no sign anything is happening.
+  const [profileLoading, setProfileLoading] = useState(false);
+  // The wallet's USDC balance, read from its token account only.
+  // Null until the read lands, so the card shows Loading, not a
+  // wrong zero, and a failed read never blocks the stats.
+  const [walletUsdc, setWalletUsdc] = useState<number | null>(null);
+  const [walletUsdcKnown, setWalletUsdcKnown] = useState(false);
   const [referralInput, setReferralInput] = useState('');
   const [accountBusy, setAccountBusy] = useState(false);
   const [cashOutConfirm, setCashOutConfirm] = useState(false);
@@ -535,28 +548,39 @@ export default function App() {
 
   // Restore a sign-in from localStorage, while the token is
   // still valid, up to 30 days. A stored sign-in for another
-  // wallet is ignored. The profile is refreshed once on restore,
-  // with the token, so the totals are never stale on load: before
-  // this the stored profile was shown until the next bet or a
-  // manual Refresh tap.
+  // wallet is ignored. The profile is refreshed on every
+  // restore, with the token, so the totals are never stale on
+  // load. The wallet USDC balance is read here too, from the
+  // token account only, and it never blocks the stats: a slow
+  // or failed balance read leaves the stats alone.
   useEffect(() => {
     if (!publicKey) {
       setSignedIn(null);
       sessionRef.current = null;
+      setWalletUsdc(null);
+      setWalletUsdcKnown(false);
       return;
     }
     const stored = storedSignIn(publicKey.toBase58());
     if (stored) {
       setSignedIn(stored);
       sessionRef.current = stored.session;
-      if (profileRefreshedFor.current !== publicKey.toBase58()) {
-        profileRefreshedFor.current = publicKey.toBase58();
-        void refreshProfile();
-      }
+      void refreshProfile();
     } else {
       setSignedIn(null);
       sessionRef.current = null;
     }
+    let cancelled = false;
+    setWalletUsdcKnown(false);
+    void (async () => {
+      const balance = await fetchWalletUsdcBalance(connection, publicKey);
+      if (cancelled) return;
+      if (balance !== null) setWalletUsdc(balance);
+      setWalletUsdcKnown(true);
+    })();
+    return () => {
+      cancelled = true;
+    };
   }, [publicKey]);
 
   // Sign in to Gerda, or sign up on first sign-in. The referral
@@ -593,25 +617,30 @@ export default function App() {
   // fresh from the bets table.
   async function refreshProfile(): Promise<void> {
     if (!publicKey) return;
-    const session = sessionRef.current;
-    if (session && session.wallet === publicKey.toBase58()) {
-      const done = await fetchProfile(session);
+    setProfileLoading(true);
+    try {
+      const session = sessionRef.current;
+      if (session && session.wallet === publicKey.toBase58()) {
+        const done = await fetchProfile(session);
+        if (done) {
+          setSignedIn(done);
+          sessionRef.current = done.session;
+        } else {
+          // The token expired or was revoked, sign in again.
+          setSignedIn(null);
+          sessionRef.current = null;
+        }
+        return;
+      }
+      const auth = await getAuth();
+      if (!auth) return;
+      const done = await fetchProfile(auth);
       if (done) {
         setSignedIn(done);
         sessionRef.current = done.session;
-      } else {
-        // The token expired or was revoked, sign in again.
-        setSignedIn(null);
-        sessionRef.current = null;
       }
-      return;
-    }
-    const auth = await getAuth();
-    if (!auth) return;
-    const done = await fetchProfile(auth);
-    if (done) {
-      setSignedIn(done);
-      sessionRef.current = done.session;
+    } finally {
+      setProfileLoading(false);
     }
   }
 
@@ -1955,42 +1984,95 @@ export default function App() {
         </section>
       )}
 
-      {publicKey && (
-        <section className="card" id="account">
-          <h2>Your account</h2>
-          {!signedIn && (
-            <div>
-              <p>Sign in to Gerda to save your bets and get your referral code. Sign a message to show this wallet is yours. No password, no email, no gas, nothing to pay.</p>
-              <label>Referral code (optional)</label>
-              <input
-                value={referralInput}
-                onChange={(e) => setReferralInput(e.target.value.toUpperCase())}
-                placeholder="Code from a friend, if you have one"
-              />
-              <button className="btn green" disabled={!!accountBusy} onClick={signInNow}>
-                {accountBusy ? 'Working' : 'Sign in to Gerda'}
-              </button>
-              <p>Your referral code is given at sign-up, once, and it stays yours. It is not a share code, and there is no reward on it for now.</p>
+      <section className="card" id="profile">
+        <h2>Your profile</h2>
+        {!publicKey && (
+          <div>
+            <p>Connect your wallet to see your profile.</p>
+            <p>Your profile shows your bets, wins, and USDC balance. Connect to view them.</p>
+          </div>
+        )}
+        {publicKey && !signedIn && (
+          <div>
+            <p>Sign in to Gerda to save your bets and get your referral code. Sign a message to show this wallet is yours. No password, no email, no gas, nothing to pay.</p>
+            <label>Referral code (optional)</label>
+            <input
+              value={referralInput}
+              onChange={(e) => setReferralInput(e.target.value.toUpperCase())}
+              placeholder="Code from a friend, if you have one"
+            />
+            <button className="btn green" disabled={!!accountBusy} onClick={signInNow}>
+              {accountBusy ? 'Working' : 'Sign in to Gerda'}
+            </button>
+            <p>Your referral code is given at sign-up, once, and it stays yours. It is not a share code, and there is no reward on it for now.</p>
+          </div>
+        )}
+        {publicKey && signedIn && (
+          <div>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 12, marginBottom: 16 }}>
+              <div className="logo" style={{ flexShrink: 0 }}>GERDA</div>
+              <div style={{ minWidth: 0 }}>
+                <p className="mono" style={{ margin: 0 }}>Wallet</p>
+                <p className="mono" style={{ margin: 0, overflowWrap: 'anywhere', color: '#000', fontWeight: 700 }}>
+                  {signedIn.profile.wallet_address}
+                </p>
+              </div>
             </div>
-          )}
-          {signedIn && (
-            <div>
-              <p>Signed in as {signedIn.profile.wallet_address.slice(0, 6)}...{signedIn.profile.wallet_address.slice(-4)}.</p>
-              <p>Your referral code: {signedIn.profile.referral_code ?? 'Not set yet'}{' '}
-                {signedIn.profile.referral_code && (
-                  <button className="btn" type="button" onClick={() => copyCode(signedIn.profile.referral_code as string)}>Copy code</button>
-                )}
-              </p>
-              {signedIn.profile.referred_by && (
-                <p>Signed up with a referral code.</p>
+            {profileLoading && (
+              <p>Updating your profile...</p>
+            )}
+            <div className="counters">
+              <div className="counter">
+                <div className="big">{signedIn.profile.total_bets}</div>
+                <div className="lbl">Bets</div>
+              </div>
+              <div className="counter">
+                <div className="big">{signedIn.profile.total_wins}</div>
+                <div className="lbl">Won</div>
+              </div>
+              <div className="counter">
+                <div className="big">{signedIn.profile.total_losses}</div>
+                <div className="lbl">Lost</div>
+              </div>
+              <div className="counter">
+                <div className="big">{signedIn.profile.total_cashed_out}</div>
+                <div className="lbl">Cashed out</div>
+              </div>
+              <div className="counter">
+                <div className="big">{signedIn.profile.total_volume_usdc.toFixed(2)}</div>
+                <div className="lbl">USDC staked</div>
+              </div>
+              <div className="counter">
+                <div className="big">{signedIn.profile.total_won_usdc.toFixed(2)}</div>
+                <div className="lbl">USDC won</div>
+              </div>
+              <div className="counter">
+                <div className="big">{walletUsdcKnown ? (walletUsdc !== null ? walletUsdc.toFixed(2) : 'Not found') : 'Loading'}</div>
+                <div className="lbl">Wallet balance (USDC)</div>
+              </div>
+              <div className="counter">
+                <div className="big">
+                  {signedIn.profile.total_wins + signedIn.profile.total_losses > 0
+                    ? `${Math.round((signedIn.profile.total_wins / (signedIn.profile.total_wins + signedIn.profile.total_losses)) * 100)}%`
+                    : 'No bets yet'}
+                </div>
+                <div className="lbl">Win rate</div>
+              </div>
+            </div>
+            <p>Your referral code: {signedIn.profile.referral_code ?? 'Not set yet'}{' '}
+              {signedIn.profile.referral_code && (
+                <button className="btn" type="button" onClick={() => copyCode(signedIn.profile.referral_code as string)}>Copy code</button>
               )}
-              <p>{signedIn.profile.total_bets} {signedIn.profile.total_bets === 1 ? 'bet' : 'bets'} · {signedIn.profile.total_wins} won · {signedIn.profile.total_losses} lost{signedIn.profile.total_cashed_out > 0 ? ` · ${signedIn.profile.total_cashed_out} cashed out` : ''} · {signedIn.profile.total_volume_usdc.toFixed(2)} USDC staked in total.</p>
-              <button className="btn" type="button" onClick={refreshProfile}>Refresh</button>{' '}
-              <button className="btn" type="button" onClick={signOutNow}>Sign out</button>
-            </div>
-          )}
-        </section>
-      )}
+            </p>
+            {signedIn.profile.referred_by && (
+              <p>Signed up with a referral code.</p>
+            )}
+            <button className="btn" type="button" onClick={refreshProfile}>Refresh</button>{' '}
+            <button className="btn" type="button" onClick={signOutNow}>Sign out</button>
+            <p className="mono">Stats are counted from your saved bets in Gerda, not from the chain, so they load fast. USDC won is what your winning bets paid. Wallet balance is your USDC balance on Solana devnet.</p>
+          </div>
+        )}
+      </section>
 
       {publicKey && myBets.length > 0 && (
         <section className="card" id="mybets">
