@@ -11,10 +11,13 @@ export interface Series {
 }
 
 export const SERIES: Series[] = [
-  { label: '30m', seconds: 1800, baseId: 1000000 },
-  { label: '1h', seconds: 3600, baseId: 2000000 },
-  { label: '4h', seconds: 14400, baseId: 3000000 },
-  { label: '1d', seconds: 86400, baseId: 4000000 },
+  // House mode 1 series. The keeper creates these markets, base ids
+  // 5000000 to 8000000, with HOUSE_ENABLED true. Parimutuel series
+  // 1000000 to 4000000 still exist on chain but are not shown here.
+  { label: '30m', seconds: 1800, baseId: 5000000 },
+  { label: '1h', seconds: 3600, baseId: 6000000 },
+  { label: '4h', seconds: 14400, baseId: 7000000 },
+  { label: '1d', seconds: 86400, baseId: 8000000 },
 ];
 
 export function epochFor(series: Series, nowSecs: number): number {

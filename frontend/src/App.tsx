@@ -41,7 +41,6 @@ import {
 import { fetchLiveSolPrice, type LivePrice } from './lib/pyth';
 import { cashOutFor, formatOdds, houseOdds, payoutFor } from './lib/houseOdds';
 import {
-  fearGreedClassName,
   fetchFearGreedCached,
   fetchGlobalMetricsCached,
   fetchTrendingCached,
@@ -357,28 +356,10 @@ export default function App() {
     sentiment?.fearGreed ?? null,
     livePrice?.priceUsd ?? null,
   );
-  const sentimentShiftText = (() => {
-    if (sentiment?.fearGreed && sentimentShift === null) {
-      return `Sentiment in this ${series.label}: ${sentiment.fearGreed.classification} ${sentiment.fearGreed.value} now. Tracking the shift from market open, no earlier reading in this browser yet.`;
-    }
-    if (sentimentShift === null) return null;
-    const s = sentimentShift;
-    const deltaWord =
-      s.delta > 0 ? `up ${s.delta}` : s.delta < 0 ? `down ${Math.abs(s.delta)}` : 'unchanged';
-    const fromWord =
-      s.baselineKind === 'open'
-        ? `from ${s.baseline.classification} ${s.baseline.fearGreedValue} at open`
-        : `from ${s.baseline.classification} ${s.baseline.fearGreedValue} at first reading in this window`;
-    const priceWord =
-      s.priceDeltaPct === null || s.currentPriceUsd === null
-        ? 'SOL price shift in the same window not tracked yet'
-        : `SOL $${s.currentPriceUsd.toFixed(2)}, ${s.priceDeltaPct >= 0 ? 'up' : 'down'} ${Math.abs(s.priceDeltaPct).toFixed(2)}% in the same window`;
-    return `Sentiment in this ${series.label}: ${s.currentClassification} ${s.currentValue}, ${deltaWord} ${fromWord}, ${priceWord}.`;
-  })();
-  // House odds, v2 preview only. Display only, settlement today is
-  // still parimutuel, winners split the pot. Odds move with the live
-  // price, with time left, with money flow, and with the sentiment
-  // shift for this series window, see houseOdds.ts section 2.6.
+  // House odds, v2, live. Winners are paid stake x locked odds from
+  // the house pool. Odds move with the live price, with time left,
+  // with money flow, and with the sentiment shift for this series
+  // window, see houseOdds.ts section 2.6.
   const sentimentDelta = sentimentShift !== null ? sentimentShift.delta : 0;
   const house = livePrice && threshold !== null && timeLeft > 0
     ? houseOdds({
@@ -452,12 +433,12 @@ export default function App() {
       </div>
 
       <h1 className="hero">{displayQuestion} <em>Every price leaves a trail.</em></h1>
-      <p className="lede">Gerda is a yes or no prediction market. Pick a time, bet on the outcome, the market settles on its own, {isHouse ? 'winners are paid stake x locked odds from the house pool.' : 'winners split the pot.'}</p>
+      <p className="lede">Gerda is a yes or no prediction market. Pick a time, bet on the outcome, the market settles on its own, winners are paid stake x locked odds from the house pool.</p>
 
       <div className="steps">
         <div className="step"><div className="num">01</div><div className="t">Pick a time</div><p>30 minutes, 1 hour, 4 hours or 1 day. The market is already there.</p></div>
-        <div className="step"><div className="num">02</div><div className="t">Bet Yes or No</div><p>Odds move with the pot.</p></div>
-        <div className="step"><div className="num">03</div><div className="t">Claim your share</div><p>{isHouse ? 'Winners are paid stake x locked odds from the house pool. Losers get nothing back.' : 'Winners split the pot. Losers get nothing back.'}</p></div>
+        <div className="step"><div className="num">02</div><div className="t">Bet Yes or No</div><p>Odds move with price, time, money flow and sentiment.</p></div>
+        <div className="step"><div className="num">03</div><div className="t">Claim your share</div><p>Winners are paid stake x locked odds from the house pool. Losers get nothing back.</p></div>
       </div>
 
       <div className="tape" aria-hidden="true"><span>{tapeText}{tapeText}</span></div>
@@ -496,15 +477,6 @@ export default function App() {
           <div className="price">No price</div>
         )}
         <p className="meta">{livePrice ? `Source: ${livePrice.source}, updated ${livePrice.ageSeconds}s ago` : (priceError || 'Loading live price, retrying every 10 seconds.')}</p>
-        {sentimentShiftText !== null && sentiment?.fearGreed && (
-          <div className="sentiment-shift">
-            <span className={`sent-dot ${fearGreedClassName(sentiment.fearGreed.classification)}`} />
-            {sentimentShiftText}
-            {sentiment.globalMetrics ? ` BTC dominance ${sentiment.globalMetrics.btcDominance.toFixed(1)}%.` : ''}
-            {sentiment.trending && sentiment.trending.length > 0 ? ` Trending: ${sentiment.trending.join(', ')}.` : ''}
-            <span className="sent-note"> via CoinMarketCap, market wide, not per coin. Fear and Greed is a daily index, so it usually does not move inside a {series.label} window, the SOL price shift is the live reaction. The shift moves the frontend house odds preview, the program does not take sentiment yet.</span>
-          </div>
-        )}
         <p style={{ fontFamily: 'Georgia, serif', margin: '10px 0 0' }}>{displayQuestion}{threshold !== null ? ` Threshold $${threshold.toFixed(2)}, strictly above means Yes wins.` : ''}</p>
       </section>
       </div>
@@ -565,14 +537,7 @@ export default function App() {
                   {betAmountNum} USDC on {betSide === SIDE_YES ? 'Yes' : 'No'} at {formatOdds(betSide === SIDE_YES ? house.yesOdds : house.noOdds)} pays {payoutFor(betAmountNum, betSide === SIDE_YES ? house.yesOdds : house.noOdds).toFixed(2)} USDC if {betSide === SIDE_YES ? 'Yes' : 'No'} wins.
                 </p>
               )}
-              {isHouse ? (
-                <p>Odds are locked at bet time. Winners are paid stake x locked odds from the house pool.</p>
-              ) : (
-                <p>Odds are locked at bet time in v2. Settlement today is still parimutuel, winners split the pot.</p>
-              )}
-              {sentimentDelta !== 0 && (
-                <p>Odds move with sentiment: {sentimentDelta > 0 ? 'up' : 'down'} {Math.abs(sentimentDelta)} in this {series.label}.</p>
-              )}
+              <p>Odds are locked at bet time. Winners are paid stake x locked odds from the house pool.</p>
             </div>
           )}
           {isHouse && (
@@ -661,7 +626,7 @@ export default function App() {
             </div>
             <nav aria-label="Footer navigation"><a href="#pick">Pick a time</a><a href="#market">Market</a><a href="#bet">Bet</a></nav>
           </div>
-          <p className="footer-note">Pick a time. Bet Yes or No. {isHouse ? 'Winners are paid stake x locked odds from the house pool.' : 'Winners split the pot.'} No real money is involved.</p>
+          <p className="footer-note">Pick a time. Bet Yes or No. Winners are paid stake x locked odds from the house pool. No real money is involved.</p>
         </div>
         <div className="footer-giant" aria-hidden="true">GERDA</div>
         <p className="footer-powered">Powered by <a href="https://www.helius.dev" target="_blank" rel="noopener">Helius</a> · <a href="https://pyth.network" target="_blank" rel="noopener">Pyth</a> · <a href="https://solana.com" target="_blank" rel="noopener">Solana</a></p>

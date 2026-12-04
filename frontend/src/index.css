@@ -38,14 +38,6 @@ h1.hero em { font-family: Georgia, serif; font-style: italic; text-transform: no
 .pricecard .pct-up { color: #166534; }
 .pricecard .pct-down { color: #991b1b; }
 .pricecard .meta { font-family: ui-monospace, monospace; font-size: 13px; }
-.sentiment-shift { font-family: ui-monospace, monospace; font-size: 13px; line-height: 1.6; margin-top: 10px; border-top: 2px solid #000; padding-top: 10px; }
-.sent-dot { display: inline-block; width: 10px; height: 10px; border-radius: 50%; margin-right: 6px; border: 2px solid #000; vertical-align: middle; }
-.sent-extreme-fear { background: #dc2626; }
-.sent-fear { background: #ea580c; }
-.sent-neutral { background: #a16207; }
-.sent-greed { background: #16a34a; }
-.sent-extreme-greed { background: #15803d; }
-.sent-note { color: #333; }
 .card { border: 3px solid #000; background: #fff; color: #000; padding: 16px; box-shadow: 6px 6px 0 #ffd400; margin-bottom: 16px; }
 .card h2 { margin: 0 0 8px; font-size: 22px; text-transform: uppercase; }
 .card p { font-family: Georgia, serif; font-size: 15px; line-height: 1.5; }

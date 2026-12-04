@@ -1,10 +1,7 @@
 // Gerda house odds, v2. Same formula as HOUSE_ODDS_DESIGN.md section 2,
-// same constants. In parimutuel markets this is a preview only:
-// settlement there is still parimutuel, winners split the pot, and
-// these odds do not change what Claim pays. In house mode markets
-// the same formula drives the live odds display and the cash out
-// value; the program locks the odds on chain at bet time. Do not use
-// this file to settle anything.
+// same constants. In house mode markets this formula drives the live
+// odds display and the cash out value; the program locks the odds on
+// chain at bet time. Do not use this file to settle anything.
 
 export const HOUSE_SIGMA_HOURLY = 0.015;
 export const HOUSE_OVERROUND = 1.05;
