@@ -143,7 +143,24 @@ async function sb(path: string, method: string, body?: unknown, prefer?: string)
     body: body === undefined ? undefined : JSON.stringify(body),
   });
   const text = await res.text();
-  if (!res.ok) throw new Error(`Supabase request failed (${res.status})`);
+  if (!res.ok) {
+    // Include what PostgREST actually said, so a failure is
+    // diagnosable instead of a bare status. The body holds only a
+    // Postgres code and message, for example 42501, "permission
+    // denied for table bets", never a key. Before this, a missing
+    // GRANT surfaced as just "Supabase request failed (403)" and
+    // looked like an RLS or key problem when it was neither.
+    let detail = '';
+    try {
+      const parsed = JSON.parse(text);
+      const code = typeof parsed.code === 'string' ? parsed.code : '';
+      const msg = typeof parsed.message === 'string' ? parsed.message : '';
+      detail = [code, msg].filter(Boolean).join(' ');
+    } catch {
+      detail = '';
+    }
+    throw new Error(`Supabase request failed (${res.status})${detail ? `: ${detail}` : ''}`);
+  }
   if (!text) return null;
   return JSON.parse(text);
 }

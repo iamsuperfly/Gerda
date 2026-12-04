@@ -6,7 +6,10 @@ Project ref: qnhjozcvuniybiqstyax
 Region: West EU (Ireland), eu-west-1
 Plan: Free, Nano
 Account: sendamailtosuperfly@gmail.com
-Status: ready, empty, no tables yet (created 4 Dec 2026)
+Status: ready, schema applied 4 Dec 2026 (three tables, RLS on,
+one policy only on `share_codes`). The grants migration below
+is NOT applied yet: every `/api/bets` call fails with 403 until
+it is. See "How to apply" and the grants note.
 
 ## What lives here
 
@@ -16,11 +19,15 @@ dashboard only runs it, never the other way round. Do not change
 the schema by clicking in the dashboard without writing the
 change here first.
 
-Current migration:
+Current migrations, apply in order:
 
 - `migrations/20261204_create_users_bets_share_codes.sql`
   Creates `users`, `bets`, and `share_codes`, with indexes and
   Row Level Security enabled on all three.
+- `migrations/20261204_grant_api_access.sql`
+  Grants the Data API roles access to those tables. Without it
+  every call fails with 403, "permission denied for table". See
+  the grants note below.
 
 ## What each table is for, in plain language
 
@@ -86,7 +93,42 @@ are never in this repo, never in the SQL, and never in this
 README. The service role key lives server side only, in Vercel
 env vars.
 
+## Grants: why the tables need them, not just RLS
+
+Grants and RLS are separate layers. A grant decides whether a
+role can touch a table at all. RLS decides which rows it sees.
+The service role key bypasses RLS, but it does NOT bypass
+Postgres privilege checks, so without a grant even the service
+role gets 42501, "permission denied for table".
+
+Supabase stopped auto-granting Data API access to new tables:
+new projects from 30 May 2026, all projects from 30 Oct 2026.
+A new table in `public` now starts with no API access at all,
+for every role, until it is granted explicitly. The Gerda
+project was created in December 2026 and the tables were
+created 4 Dec 2026, after that change, so none of them had
+any grant. That is why the keeper's post-settle refresh failed
+on 4 Dec 2026 at 20:30 WAT with 403 on both resolved markets,
+and why a plain list call failed the same way: the signature
+checked out, the chain read worked, and the first Supabase
+call failed. An RLS denial would look different, an empty
+result, or "new row violates row-level security policy", not
+"permission denied".
+
+The grants in `20261204_grant_api_access.sql` are narrow on
+purpose: full read and write on all three tables to
+`service_role` only, and SELECT on `share_codes` only to
+`anon`, so the one anon SELECT policy can actually run. No
+grant to `anon` on `users` or `bets`, no grant to
+`authenticated` (Gerda does not use Supabase Auth), never
+GRANT ALL. RLS stays on exactly as before.
+
 ## How to apply
+
+Apply the migrations in order. The first file was already
+applied 4 Dec 2026; the grants file is new and must be applied
+next. Grants take effect immediately, no Vercel redeploy is
+needed for them.
 
 Option 1, dashboard (simplest, no install):
 
@@ -95,7 +137,9 @@ Option 1, dashboard (simplest, no install):
 3. Open `migrations/20261204_create_users_bets_share_codes.sql`
    from this repo, copy the whole file, paste it into the SQL
    Editor, and run it.
-4. Check the Tables page: `users`, `bets`, and `share_codes`
+4. Then open `migrations/20261204_grant_api_access.sql`, copy
+   the whole file, paste it into a new query, and run it.
+5. Check the Tables page: `users`, `bets`, and `share_codes`
    should all be there, with RLS enabled.
 
 Option 2, Supabase CLI:
@@ -109,4 +153,5 @@ Option 2, Supabase CLI:
 After applying, verify in the dashboard: three tables, RLS on
 for each, one policy only, `share_codes_anon_select_by_code`
 on `share_codes`, no policies on `users` or `bets`, and the
-indexes listed in the migration file.
+indexes listed in the migration file. Then verify live: a
+signed call to `/api/bets` list must return 200, not 403.
