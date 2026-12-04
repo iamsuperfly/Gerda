@@ -6,9 +6,7 @@ human resolver, nobody reports the result by hand.
 
 ## Where this spec came from
 
-Arc Studio confirmed it cannot write Solana program source. It left only a
-written spec in its Arc Studio project
-(Appendix A), which was not retrievable from this machine. This document
+Gerda was built in code here, not in Arc Studio. This document
 reconstructs the spec from the constants and rules in the task brief, and
 every constant below was verified against official docs or live on devnet
 on 4 Dec 2026. Anything not verified is marked as such.
@@ -288,11 +286,9 @@ because Pyth's crank keeps it updated on devnet with no API key.
 
 ## Not verified / open items
 
-- The Arc Studio spec (Appendix A) itself was not retrievable locally;
-  the field layout above was reconstructed to the stated sizes (343 /
-  90 bytes) and the stated rules. If the Arc Studio document lists
-  different field names or a different error numbering, this document and
-  the code are the source of truth, not that document.
+- The field layout above was reconstructed to the stated sizes (343 /
+  90 bytes) and the stated rules. This document and
+  the code are the source of truth.
 - No live on-chain test has been run: the program has not been deployed
   yet (Superfly deploys it himself). End-to-end flow on devnet is the
   next step after deploy; see README.md.

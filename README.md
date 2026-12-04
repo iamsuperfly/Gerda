@@ -217,3 +217,5 @@ The program is deployed upgradeable by default, the wallet you deploy from stays
 ## License
 
 MIT
+
+Note: RUN_LOG.md is a local working log only, it is not pushed to GitHub from 5 Dec 2026 onward.
