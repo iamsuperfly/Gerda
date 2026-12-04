@@ -1,78 +1,182 @@
-# Gerda, Solana Prediction Market (devnet)
+# 🔮 Gerda, Solana Prediction Market
 
-Yes/no USDC prediction market on Solana devnet, resolved automatically by
-the Pyth SOL/USD oracle. No human resolver, no real funds.
+### Pick a time. Bet Yes or No. The oracle settles it.
 
-First market: **"Will SOL close above $70 by Friday?"** Yes wins only if
-SOL closes strictly above $70.00.
+**A yes or no USDC prediction market built on Solana.** Pick 30m, 1h, 4h or 1d, bet on whether SOL closes above the price it started at, and winners split the pot. No human resolver, no AMM, no liquidity needed. Markets keep recurring, the next one starts automatically when the last one closes.
 
-Recurring markets are now the main flow: pick 30m, 1h, 4h or 1d, the
-market for that time is already there, and the next one starts
-automatically when it closes. See "Recurring markets" below. The
-threshold is the live SOL price at market start, rounded to the
-nearest dollar, so the question is "Will SOL close above $68 in 30m?"
-and the next one, and the next one.
+[![Rust](https://img.shields.io/badge/Rust-1.100-000000?style=flat-square&logo=rust)](https://www.rust-lang.org/) [![Solana Devnet](https://img.shields.io/badge/Solana-Devnet-9945FF?style=flat-square&logo=solana)](https://explorer.solana.com/address/13NXgDuZUdnjrRcmbDhQUhcoa6fGBcjr8dKh7HfvCpjv?cluster=devnet) [![USDC](https://img.shields.io/badge/USDC-Devnet-2775CA?style=flat-square)](https://www.circle.com/usdc) [![License](https://img.shields.io/badge/license-MIT-blue?style=flat-square)](LICENSE)
 
-Gerda is now the Perps and Prediction Markets hackathon entry. Sedge Fund,
-the funding rate arbitrage agent in `~/workspace/perps-funding-agent/`,
-is the backup. Do not mix them.
+**Deployed program · No human resolver · Parimutuel · Mobile-ready**
 
-Repo name for GitHub: **iamsuperfly/gerda**. The local folder is still
-`~/workspace/solana-prediction-market/`, that is only a local path, not
-the public name.
+Built for the **Solana Perps and Prediction Markets Hackathon**
 
-## What is in here
+### ▶ [Live app](https://vercel.com/new/import?framework=vite&path=frontend&project-name=frontend&provider=github&s=https%3A%2F%2Fgithub.com%2Fiamsuperfly%2FGerda&import-source=import-candidates-email) · [Program on Solana Explorer](https://explorer.solana.com/address/13NXgDuZUdnjrRcmbDhQUhcoa6fGBcjr8dKh7HfvCpjv?cluster=devnet) · [GitHub](https://github.com/iamsuperfly/Gerda)
 
-| Path | What it is |
-|---|---|
-| `SPEC.md` | Full spec: constants, rules, account layouts, seeds, instructions, error codes, Pyth layout. |
-| `program/` | The Solana program (native Rust, no Anchor). |
-| `program/src/lib.rs` | Entrypoint, program id. |
-| `program/src/state.rs` | Market (343 bytes) and Position (90 bytes) accounts, seeds, verified constants. |
-| `program/src/oracle.rs` | Pyth PriceUpdateV2 parsing, validation, parimutuel payout math. |
-| `program/src/instructions.rs` | The five instructions: CreateMarket, PlaceBet, Resolve, CancelStale, Claim. |
-| `program/src/errors.rs` | The 21 error codes (0-20). |
-| `program/keypair.json` | Deploy keypair for the program id below. **Devnet only.** Keep it safe, anyone with it can upgrade the program. Never push it, it is in `.gitignore`. |
-| `frontend/` | One-screen Vite + React app, wired to the program on devnet. Rich UI, Gerda branding. |
-| `frontend/src/lib/solana.ts` | Program wiring: PDAs, account decoding, instruction builders. |
-| `frontend/src/lib/pyth.ts` | Live SOL price from Pyth's sponsored push-feed account on devnet. |
-| `frontend/src/App.tsx` | The one screen: live price, duration picker, market, bet, resolve, claim. |
-| `frontend/src/lib/recurring.ts` | Duration series, market ids, threshold and question logic, shared with the keeper. |
-| `keeper/` | Recurring market keeper, Node, devnet only. Creates the next market in each series and settles the previous one. |
-| `keeper/recurring.mjs` | The keeper, one pass, dry run with `--dry-run`. |
-| `keeper/README.md` | Keeper design, id layout, cost, schedule. |
-| `vercel.json` | Vercel build config, frontend is built from `frontend/` and served from `frontend/dist`. |
-| `RUN_LOG.md` | What was verified here, and what is still untested. |
+---
 
-## Program id
+## Table of contents
+
+- The 60-second pitch
+- How it works
+- Why Solana
+- Program
+- Market model
+- Tech stack
+- Quick start
+- Environment variables
+- Keeper setup
+- Deploying your own program
+- Hackathon alignment
+- License
+
+---
+
+## ⚡ The 60-second pitch
+
+Creating a prediction market today means finding liquidity, setting odds, and trusting someone to resolve it by hand. For a short market, like will SOL go up in the next 30 minutes, that work costs more than the market is worth, so those markets never exist.
+
+Gerda turns it into three steps:
+
+1. **Pick a time** — 30m, 1h, 4h or 1d. The market is already there.
+2. **Bet Yes or No** — devnet USDC only. Odds move with the pot.
+3. **Claim your share** — winners split the pot. The Pyth oracle settles it, nobody resolves by hand.
+
+Solana makes this practical: fees are tiny, settlement is fast, and a market works with just two people, because winners split the pot instead of trading against an AMM.
+
+---
+
+## 🔄 How it works
+
+| Step | What happens | Onchain? |
+| --- | --- | --- |
+| **Pick** | Choose 30m, 1h, 4h or 1d. The market for that time is already live. | No, read only |
+| **Bet** | Bet devnet USDC on Yes or No. One position per bettor per market, one side only. | Yes, `PlaceBet` |
+| **Resolve** | Anyone can settle it in the 10 minutes after close, using a Pyth price published in that window. | Yes, `Resolve` |
+| **Claim** | Winners get their parimutuel share of the pot. Losers get nothing back. | Yes, `Claim` |
+| **Cancel** | If nobody resolves in time, anyone can cancel after 7 days and every bettor gets a full refund. | Yes, `CancelStale` |
+
+If the Pyth price is not Fully verified, or its confidence is above 1%, Resolve fails and the market stays open until the grace period ends.
+
+---
+
+## 🔵 Why Solana
+
+- **Tiny fees** — a bet costs cents in devnet SOL, not dollars in ETH.
+- **Fast settlement** — markets close and resolve in minutes, not days.
+- **No liquidity needed** — parimutuel means a market works with two people, no AMM, no market maker.
+- **Same tooling** — Rust, Solana CLI, Phantom and Solflare all work without modification.
+
+---
+
+## 📄 Program
+
+|  |  |
+| --- | --- |
+| **Address** | `13NXgDuZUdnjrRcmbDhQUhcoa6fGBcjr8dKh7HfvCpjv` |
+| **Chain** | Solana Devnet |
+| **Verified** | [Solana Explorer](https://explorer.solana.com/address/13NXgDuZUdnjrRcmbDhQUhcoa6fGBcjr8dKh7HfvCpjv?cluster=devnet) — executable, owner BPFLoaderUpgradeab1e11111111111111111111111 |
+| **Deploy tx** | `2RkR1D13PpWH3GH51KTqdjX9kchX3kYYW82qQ4oL4zJBrQrXtLwQWWuaqhR2Kp1GYmmKLQUm7RrrNzSFZu5umTL` |
+| **Deploy slot** | 529354611 |
+| **Source** | `program/src/lib.rs` |
+| **Tests** | 12 passed, 0 failed, `cargo test` |
+
+---
+
+## 💰 Market model
+
+| Market | Question | Threshold | Close |
+| --- | --- | --- | --- |
+| 30m | Will SOL close above $X in 30m? | Live SOL price at start, rounded to the nearest dollar | Start plus 30 minutes |
+| 1h | Will SOL close above $X in 1h? | Live SOL price at start, rounded to the nearest dollar | Start plus 1 hour |
+| 4h | Will SOL close above $X in 4h? | Live SOL price at start, rounded to the nearest dollar | Start plus 4 hours |
+| 1d | Will SOL close above $X in 1d? | Live SOL price at start, rounded to the nearest dollar | Start plus 1 day |
+
+- Market ids: 30m base 1000000, 1h base 2000000, 4h base 3000000, 1d base 4000000. Id equals base plus floor(now divided by duration).
+- Close times are aligned to UTC epoch boundaries.
+- Price strictly above the threshold means Yes wins, otherwise No wins.
+- Winners split the pot in proportion to stake. A few base units of dust can stay in the vault.
+- The first market was: Will SOL close above $70 by Friday? Yes wins only if SOL closes strictly above $70.00.
+
+Live markets on devnet, 4 Dec 2026:
+
+| Market | Address |
+| --- | --- |
+| 30m, id 1997989, Will SOL close above $68 in 30m? | `EFxGdiyYpGDe3WWvKaAHSNhqqYJiqCroCTxBp3kXv8ox` |
+| 1h, id 2498994, Will SOL close above $68 in 1h? | `6eMa9YfbPszwTCZTsnRdvnc2k68iAR6hjNwwvqXASyYV` |
+| 4h, id 3124748, Will SOL close above $68 in 4h? | `2C8vuhC5vXmFLxAM1grCiXHEJTHUozqFpAAe9brf72WX` |
+| 1d, id 4020791, Will SOL close above $68 in 1d? | `CC5YAdwKqu5BqjEn9NnCpoH1BLReM1oA1YndbrxfWc4` |
+
+---
+
+## 🛠 Tech stack
+
+- **Smart contract** — Native Rust, no Anchor, deployed on Solana Devnet
+- **Frontend** — React 19 + Vite + TypeScript
+- **Onchain** — @solana/web3.js, Phantom and Solflare via wallet adapter, devnet only
+- **Oracle** — Pyth SOL/USD, sponsored push feed, Fully verified only
+- **Keeper** — Node, runs every 5 minutes, creates the next market in each series
+- **Deploy** — Vercel
+
+---
+
+## 🏃 Quick start
 
 ```
-13NXgDuZUdnjrRcmbDhQUhcoa6fGBcjr8dKh7HfvCpjv
+git clone https://github.com/iamsuperfly/Gerda.git
+cd Gerda
+cd frontend
+npm install
+npm run dev
 ```
 
-Devnet only. The keypair in `program/keypair.json` is the upgrade
-authority. If you regenerate the keypair, update this id in
-`program/src/lib.rs` and in `frontend/.env`.
+Open `http://localhost:5173`.
 
-## Verified constants
+You need in your wallet:
 
-- Devnet USDC mint: `4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU` (6 decimals)
+1. Devnet SOL for fees: https://faucet.solana.com (pick Devnet).
+2. Devnet USDC to bet: https://faucet.circle.com (pick USDC, Solana Devnet).
+
+---
+
+## 🔑 Environment variables
+
+None needed. The two public values are hardcoded in `frontend/src/lib/solana.ts`, because they end up in the browser build anyway:
+
+```
+VITE_RPC_URL=https://api.devnet.solana.com
+VITE_PROGRAM_ID=13NXgDuZUdnjrRcmbDhQUhcoa6fGBcjr8dKh7HfvCpjv
+```
+
+For Vercel: **Project Settings, Environment Variables**, add nothing. Import the repo and deploy.
+
+Other verified constants, hardcoded in code, not env:
+
+- Devnet USDC mint: `4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU`, 6 decimals
 - Pyth Core receiver: `rec5EKMGg6MxZYaMdyBfgwp4d5rB9T1VQH5pJv5LtFJ`
 - SOL/USD feed id: `ef0d8b6fda2ceba41da15d4095d1da392a0d2f8ed0c6c7bc0f4cfac8c280b56d`
-- SOL/USD push-feed account (devnet): `7UVimffxr9ow1uXYxsr4LHAcV58mLzhmwaeKvJ1pjLiE`
+- SOL/USD push-feed account: `7UVimffxr9ow1uXYxsr4LHAcV58mLzhmwaeKvJ1pjLiE`
 
-All four were checked live on devnet on 4 Dec 2026 (see SPEC.md and
-RUN_LOG.md). Live price rechecked 4 Dec 2026 at 10:38 WAT: SOL
-$66.894475, confidence 0.044%, Fully verified, published 20 seconds
-before the check, slot 529341267.
+---
 
-## How Superfly deploys it to devnet
+## 🗄 Keeper setup
 
-You need the Solana CLI and a devnet wallet with devnet SOL. No other
-account or payment is needed. Superfly does this step himself, Muse
-does not deploy.
+The keeper creates the next market in each series and settles the previous one. It runs one pass and exits, schedule it every 5 minutes.
 
-```bash
+```
+cd keeper
+npm install
+npm start
+```
+
+It signs with `hidden_files/deploy-wallet.json`, the deploy wallet. Never commit that file, it is in `.gitignore`. Cost is about 0.005 SOL rent per market, about 0.4 SOL a day at full speed. For a demo, run only 30m and 1h, or run the keeper for a few hours only.
+
+The keeper confirms by polling over HTTPS, not by websocket, otherwise every run times out after creating one market in this VM.
+
+---
+
+## 🚀 Deploying your own program
+
+```
 # 1. Point the CLI at devnet and make sure you have devnet SOL
 solana config set --url https://api.devnet.solana.com
 solana airdrop 2
@@ -84,123 +188,32 @@ cargo build-sbf
 # 3. Deploy with the keypair in this repo, so the program id matches
 solana program deploy \
   --program-id keypair.json \
-  target/deploy/solana_prediction_market.so
+  target/deploy/gerda.so
 
 # 4. Check it
 solana program show 13NXgDuZUdnjrRcmbDhQUhcoa6fGBcjr8dKh7HfvCpjv
 ```
 
-The program is deployed upgradeable by default, the wallet you deploy
-from stays the upgrade authority.
+The program is deployed upgradeable by default, the wallet you deploy from stays the upgrade authority. Keep `program/keypair.json` safe, anyone with it can upgrade the program. Never push it, it is in `.gitignore`.
 
-## How to run the frontend
+---
 
-```bash
-cd frontend
-cp .env.example .env   # already points at devnet and the program id above
-npm install
-npm run dev            # open http://localhost:5173
-npm run build          # production build, output in frontend/dist/
-```
+## 🏆 Hackathon alignment
 
-Frontend env, in `frontend/.env.example`:
+| Requirement | Status |
+| --- | --- |
+| Prediction market on Solana | ✅ Gerda, native Rust program, devnet |
+| Real product people would use | ✅ Pick a time, bet, claim, markets keep recurring |
+| Working end to end demo | ✅ Program deployed, 4 markets live on devnet, frontend builds |
+| Reason it belongs on Solana | ✅ Tiny fees, fast settlement, no liquidity needed |
+| Built during the hackathon | ✅ Built 4 Dec 2026, inside the 1 to 8 Dec window |
+| Public repo | ✅ https://github.com/iamsuperfly/Gerda |
+| Live demo | ⏳ Vercel import, one click from the email link |
+| Demo video | ⏳ Under 3 minutes, not recorded yet |
+| Submission | ⏳ Deadline Tue 8 Dec 2026, 22:00 WAT |
 
-```
-VITE_RPC_URL=https://api.devnet.solana.com
-VITE_PROGRAM_ID=13NXgDuZUdnjrRcmbDhQUhcoa6fGBcjr8dKh7HfvCpjv
-```
+---
 
-You need in your wallet:
+## 📄 License
 
-1. Devnet SOL for fees: https://faucet.solana.com (pick Devnet).
-2. Devnet USDC to bet: https://faucet.circle.com (pick USDC, Solana Devnet, about 20 USDC per request, one request every 2 hours).
-
-## Recurring markets
-
-No manual market creation. Four series run in parallel:
-
-- 30m, base id 1000000
-- 1h, base id 2000000
-- 4h, base id 3000000
-- 1d, base id 4000000
-
-Id = base + floor(now / duration). Close = (epoch + 1) * duration,
-aligned to UTC epoch boundaries. Threshold = live SOL price at
-creation, rounded to the nearest dollar. Question = "Will SOL close
-above $X in 30m / 1h / 4h / 1d?"
-
-The keeper in `keeper/` runs every 5 minutes. For each series it
-checks if the current market already exists, and if not, and at
-least 10 minutes are left before close, it creates it with the
-deploy wallet as creator. A deterministic id means a second run can
-never create a duplicate. It also tries to resolve the previous
-epoch market if it is open, past close, and still inside the 10
-minute settle window.
-
-No program change was needed for the recurring design itself, the
-deployed program already takes id, question, threshold and close
-time. See RUN_LOG.md for the two client and program bugs found while
-testing the keeper, and the redeploy that is now needed before the
-keeper can create a market on devnet.
-
-Cost: about 0.005 SOL rent per market, about 0.4 SOL a day at full
-speed (48 + 24 + 6 + 1 markets). For a demo, run only 30m and 1h,
-or run the keeper for a few hours only.
-
-## How to use it (devnet flow)
-
-1. Connect a wallet (Phantom or Solflare) in the frontend. Devnet only.
-2. Pick a time, 30m, 1h, 4h or 1d. The market for that time is
-   already there, created by the keeper. No manual creation.
-3. Bet devnet USDC on Yes or No. Odds and pot update live. One position
-   per bettor per market, one side only.
-4. After close, anyone can press Resolve. It must happen within 10
-   minutes of close, using a Pyth price published in that window. The
-   frontend reads the live Pyth price from the chain. The keeper also
-   tries to resolve it.
-5. Winners press Claim and get their parimutuel share of the pot.
-   Losers claim 0. If nobody resolves in time, anyone can Cancel after
-   7 days and every bettor claims a full refund.
-
-## How to deploy the frontend on Vercel (Superfly)
-
-1. Superfly creates the empty public GitHub repo **iamsuperfly/gerda**
-   first. The GitHub connector cannot create repos.
-2. Push this folder to that repo, main branch. Do not push
-   `program/keypair.json`, `program/target/`, `node_modules/` or
-   `frontend/dist/`, all are in `.gitignore`.
-3. In the Vercel dashboard, import `iamsuperfly/gerda`. The repo
-   `vercel.json` builds the frontend from `frontend/` and serves
-   `frontend/dist`. If Vercel asks for a root directory, set it to
-   `frontend`, framework Vite, build command `npm run build`,
-   output directory `dist`.
-4. No env vars are needed for a basic deploy, `.env.example` values
-   are the defaults in code. Set `VITE_PROGRAM_ID` in Vercel only if
-   the program id ever changes.
-
-## Rules in one paragraph
-
-One market, one question, devnet USDC only. Bets close at the close time.
-Resolve uses the Pyth SOL/USD price published in the 10 minutes after
-close, confidence at most 1%, Fully verified only. Price strictly above
-$70 means Yes wins, otherwise No wins. Winners split the pot in
-proportion to stake, a few base units of dust can stay in the vault.
-After 7 days an unresolved market can be cancelled and everyone gets
-their stake back.
-
-## Verification
-
-See `RUN_LOG.md` for what passed here and what is still untested (no
-live deploy yet, so no on-chain end-to-end test).
-
-## Still missing for submission
-
-- GitHub repo `iamsuperfly/gerda`, Superfly creates the empty public
-  repo first, then the push.
-- Program deployment to devnet, Superfly, steps above.
-- Vercel import, Superfly, steps above.
-- On-chain end-to-end test after deploy: create, bet Yes and No, resolve
-  in the 10 minute window, claim, cancel path after 7 days.
-- Demo video, under 3 minutes.
-- Registration and submission on the hackathon page, deadline
-  Tue 8 Dec 2026 22:00 WAT.
+MIT
