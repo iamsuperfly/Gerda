@@ -1,16 +1,13 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import { PublicKey, Transaction } from '@solana/web3.js';
+import { Transaction } from '@solana/web3.js';
 import { useConnection, useWallet } from '@solana/wallet-adapter-react';
 import { WalletMultiButton } from '@solana/wallet-adapter-react-ui';
 import {
   FIRST_MARKET_QUESTION,
   FIRST_MARKET_THRESHOLD_MICRO_USD,
-  GRACE_PERIOD_SECS,
-  SETTLEMENT_WINDOW_SECS,
   SIDE_NO,
   SIDE_YES,
   baseUnitsToUsdc,
-  cancelStaleIx,
   claimIx,
   connection as makeConnection,
   createMarketIx,
@@ -22,21 +19,16 @@ import {
   positionPda,
   resolveIx,
   usdcToBaseUnits,
-  vaultPda,
 } from './lib/solana';
 import { fetchLiveSolPrice, type LivePrice } from './lib/pyth';
 
 const STATUS_LABEL = ['Open', 'Resolved', 'Cancelled'];
-const PROGRAM_ID = '13NXgDuZUdnjrRcmbDhQUhcoa6fGBcjr8dKh7HfvCpjv';
-const USDC_MINT = '4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU';
-const FEED_ID = 'ef0d8b6fda2ceba41da15d4095d1da392a0d2f8ed0c6c7bc0f4cfac8c280b56d';
+const RESOLVE_WINDOW = 600;
 
 export default function App() {
   const { connection } = useConnection();
   const { publicKey, sendTransaction } = useWallet();
   const [livePrice, setLivePrice] = useState<LivePrice | null>(null);
-  const [creatorInput, setCreatorInput] = useState('');
-  const [marketId, setMarketId] = useState('0');
   const [market, setMarket] = useState<ReturnType<typeof decodeMarket> | null>(null);
   const [marketError, setMarketError] = useState('');
   const [position, setPosition] = useState<ReturnType<typeof decodePosition> | null>(null);
@@ -47,22 +39,16 @@ export default function App() {
   const [busy, setBusy] = useState('');
   const [notice, setNotice] = useState('');
 
-  const creator = useMemo(() => {
-    try {
-      return new PublicKey(creatorInput || publicKey?.toBase58() || '');
-    } catch {
-      return null;
-    }
-  }, [creatorInput, publicKey]);
+  const creator = useMemo(() => publicKey ?? null, [publicKey]);
 
   const marketAddress = useMemo(() => {
     if (!creator) return null;
     try {
-      return marketPda(creator, BigInt(marketId || '0'))[0];
+      return marketPda(creator, BigInt(0))[0];
     } catch {
       return null;
     }
-  }, [creator, marketId]);
+  }, [creator]);
 
   const loadMarket = useCallback(async () => {
     if (!marketAddress) return;
@@ -71,7 +57,7 @@ export default function App() {
     const info = await conn.getAccountInfo(marketAddress);
     if (!info) {
       setMarket(null);
-      setMarketError('No market at this address yet. Create it below.');
+      setMarketError('No market yet. Create it below.');
       return;
     }
     setMarket(decodeMarket(marketAddress, info.data));
@@ -101,12 +87,11 @@ export default function App() {
   }, [loadMarket]);
 
   useEffect(() => {
-    if (publicKey && !creatorInput) setCreatorInput(publicKey.toBase58());
     if (!closeInput) {
       const d = new Date(Date.now() + 24 * 60 * 60 * 1000);
       setCloseInput(d.toISOString().slice(0, 16));
     }
-  }, [publicKey, creatorInput, closeInput]);
+  }, [closeInput]);
 
   async function run(label: string, build: () => Promise<Transaction>) {
     if (!publicKey) {
@@ -119,10 +104,10 @@ export default function App() {
       const tx = await build();
       const sig = await sendTransaction(tx, connection);
       await connection.confirmTransaction(sig, 'confirmed');
-      setNotice(`${label} confirmed: ${sig}`);
+      setNotice(`${label} confirmed.`);
       await loadMarket();
-    } catch (e) {
-      setNotice(`${label} failed: ${e instanceof Error ? e.message : String(e)}`);
+    } catch {
+      setNotice(`${label} failed, try again.`);
     } finally {
       setBusy('');
     }
@@ -137,14 +122,10 @@ export default function App() {
     market !== null &&
     market.status === 0 &&
     now >= Number(market.closeTs) &&
-    now <= Number(market.closeTs) + SETTLEMENT_WINDOW_SECS;
-  const canCancel =
-    market !== null &&
-    market.status === 0 &&
-    now >= Number(market.closeTs) + GRACE_PERIOD_SECS;
+    now <= Number(market.closeTs) + RESOLVE_WINDOW;
   const tapeText = livePrice
-    ? `SOL $${livePrice.priceUsd.toFixed(2)}  |  YES ${yesOdds}%  |  NO ${noOdds}%  |  THRESHOLD $70.00  |  DEVNET USDC ONLY  |  PYTH FULLY VERIFIED  |  `
-    : 'LOADING LIVE SOL PRICE FROM PYTH  |  DEVNET USDC ONLY  |  ';
+    ? `SOL $${livePrice.priceUsd.toFixed(2)}  |  YES ${yesOdds}%  |  NO ${noOdds}%  |  THRESHOLD $70.00  |  `
+    : 'LOADING LIVE SOL PRICE  |  ';
 
   return (
     <div className="page">
@@ -154,22 +135,21 @@ export default function App() {
       </header>
 
       <div className="evidence">
-        <span className="dot" />LIVE ON DEVNET{' '}
+        <span className="dot" />LIVE{' '}
         {livePrice ? (
-          <>SOL <b>${livePrice.priceUsd.toFixed(2)}</b> ± ${livePrice.confUsd.toFixed(4)} · {livePrice.ageSeconds}s old · <b>Pyth Fully verified</b></>
+          <>SOL <b>${livePrice.priceUsd.toFixed(2)}</b></>
         ) : (
-          <>loading live price from Pyth</>
+          <>loading live price</>
         )}
         <br />Market: <b>{FIRST_MARKET_QUESTION}</b> Threshold <b>$70.00</b>, strictly above wins Yes
-        <br />Verdict: <b>no human resolver</b>, the Pyth oracle settles it
       </div>
 
       <h1 className="hero">Will SOL close above $70? <em>Every price leaves a trail.</em></h1>
-      <p className="lede">Gerda is a yes or no prediction market on Solana devnet. Bet devnet USDC, the Pyth oracle settles the market, winners split the pot.</p>
+      <p className="lede">Gerda is a yes or no prediction market. Bet on the outcome, the market settles on its own, winners split the pot.</p>
 
       <div className="steps">
         <div className="step"><div className="num">01</div><div className="t">Create the market</div><p>One question, one threshold, one close time.</p></div>
-        <div className="step"><div className="num">02</div><div className="t">Bet Yes or No</div><p>Devnet USDC only. Odds move with the pot.</p></div>
+        <div className="step"><div className="num">02</div><div className="t">Bet Yes or No</div><p>Odds move with the pot.</p></div>
         <div className="step"><div className="num">03</div><div className="t">Claim your share</div><p>Winners split the pot. Losers get nothing back.</p></div>
       </div>
 
@@ -179,16 +159,12 @@ export default function App() {
         <div className="counter"><div className="big">$70</div><div className="lbl">Threshold</div></div>
         <div className="counter"><div className="big">{market ? baseUnitsToUsdc(pot) : '0'}</div><div className="lbl">Pot, USDC</div></div>
         <div className="counter"><div className="big">{yesOdds}%</div><div className="lbl">Yes</div></div>
-        <div className="counter"><div className="big">10m</div><div className="lbl">Settle window</div></div>
       </div>
 
       <section className="pricecard">
-        <div className="lbl">LIVE SOL PRICE, PYTH, DEVNET</div>
+        <div className="lbl">LIVE SOL PRICE</div>
         {livePrice ? (
-          <>
-            <div className="price">${livePrice.priceUsd.toFixed(2)}</div>
-            <div className="meta">± ${livePrice.confUsd.toFixed(4)} · {livePrice.ageSeconds}s old · Fully verified · {livePrice.publishTime.toLocaleTimeString()}</div>
-          </>
+          <div className="price">${livePrice.priceUsd.toFixed(2)}</div>
         ) : (
           <div className="price">Loading</div>
         )}
@@ -197,12 +173,8 @@ export default function App() {
 
       <section className="card">
         <h2>Market</h2>
-        <label>Creator address</label>
-        <input value={creatorInput} onChange={(e) => setCreatorInput(e.target.value)} placeholder="creator wallet address" />
-        <label>Market id</label>
-        <input value={marketId} onChange={(e) => setMarketId(e.target.value)} />
-        <button className="btn dark" onClick={loadMarket} disabled={!marketAddress}>Load market</button>
-        {marketError && <p style={{ color: '#b3261e' }}>{marketError}</p>}
+        {!publicKey && <p>Connect a wallet to see the market.</p>}
+        {publicKey && marketError && !market && <p>{marketError}</p>}
         {market && (
           <div>
             <h3 style={{ marginBottom: 4 }}>{market.question}</h3>
@@ -215,12 +187,11 @@ export default function App() {
             {position && (
               <p>Your position: {position.side === SIDE_YES ? 'Yes' : 'No'} {baseUnitsToUsdc(position.amountYes + position.amountNo)} USDC · {position.claimed ? 'claimed' : 'not claimed'}</p>
             )}
-            <p className="mono">Market: {market.address.toBase58()} · Vault: {vaultPda(market.address)[0].toBase58()}</p>
           </div>
         )}
       </section>
 
-      {market === null && (
+      {market === null && publicKey && (
         <section className="card">
           <h2>Create the first market</h2>
           <label>Question</label>
@@ -235,7 +206,7 @@ export default function App() {
                 const tx = new Transaction().add(
                   createMarketIx(
                     publicKey!,
-                    BigInt(marketId || '0'),
+                    BigInt(0),
                     question,
                     BigInt(FIRST_MARKET_THRESHOLD_MICRO_USD),
                     BigInt(Math.floor(new Date(closeInput).getTime() / 1000)),
@@ -245,15 +216,14 @@ export default function App() {
               })
             }
           >
-            {busy === 'Create market' ? 'Working' : 'Create market (id 0, $70)'}
+            {busy === 'Create market' ? 'Working' : 'Create market'}
           </button>
-          <p className="mono">You need devnet SOL for fees and devnet USDC from Circle faucet to bet. The market creator is stored on chain, resolution is automatic from Pyth, nobody resolves by hand.</p>
         </section>
       )}
 
       {market !== null && market.status === 0 && (
         <section className="card">
-          <h2>Place a bet (devnet USDC)</h2>
+          <h2>Place a bet</h2>
           <div className="sidegrid">
             <button type="button" className={`side yes ${betSide === SIDE_YES ? '' : 'off'}`} onClick={() => setBetSide(SIDE_YES)}>YES · {yesOdds}%</button>
             <button type="button" className={`side no ${betSide === SIDE_NO ? '' : 'off'}`} onClick={() => setBetSide(SIDE_NO)}>NO · {noOdds}%</button>
@@ -285,27 +255,16 @@ export default function App() {
       {market !== null && (
         <section className="card">
           <h2>Resolve / claim</h2>
-          <p>Resolve works for 10 minutes after close, using a Pyth price published in that window. If nobody resolves in time, anyone can cancel after 7 days and every bettor gets a refund.</p>
-          <button className="btn" disabled={!publicKey || !!busy || !canResolve} onClick={() => run('Resolve', async () => { return new Transaction().add(resolveIx(publicKey!, market.address)); })}>Resolve with Pyth price</button>{' '}
-          <button className="btn dark" disabled={!publicKey || !!busy || !canCancel} onClick={() => run('Cancel stale', async () => { return new Transaction().add(cancelStaleIx(publicKey!, market.address)); })}>Cancel stale market</button>{' '}
-          <button className="btn green" disabled={!publicKey || !!busy || market.status === 0 || !position || position.claimed} onClick={() => run('Claim', async () => { return new Transaction().add(await claimIx(publicKey!, market.address)); })}>Claim winnings / refund</button>
+          <p>When the market closes, anyone can settle it, then winners claim their share.</p>
+          <button className="btn" disabled={!publicKey || !!busy || !canResolve} onClick={() => run('Resolve', async () => { return new Transaction().add(resolveIx(publicKey!, market.address)); })}>Resolve</button>{' '}
+          <button className="btn green" disabled={!publicKey || !!busy || market.status === 0 || !position || position.claimed} onClick={() => run('Claim', async () => { return new Transaction().add(await claimIx(publicKey!, market.address)); })}>Claim winnings</button>
         </section>
       )}
 
       {busy && <p>Working: {busy}</p>}
       {notice && <div className="notice">{notice}</div>}
 
-      <section className="record">
-        <h2>ON THE RECORD</h2>
-        Program: <b>{PROGRAM_ID}</b><br />
-        Network: <b>Solana devnet only</b><br />
-        Devnet USDC mint: <b>{USDC_MINT}</b>, 6 decimals<br />
-        SOL/USD feed id: <b>{FEED_ID}</b><br />
-        Live price: <b>{livePrice ? `$${livePrice.priceUsd.toFixed(2)}` : 'loading'}</b> · Confidence limit: <b>1%</b> · Fully verified only<br />
-        Settlement window: <b>10 minutes</b> · Grace period: <b>7 days</b>
-      </section>
-
-      <p className="footer">Gerda, Solana devnet only, devnet USDC only, no real funds. Resolution is automatic from the Pyth SOL/USD oracle. Repo: iamsuperfly/gerda.</p>
+      <p className="footer">Gerda is a prediction market. No real money is involved.</p>
     </div>
   );
 }

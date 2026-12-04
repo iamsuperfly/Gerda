@@ -185,3 +185,18 @@ Superfly asked if Muse can create a wallet, claim devnet SOL and deploy it, inst
 - Explorer: https://explorer.solana.com/address/13NXgDuZUdnjrRcmbDhQUhcoa6fGBcjr8dKh7HfvCpjv?cluster=devnet
 - Tx: https://explorer.solana.com/tx/hRAyMAFjVnptaFiJHX4oTd7bovx8FHHcAK8WGdASqyZd6aNmgaTHKMhcghH6yC9zDzEMkfaLX2xBwwwWE21LNpF?cluster=devnet
 - Next: create market id 0, bet, resolve, claim. Not done yet.
+
+## Dev UI cleanup, 4 Dec 2026 about 11:17 WAT, App.tsx only, not pushed
+Removed from the visible UI, at Superfly's request, in frontend/src/App.tsx only. Lib files untouched, product logic untouched.
+- Deleted the whole ON THE RECORD section: program ID, network, devnet USDC mint, SOL/USD feed id, confidence limit, settlement window, grace period.
+- Deleted market and vault addresses in mono text, creator address input, market id input, Load market button. Market id 0 now loads automatically, creator defaults to the connected wallet. If no wallet is connected, the page says Connect a wallet to see the market.
+- Deleted price confidence, age in seconds, publish time, Fully verified, DEVNET USDC ONLY, PYTH labels from the evidence log, tape, and price card. Only the live SOL price number and the $70 threshold remain.
+- Deleted the 10m Settle window counter. Counters now are Threshold $70, Pot USDC, Yes %.
+- Deleted the create market note about devnet SOL, Circle faucet, and creator stored on chain. Button now just says Create market.
+- Deleted the resolve and claim explanation about the 10 minute window, Pyth price window, and 7 day cancel. Replaced with one plain sentence: When the market closes, anyone can settle it, then winners claim their share.
+- Deleted the Cancel stale button from the main UI.
+- Deleted transaction signatures from notices. Success now says Confirmed, failure says Failed, try again.
+- Footer now only says: Gerda is a prediction market. No real money is involved. Repo name removed.
+- Kept working: live SOL price, market question, odds, pot, Yes/No bet, create market, resolve, claim, wallet connect.
+- Verification: npm run typecheck passes, npm run build passes (692K main chunk). Grep of App.tsx for program ID, feed id, USDC mint, vault, devnet, settle window, grace period, 10 minutes, 7 days, Circle faucet, ON THE RECORD, repo name: zero matches except the import path './lib/pyth' on line 23, which is code, not visible text. Grep of the built bundle for ON THE RECORD, DEVNET, Cancel stale, Load market, Creator address, Market id, 10 minutes, 7 days: all gone. Remaining program ID, USDC mint, feed id, and RPC URL in the bundle are internal constants in lib/solana.ts and lib/pyth.ts, needed by the code, not shown on screen. No em dashes in App.tsx or in this log section.
+- Not pushed to GitHub, left for the main agent to push.
