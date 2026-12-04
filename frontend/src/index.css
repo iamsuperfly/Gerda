@@ -69,7 +69,7 @@ footer nav { display: flex; gap: 20px; flex-wrap: wrap; }
 footer nav a { font-size: 13px; color: #bdbdbd; text-decoration: none; font-family: ui-monospace, monospace; }
 footer nav a:hover { text-decoration: underline; }
 .footer-note { margin: 16px 0 0; font-size: 13px; color: #bdbdbd; font-family: ui-monospace, monospace; }
-.footer-giant { font-weight: 900; font-size: clamp(90px, 24vw, 420px); line-height: 0.74; letter-spacing: -0.085em; color: #ffd400; opacity: 0.14; text-align: center; white-space: nowrap; user-select: none; margin: 16px 0 -0.13em; padding-right: 0.08em; }
+.footer-giant { font-weight: 900; font-size: clamp(70px, 18vw, 300px); line-height: 0.74; letter-spacing: -0.05em; color: #ffd400; opacity: 0.14; text-align: center; white-space: nowrap; user-select: none; width: 100%; margin: 16px 0 -0.13em; padding: 0; }
 @media (min-width: 720px) {
   h1.hero { font-size: 68px; }
   .steps { grid-template-columns: 1fr 1fr 1fr; }

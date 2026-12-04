@@ -385,8 +385,8 @@ export default function App() {
             <nav aria-label="Footer navigation"><a href="#pick">Pick a time</a><a href="#market">Market</a><a href="#bet">Bet</a></nav>
           </div>
           <p className="footer-note">Pick a time. Bet Yes or No. Winners split the pot. No real money is involved.</p>
-          <div className="footer-giant" aria-hidden="true">GERDA</div>
         </div>
+        <div className="footer-giant" aria-hidden="true">GERDA</div>
       </footer>
     </div>
   );
