@@ -338,7 +338,15 @@ async function recordBet(wallet: string, bet: any, txSignature: unknown, positio
     claimed: false,
   };
   const saved = await sb('bets?on_conflict=wallet_address,market_address', 'POST', row, 'resolution=merge-duplicates');
-  return Array.isArray(saved) ? saved[0] ?? row : row;
+  const savedBet = Array.isArray(saved) ? saved[0] ?? row : row;
+  // A bet placed by a registered user updates their totals.
+  // Counted fresh from the bets table, so it cannot double count.
+  try {
+    await syncUserTotals(wallet);
+  } catch {
+    // Best effort, the profile read counts the same totals again.
+  }
+  return savedBet;
 }
 
 async function fetchAllBetsForMarket(marketAddress: string, status?: string): Promise<any[]> {
@@ -366,6 +374,41 @@ async function fetchAllBetsForMarket(marketAddress: string, status?: string): Pr
   return all;
 }
 
+// Count a wallet's totals fresh from the bets table, and write
+// them back to its users row, so the profile always matches the
+// bets. Totals are counted, never added up step by step, so a bet
+// can never be counted twice. Best effort from the caller: if
+// this fails, the profile read counts the same totals again.
+async function syncUserTotals(wallet: string): Promise<void> {
+  let totalBets = 0;
+  let totalVolume = 0;
+  let totalWins = 0;
+  let totalLosses = 0;
+  let offset = 0;
+  for (;;) {
+    const rows = await sb(
+      `bets?wallet_address=eq.${encodeURIComponent(wallet)}&select=status,stake_usdc&order=id.asc&limit=${PAGE_SIZE}&offset=${offset}`,
+      'GET',
+    );
+    if (!Array.isArray(rows) || rows.length === 0) break;
+    for (const row of rows) {
+      totalBets += 1;
+      totalVolume += Number(row.stake_usdc ?? 0);
+      if (row.status === 'won' || row.status === 'claimed') totalWins += 1;
+      if (row.status === 'lost') totalLosses += 1;
+    }
+    if (rows.length < PAGE_SIZE) break;
+    offset += PAGE_SIZE;
+  }
+  await sb(`users?wallet_address=eq.${encodeURIComponent(wallet)}`, 'PATCH', {
+    total_bets: totalBets,
+    total_volume_usdc: totalVolume,
+    total_wins: totalWins,
+    total_losses: totalLosses,
+    last_seen: new Date().toISOString(),
+  });
+}
+
 async function refreshMarket(wallet: string, marketAddress: string, positionAddress: unknown): Promise<any> {
   if (typeof marketAddress !== 'string' || !marketAddress) throw new Error('Missing market');
   const info = await helius('getAccountInfo', [marketAddress, { encoding: 'base64' }]);
@@ -376,6 +419,13 @@ async function refreshMarket(wallet: string, marketAddress: string, positionAddr
     const rows = await fetchAllBetsForMarket(marketAddress, 'open');
     for (const row of rows) {
       await sb(`bets?id=eq.${row.id}`, 'PATCH', { status: 'cancelled', payout_usdc: num(row.stake_usdc) });
+    }
+    for (const w of [...new Set(rows.map((r: any) => r.wallet_address as string))]) {
+      try {
+        await syncUserTotals(w);
+      } catch {
+        // Best effort, the profile read counts the same totals again.
+      }
     }
     return { market_address: marketAddress, status: 'cancelled' };
   }
@@ -406,6 +456,13 @@ async function refreshMarket(wallet: string, marketAddress: string, positionAddr
     // stays claimed, never move a finished bet back to open.
     if (row.status === 'claimed') continue;
     await sb(`bets?id=eq.${row.id}`, 'PATCH', patch);
+  }
+  for (const w of [...new Set(rows.map((r: any) => r.wallet_address as string))]) {
+    try {
+      await syncUserTotals(w);
+    } catch {
+      // Best effort, the profile read counts the same totals again.
+    }
   }
   return { market_address: marketAddress, status: 'resolved', winning_side: market.winningSide };
 }

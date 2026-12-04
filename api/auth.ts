@@ -1,0 +1,389 @@
+// Vercel serverless function for Gerda user registration.
+// Registration is not just connecting a wallet. Connecting is
+// temporary, registering is signing a short message, "Sign in
+// to Gerda", which proves the wallet is yours. No password, no
+// email, no gas, no KYC. The server checks the ed25519 signature,
+// then saves the wallet in the Supabase users table, one row per
+// wallet, wallet_address is the primary key.
+//
+// A referral code is one per-user code given at sign-up, distinct
+// from the per-bet share codes. It is generated here, on first
+// sign-up, stored as users.referral_code, unique. When a new user
+// signs up with a referral code, referred_by is recorded on their
+// users row, once, at first sign-up, and never changed after.
+// Referred_by is never recorded from a share code copy.
+//
+// There is no incentive. Referral exists, but no payout, no
+// 0.5% of win profit, that idea is on hold. If an incentive ever
+// comes back, it will only ever be on the shared bet code, never
+// on the sign-up referral code, so no referral payout is built
+// anywhere here.
+//
+// The browser never talks to Supabase directly. It calls
+// /api/auth on the same site, and this function talks to Supabase
+// with the service role key, server side only, using the Vercel
+// env vars SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY (no VITE_
+// prefix, so they never land in the browser bundle). The keys are
+// never returned, never logged, and never appear in any response.
+// The users table has RLS on and no policies at all, so only this
+// function, with the service role key, can read or write it.
+//
+// The session returned here is not a bearer token. There is no
+// session secret in the env vars, so no token is issued. The
+// signed message is the session proof: it carries the wallet and
+// the time it was signed, the server only accepts it for 10
+// minutes, and the frontend signs a fresh one when it expires.
+// Signing out clears the stored signature, the wallet stays
+// registered, it is not deleted.
+//
+// Actions, all POST with a JSON body:
+//   register: { action, wallet, message, signature,
+//               referral_code? } Verifies the signature, creates
+//               the users row on first sign-up, with a fresh
+//               referral code, and records referred_by only when
+//               a valid referral code is supplied at first
+//               sign-up. On later sign-ins it only updates
+//               last_seen, and it never changes referral_code or
+//               referred_by. Returns { profile, session }.
+//   profile:  { action, wallet, message, signature } Returns the
+//               profile for that wallet, with totals counted
+//               fresh from the bets table, and writes those totals
+//               back to the users row, so the stored totals always
+//               match the bets. Returns { profile, session }.
+//
+// Totals are always counted from the bets table, never added up
+// step by step, so a bet can never be counted twice: a wallet
+// with 3 bets, 2 won and 1 lost, always reads 3, 2, 1, however
+// many times the profile is read.
+//
+// No new dependencies. Global fetch only, plus the global
+// WebCrypto for ed25519 signature checks and random codes.
+const SUPABASE_URL = process.env.SUPABASE_URL;
+const SERVICE_KEY = process.env.SUPABASE_SERVICE_ROLE_KEY;
+
+const PAGE_SIZE = 1000;
+const AUTH_WINDOW_SECS = 600;
+
+// Referral codes are 8 chars, from an alphabet with no
+// lookalikes: no 0, no 1, no I, no O, so a code read aloud
+// cannot be misread. Same alphabet as the share codes.
+const CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+const REFERRAL_CODE_LEN = 8;
+
+function json(res: any, status: number, body: unknown): void {
+  res.setHeader('content-type', 'application/json');
+  res.status(status).json(body);
+}
+
+const B58_ALPHABET = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz';
+function base58Decode(s: string): Uint8Array {
+  const bytes: number[] = [0];
+  for (const ch of s) {
+    const v = B58_ALPHABET.indexOf(ch);
+    if (v < 0) throw new Error('bad address');
+    let carry = v;
+    for (let i = 0; i < bytes.length; i++) {
+      carry += bytes[i] * 58;
+      bytes[i] = carry & 0xff;
+      carry >>= 8;
+    }
+    while (carry > 0) {
+      bytes.push(carry & 0xff);
+      carry >>= 8;
+    }
+  }
+  let leading = 0;
+  for (const ch of s) {
+    if (ch !== '1') break;
+    leading += 1;
+  }
+  const out = new Uint8Array(leading + bytes.length);
+  for (let i = 0; i < bytes.length; i++) out[leading + i] = bytes[bytes.length - 1 - i];
+  return out;
+}
+
+function base64Decode(s: string): Uint8Array {
+  return Uint8Array.from(Buffer.from(s, 'base64'));
+}
+
+export function authMessage(wallet: string, timeSecs: number): string {
+  return `Gerda sign in\nWallet: ${wallet}\nTime: ${timeSecs}`;
+}
+
+async function verifyAuth(
+  wallet: unknown,
+  message: unknown,
+  signature: unknown,
+): Promise<{ wallet: string; timeSecs: number }> {
+  if (typeof wallet !== 'string' || typeof message !== 'string' || typeof signature !== 'string') {
+    throw new Error('Missing wallet, message or signature');
+  }
+  const pubBytes = base58Decode(wallet);
+  if (pubBytes.length !== 32) throw new Error('Bad wallet address');
+  const parts = message.split('\n');
+  if (parts.length !== 3 || parts[0] !== 'Gerda sign in' || parts[1] !== `Wallet: ${wallet}`) {
+    throw new Error('Bad sign in message');
+  }
+  const timeSecs = Number(parts[2].replace('Time: ', ''));
+  if (!Number.isFinite(timeSecs)) throw new Error('Bad sign in time');
+  const nowSecs = Math.floor(Date.now() / 1000);
+  if (Math.abs(nowSecs - timeSecs) > AUTH_WINDOW_SECS) throw new Error('Sign in expired');
+  if (message !== authMessage(wallet, timeSecs)) throw new Error('Bad sign in message');
+  const sigBytes = base64Decode(signature);
+  if (sigBytes.length !== 64) throw new Error('Bad signature');
+  const key = await crypto.subtle.importKey('raw', pubBytes, { name: 'Ed25519' }, false, ['verify']);
+  const ok = await crypto.subtle.verify(
+    'Ed25519',
+    key,
+    sigBytes,
+    new TextEncoder().encode(message),
+  );
+  if (!ok) throw new Error('Signature does not match this wallet');
+  return { wallet, timeSecs };
+}
+
+// Supabase REST, PostgREST, with the service role key. Only this
+// function calls it, the browser never does.
+async function sb(path: string, method: string, body?: unknown, prefer?: string): Promise<any> {
+  if (!SUPABASE_URL || !SERVICE_KEY) throw new Error('Supabase not configured');
+  const headers: Record<string, string> = {
+    apikey: SERVICE_KEY,
+    Authorization: `Bearer ${SERVICE_KEY}`,
+    'content-type': 'application/json',
+  };
+  if (prefer) headers.Prefer = prefer;
+  const res = await fetch(`${SUPABASE_URL}/rest/v1/${path}`, {
+    method,
+    headers,
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  const text = await res.text();
+  if (!res.ok) {
+    let detail = '';
+    try {
+      const parsed = JSON.parse(text);
+      const code = typeof parsed.code === 'string' ? parsed.code : '';
+      const msg = typeof parsed.message === 'string' ? parsed.message : '';
+      detail = [code, msg].filter(Boolean).join(' ');
+    } catch {
+      detail = '';
+    }
+    throw new Error(`Supabase request failed (${res.status})${detail ? `: ${detail}` : ''}`);
+  }
+  if (!text) return null;
+  return JSON.parse(text);
+}
+
+function makeReferralCode(): string {
+  const bytes = new Uint8Array(REFERRAL_CODE_LEN);
+  crypto.getRandomValues(bytes);
+  let code = '';
+  for (const b of bytes) code += CODE_ALPHABET[b % CODE_ALPHABET.length];
+  return code;
+}
+
+function cleanReferralCode(code: unknown): string | null {
+  if (typeof code !== 'string') return null;
+  const upper = code.trim().toUpperCase();
+  if (!upper) return null;
+  if (upper.length !== REFERRAL_CODE_LEN) throw new Error('Referral code not found');
+  for (const ch of upper) {
+    if (!CODE_ALPHABET.includes(ch)) throw new Error('Referral code not found');
+  }
+  return upper;
+}
+
+function publicProfile(row: any): any {
+  return {
+    wallet_address: row.wallet_address,
+    first_seen: row.first_seen,
+    last_seen: row.last_seen,
+    total_bets: Number(row.total_bets ?? 0),
+    total_volume_usdc: Number(row.total_volume_usdc ?? 0),
+    total_wins: Number(row.total_wins ?? 0),
+    total_losses: Number(row.total_losses ?? 0),
+    referral_code: row.referral_code ?? null,
+    referred_by: row.referred_by ?? null,
+  };
+}
+
+async function findUser(wallet: string): Promise<any | null> {
+  const rows = await sb(
+    `users?wallet_address=eq.${encodeURIComponent(wallet)}&limit=1`,
+    'GET',
+  );
+  if (!Array.isArray(rows) || rows.length === 0) return null;
+  return rows[0];
+}
+
+async function findByReferralCode(code: string): Promise<any | null> {
+  const rows = await sb(
+    `users?referral_code=eq.${encodeURIComponent(code)}&limit=1`,
+    'GET',
+  );
+  if (!Array.isArray(rows) || rows.length === 0) return null;
+  return rows[0];
+}
+
+// Count totals fresh from the bets table, so a bet can never be
+// counted twice, and write them back to the users row.
+async function syncTotals(wallet: string): Promise<{ totalBets: number; totalVolume: number; totalWins: number; totalLosses: number }> {
+  let totalBets = 0;
+  let totalVolume = 0;
+  let totalWins = 0;
+  let totalLosses = 0;
+  let offset = 0;
+  for (;;) {
+    const rows = await sb(
+      `bets?wallet_address=eq.${encodeURIComponent(wallet)}&select=status,stake_usdc&order=id.asc&limit=${PAGE_SIZE}&offset=${offset}`,
+      'GET',
+    );
+    if (!Array.isArray(rows) || rows.length === 0) break;
+    for (const row of rows) {
+      totalBets += 1;
+      totalVolume += Number(row.stake_usdc ?? 0);
+      if (row.status === 'won' || row.status === 'claimed') totalWins += 1;
+      if (row.status === 'lost') totalLosses += 1;
+    }
+    if (rows.length < PAGE_SIZE) break;
+    offset += PAGE_SIZE;
+  }
+  await sb(`users?wallet_address=eq.${encodeURIComponent(wallet)}`, 'PATCH', {
+    total_bets: totalBets,
+    total_volume_usdc: totalVolume,
+    total_wins: totalWins,
+    total_losses: totalLosses,
+    last_seen: new Date().toISOString(),
+  });
+  return { totalBets, totalVolume, totalWins, totalLosses };
+}
+
+async function register(
+  wallet: string,
+  referralCodeRaw: unknown,
+): Promise<any> {
+  const now = new Date().toISOString();
+  const existing = await findUser(wallet);
+  if (existing) {
+    // Already registered. Only last_seen moves, and a referral
+    // code is generated only if this row never got one, for
+    // example a row first made by a bet record before sign-up.
+    // Referred_by is never changed after first sign-up, and a
+    // referral code supplied now is ignored.
+    const patch: Record<string, unknown> = { last_seen: now };
+    let row = existing;
+    if (!existing.referral_code) {
+      for (let attempt = 0; attempt < 5; attempt += 1) {
+        const code = makeReferralCode();
+        if (await findByReferralCode(code)) continue;
+        patch.referral_code = code;
+        break;
+      }
+      if (patch.referral_code) {
+        const updated = await sb(
+          `users?wallet_address=eq.${encodeURIComponent(wallet)}`,
+          'PATCH',
+          patch,
+        );
+        row = Array.isArray(updated) ? updated[0] ?? existing : existing;
+      }
+    } else {
+      await sb(`users?wallet_address=eq.${encodeURIComponent(wallet)}`, 'PATCH', patch);
+    }
+    await syncTotals(wallet);
+    const fresh = await findUser(wallet);
+    return publicProfile(fresh ?? row);
+  }
+  // First sign-up. A referral code is only accepted here, never
+  // on a later sign-in, and never from a share code copy.
+  const referralCode = cleanReferralCode(referralCodeRaw);
+  let referredBy: string | null = null;
+  if (referralCode) {
+    const referrer = await findByReferralCode(referralCode);
+    if (!referrer) throw new Error('Referral code not found');
+    if (referrer.wallet_address === wallet) throw new Error('You cannot use your own referral code');
+    referredBy = referrer.wallet_address;
+  }
+  // Fresh referral code for this user, retry on collision.
+  let myCode: string | null = null;
+  for (let attempt = 0; attempt < 5; attempt += 1) {
+    const code = makeReferralCode();
+    if (await findByReferralCode(code)) continue;
+    myCode = code;
+    break;
+  }
+  if (!myCode) throw new Error('Could not make a referral code, try again');
+  const row = {
+    wallet_address: wallet,
+    first_seen: now,
+    last_seen: now,
+    total_bets: 0,
+    total_volume_usdc: 0,
+    total_wins: 0,
+    total_losses: 0,
+    referral_code: myCode,
+    referred_by: referredBy,
+  };
+  const saved = await sb('users', 'POST', row);
+  const savedRow = Array.isArray(saved) ? saved[0] ?? row : row;
+  return publicProfile(savedRow);
+}
+
+async function profile(wallet: string): Promise<any> {
+  const existing = await findUser(wallet);
+  if (!existing) throw new Error('Not signed up yet, sign in first');
+  await syncTotals(wallet);
+  const fresh = await findUser(wallet);
+  return publicProfile(fresh ?? existing);
+}
+
+export default async function handler(req: any, res: any): Promise<void> {
+  if (req.method !== 'POST') {
+    res.setHeader('Allow', 'POST');
+    json(res, 405, { error: 'POST only' });
+    return;
+  }
+  let body: unknown = req.body;
+  if (typeof body === 'string') {
+    try {
+      body = JSON.parse(body);
+    } catch {
+      json(res, 400, { error: 'Invalid JSON body' });
+      return;
+    }
+  }
+  if (!body || typeof body !== 'object' || Array.isArray(body)) {
+    json(res, 400, { error: 'Expected a single JSON object' });
+    return;
+  }
+  const { action } = body as Record<string, unknown>;
+  if (typeof action !== 'string' || !['register', 'profile'].includes(action)) {
+    json(res, 400, { error: 'Unknown action' });
+    return;
+  }
+  try {
+    const { wallet, message, signature } = body as Record<string, unknown>;
+    const auth = await verifyAuth(wallet, message, signature);
+    const session = {
+      wallet: auth.wallet,
+      signed_at: auth.timeSecs,
+      expires_at: auth.timeSecs + AUTH_WINDOW_SECS,
+    };
+    if (action === 'register') {
+      const user = await register(auth.wallet, (body as Record<string, unknown>).referral_code);
+      json(res, 200, { profile: user, session });
+      return;
+    }
+    const user = await profile(auth.wallet);
+    json(res, 200, { profile: user, session });
+  } catch (e) {
+    const reason = e instanceof Error ? e.message : 'Request failed';
+    // Never leak a key or a stack trace. The message is the plain
+    // reason, for example "Sign in expired" or "Referral code not found".
+    if (reason === 'Not signed up yet, sign in first') {
+      json(res, 404, { error: reason });
+      return;
+    }
+    json(res, 400, { error: reason });
+  }
+}

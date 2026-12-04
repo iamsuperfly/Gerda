@@ -66,6 +66,25 @@ export async function createShare(
   return data.share as ShareRow;
 }
 
+// Pull a share code out of what a user pastes: a code on its own
+// like VKXBRS, or a full link like
+// https://gerda-gold.vercel.app/bet/VKXBRS, or the same link
+// without https. Case does not matter, spaces around it do not
+// matter. Returns null when nothing in the text looks like a
+// 6 to 10 char code.
+export function extractShareCode(text: string): string | null {
+  const trimmed = text.trim();
+  if (!trimmed) return null;
+  const afterBet = trimmed.split(/\/bet\//i);
+  const raw = afterBet.length > 1
+    ? afterBet[afterBet.length - 1]
+    : trimmed.split('/').filter(Boolean).pop() ?? trimmed;
+  const segment = raw.split(/[?#]/)[0].trim();
+  const code = segment.replace(/[^A-Za-z0-9]/g, '').toUpperCase();
+  if (/^[A-Z0-9]{6,10}$/.test(code)) return code;
+  return null;
+}
+
 export async function resolveShare(code: string): Promise<ShareRow | null> {
   const data = await callShare({ action: 'resolve', code });
   if (!data || !data.share) return null;

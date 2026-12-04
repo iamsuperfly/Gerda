@@ -59,10 +59,18 @@ import {
 import {
   copyShare,
   createShare,
+  extractShareCode,
   listMyShares,
   resolveShare,
   type ShareRow,
 } from './lib/share';
+import {
+  fetchProfile,
+  signIn as signInToGerda,
+  signOut as clearSignIn,
+  storedSignIn,
+  type SignedIn,
+} from './lib/auth';
 
 // A market id is a series base plus an epoch count: 1000000 is
 // 30m, 2000000 is 1h, 3000000 is 4h, 4000000 is 1d, parimutuel,
@@ -120,12 +128,16 @@ export default function App() {
   // with no sign in, and Copy this bet fills the bet card with
   // the same side and stake, at the current odds. There is no
   // referral here: a share code only copies a bet, referred_by
-  // is a per-user code given at sign-up, in a later step.
-  const sharedCode = useMemo(() => {
+  // is a per-user code given at sign-up, in the registration step.
+  // The code can also be pasted into the box below, as a code on
+  // its own or as a full link, and the same shared bet loads.
+  const [sharedCode, setSharedCode] = useState<string | null>(() => {
     if (typeof window === 'undefined') return null;
     const m = window.location.pathname.match(/^\/bet\/([A-Za-z0-9]{6,10})\/?$/);
     return m ? m[1].toUpperCase() : null;
-  }, []);
+  });
+  const [pasteInput, setPasteInput] = useState('');
+  const [pasteError, setPasteError] = useState(false);
   const [sharedBet, setSharedBet] = useState<ShareRow | null>(null);
   const [sharedBetMissing, setSharedBetMissing] = useState(false);
   const [sharedMarket, setSharedMarket] = useState<ReturnType<typeof decodeMarket> | null>(null);
@@ -133,6 +145,16 @@ export default function App() {
   const [shareForCurrent, setShareForCurrent] = useState<ShareRow | null>(null);
   const [shareByMarket, setShareByMarket] = useState<Record<string, ShareRow>>({});
   const [shareBusy, setShareBusy] = useState(false);
+  // Registration. Connecting a wallet is temporary, signing in
+  // registers the wallet: the wallet signs "Sign in to Gerda",
+  // no password, no email, no gas. The profile holds the wallet's
+  // referral code, one per user, given at sign-up, and its totals.
+  // The referral code is not a share code, and there is no
+  // incentive on it. Signing out clears the sign-in, the wallet
+  // stays registered.
+  const [signedIn, setSignedIn] = useState<SignedIn | null>(null);
+  const [referralInput, setReferralInput] = useState('');
+  const [accountBusy, setAccountBusy] = useState(false);
   const [cashOutConfirm, setCashOutConfirm] = useState(false);
   const [betSide, setBetSide] = useState<number>(SIDE_YES);
   const [betAmount, setBetAmount] = useState('5');
@@ -322,6 +344,61 @@ export default function App() {
     if (auth) authRef.current = auth;
     return auth;
   }, [publicKey, signMessage]);
+
+  // Restore a sign-in from this session, while the signature is
+  // still fresh. A stored sign-in for another wallet is ignored.
+  useEffect(() => {
+    if (!publicKey) {
+      setSignedIn(null);
+      return;
+    }
+    const stored = storedSignIn(publicKey.toBase58());
+    if (stored) setSignedIn(stored);
+    else setSignedIn(null);
+  }, [publicKey]);
+
+  // Sign in to Gerda, or sign up on first sign-in. The referral
+  // code box is optional, and only counts on a first sign-up.
+  async function signInNow(): Promise<void> {
+    if (!publicKey) {
+      setNotice('Connect a wallet first.');
+      return;
+    }
+    const auth = await getAuth();
+    if (!auth) {
+      setNotice('Connect a wallet first.');
+      return;
+    }
+    setAccountBusy(true);
+    try {
+      const done = await signInToGerda(auth, referralInput || undefined);
+      if (done) {
+        setSignedIn(done);
+        setReferralInput('');
+        setNotice('Signed in to Gerda.');
+      } else {
+        setNotice('Could not sign in, try again.');
+      }
+    } finally {
+      setAccountBusy(false);
+    }
+  }
+
+  // Refresh the profile from the server, with totals counted
+  // fresh from the bets table.
+  async function refreshProfile(): Promise<void> {
+    if (!publicKey) return;
+    const auth = await getAuth();
+    if (!auth) return;
+    const done = await fetchProfile(auth);
+    if (done) setSignedIn(done);
+  }
+
+  function signOutNow(): void {
+    clearSignIn();
+    setSignedIn(null);
+    setNotice('Signed out. Your wallet stays registered.');
+  }
 
   // Load My bets from Supabase, then enrich each saved row with
   // the live market and position from the chain, so the Settle and
@@ -535,9 +612,28 @@ export default function App() {
   // Load a shared bet from the link, /bet/<code>. No sign in is
   // needed to open one. The saved bet is shown even if the
   // market read fails, the live market is added when it loads.
+  // Pasting a code into the box below sets the same code, so the
+  // same load runs, and an expired code still loads and shows
+  // the result, just like opening the link.
+  function loadPastedCode(): void {
+    const code = extractShareCode(pasteInput);
+    if (!code) {
+      setPasteError(true);
+      return;
+    }
+    setPasteError(false);
+    if (typeof window !== 'undefined') {
+      window.history.pushState(null, '', `/bet/${code}`);
+    }
+    setSharedCode(code);
+  }
+
   useEffect(() => {
     if (!sharedCode) return;
     let stop = false;
+    setSharedBet(null);
+    setSharedMarket(null);
+    setSharedBetMissing(false);
     resolveShare(sharedCode)
       .then(async (shared) => {
         if (stop) return;
@@ -688,6 +784,15 @@ export default function App() {
     }
   }
 
+  async function copyCode(code: string): Promise<void> {
+    try {
+      await navigator.clipboard.writeText(code);
+      setNotice('Code copied.');
+    } catch {
+      setNotice(`Copy this code: ${code}`);
+    }
+  }
+
   // After a claim lands, tell the server to read the market and
   // the position from the chain and update the saved bet.
   async function refreshSavedBet(targetMarket: ReturnType<typeof decodeMarket>): Promise<void> {
@@ -723,6 +828,7 @@ export default function App() {
       if (label === 'Claim' && !targetMarket && market) await refreshSavedBet(market);
       await loadMarket();
       await loadMyBets();
+      await refreshProfile();
     } catch {
       setNotice(`${label} failed, try again.`);
     } finally {
@@ -896,7 +1002,7 @@ export default function App() {
       {sharedBetMissing && (
         <section className="card" id="shared">
           <h2>Shared bet</h2>
-          <p>This shared bet could not be found. Check the link and try again.</p>
+          <p>That code was not found, check it and try again.</p>
         </section>
       )}
 
@@ -946,6 +1052,24 @@ export default function App() {
           </section>
         );
       })()}
+
+      <section className="card" id="paste-code">
+        <h2>Paste a code</h2>
+        <p>Got a shared bet? Paste the code, or the whole link, and the bet loads here.</p>
+        <input
+          value={pasteInput}
+          onChange={(e) => { setPasteInput(e.target.value); setPasteError(false); }}
+          onKeyDown={(e) => { if (e.key === 'Enter') loadPastedCode(); }}
+          placeholder="VKXBRS or gerda-gold.vercel.app/bet/VKXBRS"
+          aria-label="Paste a shared bet code or link"
+        />
+        <button className="btn" type="button" onClick={loadPastedCode}>
+          Load this bet
+        </button>
+        {pasteError && (
+          <p>That code was not found, check it and try again.</p>
+        )}
+      </section>
 
       <div className="desktop-grid">
       <div className="col-main">
@@ -1119,6 +1243,43 @@ export default function App() {
           <p>When the market closes, Gerda settles it, then winners can claim their winnings.{noWinner ? ' No one bet on the winning side, so every bettor claims a full refund.' : ''}</p>
           <button className="btn" disabled={!publicKey || !!busy || !canResolve} onClick={() => resolveMarket()}>Settle</button>{' '}
           <button className="btn green" disabled={!publicKey || !!busy || !canClaim} onClick={() => { if (!canClaim) return; run('Claim', async () => { return new Transaction().add(await claimIx(publicKey!, market.address, market.mode)); }, market); }}>{noWinner ? 'Claim refund' : 'Claim winnings'}</button>
+        </section>
+      )}
+
+      {publicKey && (
+        <section className="card" id="account">
+          <h2>Your account</h2>
+          {!signedIn && (
+            <div>
+              <p>Sign in to Gerda to save your bets and get your referral code. Sign a message to show this wallet is yours. No password, no email, no gas, nothing to pay.</p>
+              <label>Referral code (optional)</label>
+              <input
+                value={referralInput}
+                onChange={(e) => setReferralInput(e.target.value.toUpperCase())}
+                placeholder="Code from a friend, if you have one"
+              />
+              <button className="btn green" disabled={!!accountBusy} onClick={signInNow}>
+                {accountBusy ? 'Working' : 'Sign in to Gerda'}
+              </button>
+              <p>Your referral code is given at sign-up, once, and it stays yours. It is not a share code, and there is no reward on it for now.</p>
+            </div>
+          )}
+          {signedIn && (
+            <div>
+              <p>Signed in as {signedIn.profile.wallet_address.slice(0, 6)}...{signedIn.profile.wallet_address.slice(-4)}.</p>
+              <p>Your referral code: {signedIn.profile.referral_code ?? 'Not set yet'}{' '}
+                {signedIn.profile.referral_code && (
+                  <button className="btn" type="button" onClick={() => copyCode(signedIn.profile.referral_code as string)}>Copy code</button>
+                )}
+              </p>
+              {signedIn.profile.referred_by && (
+                <p>Signed up with a referral code.</p>
+              )}
+              <p>{signedIn.profile.total_bets} {signedIn.profile.total_bets === 1 ? 'bet' : 'bets'} · {signedIn.profile.total_wins} won · {signedIn.profile.total_losses} lost · {signedIn.profile.total_volume_usdc.toFixed(2)} USDC staked in total.</p>
+              <button className="btn" type="button" onClick={refreshProfile}>Refresh</button>{' '}
+              <button className="btn" type="button" onClick={signOutNow}>Sign out</button>
+            </div>
+          )}
         </section>
       )}
 
