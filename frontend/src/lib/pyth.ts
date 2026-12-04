@@ -72,7 +72,7 @@ async function fetchCoinGecko(): Promise<LivePrice | null> {
 
 async function fetchBinance(): Promise<LivePrice | null> {
   const data = await fetchJson(
-    'https://api.binance.com/api/v3/ticker/price?symbol=SOLUSDT',
+    'https://api.binance.us/api/v3/ticker/price?symbol=SOLUSDT',
   ) as { price?: string } | null;
   const price = data?.price ? Number(data.price) : NaN;
   if (!Number.isFinite(price) || price <= 0) return null;

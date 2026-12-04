@@ -156,7 +156,7 @@ export default function App() {
     nowSecs <= Number(market.closeTs) + RESOLVE_WINDOW;
   const tapeText = livePrice
     ? `SOL $${livePrice.priceUsd.toFixed(2)}  |  YES ${yesOdds}%  |  NO ${noOdds}%  |  THRESHOLD $${threshold !== null ? threshold.toFixed(0) : '?'}  |  CLOSES IN ${formatTimeLeft(timeLeft)}  |  `
-    : 'LOADING LIVE SOL PRICE  |  ';
+    : `${priceError || 'LOADING LIVE SOL PRICE'}  |  `;
 
   return (
     <div className="page">
