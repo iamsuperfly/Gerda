@@ -6,6 +6,13 @@ the Pyth SOL/USD oracle. No human resolver, no real funds.
 First market: **"Will SOL close above $70 by Friday?"** Yes wins only if
 SOL closes strictly above $70.00.
 
+Recurring markets are now the main flow: pick 30m, 1h, 4h or 1d, the
+market for that time is already there, and the next one starts
+automatically when it closes. See "Recurring markets" below. The
+threshold is the live SOL price at market start, rounded to the
+nearest dollar, so the question is "Will SOL close above $68 in 30m?"
+and the next one, and the next one.
+
 Gerda is now the Perps and Prediction Markets hackathon entry. Sedge Fund,
 the funding rate arbitrage agent in `~/workspace/perps-funding-agent/`,
 is the backup. Do not mix them.
@@ -29,7 +36,11 @@ the public name.
 | `frontend/` | One-screen Vite + React app, wired to the program on devnet. Rich UI, Gerda branding. |
 | `frontend/src/lib/solana.ts` | Program wiring: PDAs, account decoding, instruction builders. |
 | `frontend/src/lib/pyth.ts` | Live SOL price from Pyth's sponsored push-feed account on devnet. |
-| `frontend/src/App.tsx` | The one screen: live price, market, create, bet, resolve, claim. |
+| `frontend/src/App.tsx` | The one screen: live price, duration picker, market, bet, resolve, claim. |
+| `frontend/src/lib/recurring.ts` | Duration series, market ids, threshold and question logic, shared with the keeper. |
+| `keeper/` | Recurring market keeper, Node, devnet only. Creates the next market in each series and settles the previous one. |
+| `keeper/recurring.mjs` | The keeper, one pass, dry run with `--dry-run`. |
+| `keeper/README.md` | Keeper design, id layout, cost, schedule. |
 | `vercel.json` | Vercel build config, frontend is built from `frontend/` and served from `frontend/dist`. |
 | `RUN_LOG.md` | What was verified here, and what is still untested. |
 
@@ -104,17 +115,49 @@ You need in your wallet:
 1. Devnet SOL for fees: https://faucet.solana.com (pick Devnet).
 2. Devnet USDC to bet: https://faucet.circle.com (pick USDC, Solana Devnet, about 20 USDC per request, one request every 2 hours).
 
+## Recurring markets
+
+No manual market creation. Four series run in parallel:
+
+- 30m, base id 1000000
+- 1h, base id 2000000
+- 4h, base id 3000000
+- 1d, base id 4000000
+
+Id = base + floor(now / duration). Close = (epoch + 1) * duration,
+aligned to UTC epoch boundaries. Threshold = live SOL price at
+creation, rounded to the nearest dollar. Question = "Will SOL close
+above $X in 30m / 1h / 4h / 1d?"
+
+The keeper in `keeper/` runs every 5 minutes. For each series it
+checks if the current market already exists, and if not, and at
+least 10 minutes are left before close, it creates it with the
+deploy wallet as creator. A deterministic id means a second run can
+never create a duplicate. It also tries to resolve the previous
+epoch market if it is open, past close, and still inside the 10
+minute settle window.
+
+No program change was needed for the recurring design itself, the
+deployed program already takes id, question, threshold and close
+time. See RUN_LOG.md for the two client and program bugs found while
+testing the keeper, and the redeploy that is now needed before the
+keeper can create a market on devnet.
+
+Cost: about 0.005 SOL rent per market, about 0.4 SOL a day at full
+speed (48 + 24 + 6 + 1 markets). For a demo, run only 30m and 1h,
+or run the keeper for a few hours only.
+
 ## How to use it (devnet flow)
 
 1. Connect a wallet (Phantom or Solflare) in the frontend. Devnet only.
-2. Create the first market: id 0, question prefilled, threshold $70,
-   close time of your choice. This creates the market account and its
-   USDC vault.
+2. Pick a time, 30m, 1h, 4h or 1d. The market for that time is
+   already there, created by the keeper. No manual creation.
 3. Bet devnet USDC on Yes or No. Odds and pot update live. One position
    per bettor per market, one side only.
 4. After close, anyone can press Resolve. It must happen within 10
    minutes of close, using a Pyth price published in that window. The
-   frontend reads the live Pyth price from the chain.
+   frontend reads the live Pyth price from the chain. The keeper also
+   tries to resolve it.
 5. Winners press Claim and get their parimutuel share of the pot.
    Losers claim 0. If nobody resolves in time, anyone can Cancel after
    7 days and every bettor claims a full refund.

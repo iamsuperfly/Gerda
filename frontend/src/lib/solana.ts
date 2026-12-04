@@ -172,8 +172,11 @@ function concat(...parts: Uint8Array[]): Uint8Array {
   return out;
 }
 function instructionData(discriminant: number, ...parts: Uint8Array[]): Buffer {
-  const disc = new Uint8Array(4);
-  new DataView(disc.buffer).setUint32(0, discriminant, true);
+  // Borsh 0.10 serializes an enum discriminant as 1 byte, not 4.
+  // Sending 4 bytes misaligns every field after it, the program reads
+  // a huge string length and panics with out of memory.
+  const disc = new Uint8Array(1);
+  disc[0] = discriminant;
   return Buffer.from(concat(disc, ...parts));
 }
 

@@ -169,9 +169,9 @@ fn create_market(
     let market_account = next_account_info(iter)?;
     let vault_account = next_account_info(iter)?;
     let mint_account = next_account_info(iter)?;
-    let token_program = next_account_info(iter)?;
+    let _token_program = next_account_info(iter)?;
     let system_program = next_account_info(iter)?;
-    let _rent_account = next_account_info(iter)?;
+    let rent_account = next_account_info(iter)?;
 
     if !creator.is_signer {
         return Err(PredictionMarketError::Unauthorized.into());
@@ -247,7 +247,7 @@ fn create_market(
             vault_account.clone(),
             mint_account.clone(),
             market_account.clone(),
-            token_program.clone(),
+            rent_account.clone(),
         ],
     )?;
 
@@ -282,7 +282,7 @@ fn place_bet(
     let position_account = next_account_info(iter)?;
     let bettor_token_account = next_account_info(iter)?;
     let vault_account = next_account_info(iter)?;
-    let token_program = next_account_info(iter)?;
+    let _token_program = next_account_info(iter)?;
     let system_program = next_account_info(iter)?;
     let _rent_account = next_account_info(iter)?;
 
@@ -343,22 +343,23 @@ fn place_bet(
         p
     };
 
+    // transfer_checked needs a mint account, which PlaceBet does not pass
+    // in, and the old code passed the token program as the authority.
+    // Use plain transfer instead. The mint is already checked above
+    // with check_token_mint on both token accounts, so this is safe.
     invoke(
-        &spl_token::instruction::transfer_checked(
+        &spl_token::instruction::transfer(
             &spl_token::id(),
             bettor_token_account.key,
-            &crate::state::usdc_mint_devnet(),
             vault_account.key,
             bettor.key,
             &[],
             amount,
-            6,
         )?,
         &[
             bettor_token_account.clone(),
             vault_account.clone(),
             bettor.clone(),
-            token_program.clone(),
         ],
     )?;
 
@@ -467,7 +468,7 @@ fn claim(_program_id: &Pubkey, accounts: &[AccountInfo]) -> ProgramResult {
     let position_account = next_account_info(iter)?;
     let vault_account = next_account_info(iter)?;
     let bettor_token_account = next_account_info(iter)?;
-    let token_program = next_account_info(iter)?;
+    let _token_program = next_account_info(iter)?;
 
     if !bettor.is_signer {
         return Err(PredictionMarketError::Unauthorized.into());
@@ -496,6 +497,7 @@ fn claim(_program_id: &Pubkey, accounts: &[AccountInfo]) -> ProgramResult {
         _ => return Err(PredictionMarketError::NotResolved.into()),
     };
     check_token_mint(bettor_token_account, &crate::state::usdc_mint_devnet())?;
+    check_token_mint(vault_account, &crate::state::usdc_mint_devnet())?;
 
     position.claimed = 1;
     if payout > 0 {
@@ -503,22 +505,23 @@ fn claim(_program_id: &Pubkey, accounts: &[AccountInfo]) -> ProgramResult {
         let id_bytes = id.to_le_bytes();
         let bump = [market.market_bump];
         let seeds = market_signer_seeds(&market.creator, &id_bytes, &bump);
+        // Same fix as PlaceBet: transfer_checked needs a mint account,
+        // which Claim does not pass in, and the old code passed the
+        // token program as the authority. Use plain transfer instead.
+        // Both token accounts are mint checked above.
         invoke_signed(
-            &spl_token::instruction::transfer_checked(
+            &spl_token::instruction::transfer(
                 &spl_token::id(),
                 vault_account.key,
-                &crate::state::usdc_mint_devnet(),
                 bettor_token_account.key,
                 market_account.key,
                 &[],
                 payout,
-                6,
             )?,
             &[
                 vault_account.clone(),
                 bettor_token_account.clone(),
                 market_account.clone(),
-                token_program.clone(),
             ],
             &[&seeds[..]],
         )?;
@@ -531,4 +534,23 @@ fn claim(_program_id: &Pubkey, accounts: &[AccountInfo]) -> ProgramResult {
     save_position(position_account, &position)?;
     msg!("Claim paid {} base units to {}", payout, bettor.key);
     Ok(())
+}
+
+#[cfg(test)]
+mod encoding_tests {
+    use super::*;
+    #[test]
+    fn create_market_borsh_discriminant_is_one_byte() {
+        let ix = PredictionMarketInstruction::CreateMarket {
+            id: 1997988,
+            question: "Will SOL close above $68 in 30m?".to_string(),
+            threshold_micro_usd: 68000000,
+            close_ts: 1796380200,
+        };
+        let b = borsh::to_vec(&ix).unwrap();
+        assert_eq!(b.len(), 61);
+        assert_eq!(b[0], 0);
+        assert_eq!(&b[1..9], &1997988u64.to_le_bytes());
+        assert_eq!(&b[9..13], &32u32.to_le_bytes());
+    }
 }

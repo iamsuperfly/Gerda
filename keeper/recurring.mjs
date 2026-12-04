@@ -1,0 +1,237 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import {
+  Connection,
+  Keypair,
+  PublicKey,
+  SystemProgram,
+  SYSVAR_RENT_PUBKEY,
+  Transaction,
+  TransactionInstruction,
+} from '@solana/web3.js';
+import { TOKEN_PROGRAM_ID } from '@solana/spl-token';
+
+// Gerda recurring market keeper, devnet only, no real money.
+// No program change was needed. The deployed program already takes
+// id, question, threshold and close time in CreateMarket, so the
+// keeper creates recurring markets off chain with deterministic ids.
+// One series per duration. Each series is a chain of markets that
+// start on aligned epoch boundaries, so the id is the same every
+// time the keeper runs, and a second run can never create a duplicate.
+//
+// Id layout, per series:
+//   30m: base 1000000, 1h: base 2000000, 4h: base 3000000, 1d: base 4000000
+//   id = base + floor(now / duration)
+//   close = (epoch + 1) * duration
+//   question = Will SOL close above $X in 30m / 1h / 4h / 1d?
+//   threshold X = live SOL price at creation, rounded to the nearest dollar.
+//
+// Run: npm run dry (no transactions) or npm start (one pass, then exit).
+// Schedule it every 5 minutes. Each market costs rent for the market
+// account plus the vault token account, about 0.005 SOL per market,
+// paid from the deploy wallet. That is the recurring cost to watch.
+
+const RPC_URL = 'https://api.devnet.solana.com';
+const PROGRAM_ID = new PublicKey('13NXgDuZUdnjrRcmbDhQUhcoa6fGBcjr8dKh7HfvCpjv');
+const USDC_MINT = new PublicKey('4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU');
+const PYTH_FEED_ACCOUNT = new PublicKey('7UVimffxr9ow1uXYxsr4LHAcV58mLzhmwaeKvJ1pjLiE');
+const PYTH_FEED_ID_HEX = 'ef0d8b6fda2ceba41da15d4095d1da392a0d2f8ed0c6c7bc0f4cfac8c280b56d';
+const SETTLE_WINDOW_SECS = 600;
+
+const SERIES = [
+  { label: '30m', seconds: 1800, baseId: 1000000 },
+  { label: '1h', seconds: 3600, baseId: 2000000 },
+  { label: '4h', seconds: 14400, baseId: 3000000 },
+  { label: '1d', seconds: 86400, baseId: 4000000 },
+];
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const KEYPAIR_PATH = path.join(__dirname, '..', 'hidden_files', 'deploy-wallet.json');
+
+function log(obj) {
+  console.log(JSON.stringify(obj));
+}
+
+function marketPda(creator, id) {
+  const idBytes = new Uint8Array(8);
+  new DataView(idBytes.buffer).setBigUint64(0, BigInt(id), true);
+  return PublicKey.findProgramAddressSync(
+    [Buffer.from('market'), creator.toBuffer(), idBytes],
+    PROGRAM_ID,
+  );
+}
+
+function vaultPda(market) {
+  return PublicKey.findProgramAddressSync(
+    [Buffer.from('vault'), market.toBuffer()],
+    PROGRAM_ID,
+  );
+}
+
+function borshU64(v) {
+  const out = new Uint8Array(8);
+  new DataView(out.buffer).setBigUint64(0, BigInt(v), true);
+  return out;
+}
+function borshI64(v) {
+  const out = new Uint8Array(8);
+  new DataView(out.buffer).setBigInt64(0, BigInt(v), true);
+  return out;
+}
+function borshString(s) {
+  const bytes = new TextEncoder().encode(s);
+  const out = new Uint8Array(4 + bytes.length);
+  new DataView(out.buffer).setUint32(0, bytes.length, true);
+  out.set(bytes, 4);
+  return out;
+}
+function concatParts(parts) {
+  const out = new Uint8Array(parts.reduce((n, p) => n + p.length, 0));
+  let off = 0;
+  for (const p of parts) {
+    out.set(p, off);
+    off += p.length;
+  }
+  return out;
+}
+function instructionData(discriminant, ...parts) {
+  // Borsh 0.10 serializes an enum discriminant as 1 byte, not 4.
+  // Sending 4 bytes misaligns every field after it, the program reads
+  // a huge string length and panics with out of memory.
+  const disc = new Uint8Array(1);
+  disc[0] = discriminant;
+  return Buffer.from(concatParts([disc, ...parts]));
+}
+
+function createMarketIx(creator, id, question, thresholdMicroUsd, closeTs) {
+  const [market] = marketPda(creator, id);
+  const [vault] = vaultPda(market);
+  return new TransactionInstruction({
+    programId: PROGRAM_ID,
+    keys: [
+      { pubkey: creator, isSigner: true, isWritable: true },
+      { pubkey: market, isSigner: false, isWritable: true },
+      { pubkey: vault, isSigner: false, isWritable: true },
+      { pubkey: USDC_MINT, isSigner: false, isWritable: false },
+      { pubkey: TOKEN_PROGRAM_ID, isSigner: false, isWritable: false },
+      { pubkey: SystemProgram.programId, isSigner: false, isWritable: false },
+      { pubkey: SYSVAR_RENT_PUBKEY, isSigner: false, isWritable: false },
+    ],
+    data: instructionData(0, borshU64(id), borshString(question), borshU64(thresholdMicroUsd), borshI64(closeTs)),
+  });
+}
+
+function resolveIx(resolver, market) {
+  return new TransactionInstruction({
+    programId: PROGRAM_ID,
+    keys: [
+      { pubkey: resolver, isSigner: true, isWritable: true },
+      { pubkey: market, isSigner: false, isWritable: true },
+      { pubkey: PYTH_FEED_ACCOUNT, isSigner: false, isWritable: false },
+    ],
+    data: instructionData(2),
+  });
+}
+
+function decodeMarket(data) {
+  const d = new DataView(data.buffer, data.byteOffset, data.byteLength);
+  return {
+    thresholdMicroUsd: d.getBigUint64(200, true),
+    closeTs: d.getBigInt64(240, true),
+    status: data[288],
+    winningSide: data[289],
+  };
+}
+
+function parsePythPrice(data) {
+  const buf = Buffer.from(data);
+  if (buf.length < 134) return null;
+  if (buf.subarray(0, 8).toString('hex') !== '22f123639d7ef4cd') return null;
+  if (buf[40] !== 1) return null;
+  const off = 41;
+  if (buf.subarray(off, off + 32).toString('hex') !== PYTH_FEED_ID_HEX) return null;
+  const price = buf.readBigInt64LE(off + 32);
+  const exponent = buf.readInt32LE(off + 48);
+  const publishTime = Number(buf.readBigInt64LE(off + 52));
+  return { priceUsd: Number(price) * 10 ** exponent, publishTime };
+}
+
+async function main() {
+  const dryRun = process.argv.includes('--dry-run');
+  const now = Math.floor(Date.now() / 1000);
+  const connection = new Connection(RPC_URL, 'confirmed');
+  const secret = JSON.parse(fs.readFileSync(KEYPAIR_PATH, 'utf8'));
+  const keeper = Keypair.fromSecretKey(Uint8Array.from(secret));
+  const balance = await connection.getBalance(keeper.publicKey);
+  log({ keeper: keeper.publicKey.toBase58(), balanceLamports: balance, balanceSol: balance / 1e9, dryRun, now });
+
+  const feedInfo = await connection.getAccountInfo(PYTH_FEED_ACCOUNT);
+  const live = feedInfo ? parsePythPrice(feedInfo.data) : null;
+  if (!live) {
+    log({ error: 'live SOL price unavailable, aborting this pass' });
+    process.exit(1);
+  }
+  const thresholdUsd = Math.max(1, Math.round(live.priceUsd));
+  log({ livePriceUsd: live.priceUsd, thresholdUsd, publishTime: live.publishTime });
+
+  for (const series of SERIES) {
+    const epoch = Math.floor(now / series.seconds);
+    const id = series.baseId + epoch;
+    const closeTs = (epoch + 1) * series.seconds;
+    const question = `Will SOL close above $${thresholdUsd} in ${series.label}?`;
+    const [market] = marketPda(keeper.publicKey, id);
+    const info = await connection.getAccountInfo(market);
+    if (info) {
+      const m = decodeMarket(info.data);
+      log({ series: series.label, id, action: 'exists', status: m.status, closeTs: Number(m.closeTs) });
+    } else if (closeTs <= now + 600) {
+      log({ series: series.label, id, action: 'skip, less than 10 minutes left in this epoch, next epoch will be created' });
+    } else if (dryRun) {
+      log({ series: series.label, id, action: 'would create', question, closeTs });
+    } else {
+      const tx = new Transaction().add(
+        createMarketIx(keeper.publicKey, id, question, BigInt(thresholdUsd * 1000000), closeTs),
+      );
+      const sig = await connection.sendTransaction(tx, [keeper]);
+      await connection.confirmTransaction(sig, 'confirmed');
+      log({ series: series.label, id, action: 'created', question, closeTs, signature: sig });
+    }
+
+    const prevEpoch = epoch - 1;
+    const prevId = series.baseId + prevEpoch;
+    const prevClose = prevEpoch + 1 > 0 ? (prevEpoch + 1) * series.seconds : 0;
+    const [prevMarket] = marketPda(keeper.publicKey, prevId);
+    const prevInfo = await connection.getAccountInfo(prevMarket);
+    if (!prevInfo) {
+      log({ series: series.label, id: prevId, action: 'previous market does not exist, nothing to settle' });
+      continue;
+    }
+    const prev = decodeMarket(prevInfo.data);
+    if (prev.status !== 0) {
+      log({ series: series.label, id: prevId, action: 'previous market already settled', status: prev.status });
+      continue;
+    }
+    if (now < Number(prev.closeTs) || now > Number(prev.closeTs) + SETTLE_WINDOW_SECS) {
+      log({ series: series.label, id: prevId, action: 'previous market not in settle window', closeTs: Number(prev.closeTs) });
+      continue;
+    }
+    if (dryRun) {
+      log({ series: series.label, id: prevId, action: 'would resolve' });
+      continue;
+    }
+    try {
+      const tx = new Transaction().add(resolveIx(keeper.publicKey, prevMarket));
+      const sig = await connection.sendTransaction(tx, [keeper]);
+      await connection.confirmTransaction(sig, 'confirmed');
+      log({ series: series.label, id: prevId, action: 'resolved', signature: sig });
+    } catch (e) {
+      log({ series: series.label, id: prevId, action: 'resolve failed', error: String(e && e.message ? e.message : e) });
+    }
+  }
+}
+
+main().catch((e) => {
+  log({ error: String(e && e.message ? e.message : e) });
+  process.exit(1);
+});

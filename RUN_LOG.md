@@ -200,3 +200,71 @@ Removed from the visible UI, at Superfly's request, in frontend/src/App.tsx only
 - Kept working: live SOL price, market question, odds, pot, Yes/No bet, create market, resolve, claim, wallet connect.
 - Verification: npm run typecheck passes, npm run build passes (692K main chunk). Grep of App.tsx for program ID, feed id, USDC mint, vault, devnet, settle window, grace period, 10 minutes, 7 days, Circle faucet, ON THE RECORD, repo name: zero matches except the import path './lib/pyth' on line 23, which is code, not visible text. Grep of the built bundle for ON THE RECORD, DEVNET, Cancel stale, Load market, Creator address, Market id, 10 minutes, 7 days: all gone. Remaining program ID, USDC mint, feed id, and RPC URL in the bundle are internal constants in lib/solana.ts and lib/pyth.ts, needed by the code, not shown on screen. No em dashes in App.tsx or in this log section.
 - Not pushed to GitHub, left for the main agent to push.
+
+## Recurring automatic markets, 4 Dec 2026 about 11:22 WAT, NOT YET LIVE ON DEVNET
+
+Superfly's idea, the thing that would make Gerda unique: pick a time, 30m, 1h, 4h or 1d, the market is just there, automatic, and keeps recurring. No manual market creation.
+
+### Design
+
+No program change was needed for the recurring design itself. CreateMarket already takes id, question, threshold and close time, creator signer, PDA [market, creator, id]. The recurring part is off chain, in a keeper.
+
+Series, one per duration, creator is the deploy wallet 2L2rThbRv4vBgWQfMhTVoq5BgeEUjbC9gwdQ7BN49hDb:
+- 30m, 1800 seconds, base id 1000000
+- 1h, 3600 seconds, base id 2000000
+- 4h, 14400 seconds, base id 3000000
+- 1d, 86400 seconds, base id 4000000
+Id = base + floor(now / duration). Close = (epoch + 1) * duration, aligned to UTC epoch boundaries. Threshold = live SOL price at creation, rounded to the nearest dollar. Question = Will SOL close above $X in 30m / 1h / 4h / 1d?
+
+Keeper: keeper/recurring.mjs, Node, package.json in keeper/, README in keeper/README.md. Runs one pass and exits, schedule every 5 minutes. For each series it checks if the current market account already exists, and if not, and at least 10 minutes are left before close, it creates it. Deterministic id means a second run can never create a duplicate. It also tries to resolve the previous epoch market if it is open, past close, and still inside the 10 minute settle window. Resolve failures are logged and ignored. Keeper signs with hidden_files/deploy-wallet.json, gitignored, never logged, never pushed.
+
+Frontend: frontend/src/lib/recurring.ts (series, ids, threshold, question), frontend/src/App.tsx rewritten around a duration picker. Pick 30m, 1h, 4h or 1d, the live market for that duration loads automatically, with question, threshold, close time, time left countdown, odds, pot, bet Yes/No, resolve, claim. Manual create market form removed. Steps are now 01 Pick a time, 02 Bet Yes or No, 03 Claim your share. No dev stuff on the UI, no program id, feed id, mint, or signatures shown.
+
+Cost: about 0.005 SOL rent per market, about 0.4 SOL a day at full speed (48 + 24 + 6 + 1 markets). Deploy wallet had 0.4986 SOL after deployment, about 90 markets before it runs out. For a demo, run only 30m and 1h, or run for a few hours only.
+
+### Test results, and two real bugs found
+
+Keeper dry run, 4 Dec 2026 about 11:22 WAT: live SOL price $67.59157844, threshold $68, publish time 1796379761. Would create 30m id 1997988 close 1796380200, 1h id 2498994 close 1796382000, 4h id 3124748 close 1796385600, 1d id 4020791 close 1796428800. Previous markets do not exist, nothing to settle. Dry run passed, no transactions.
+
+Keeper real run, first attempt: CreateMarket failed on devnet, simulation failed, Program log: Error: memory allocation failed, out of memory, program panicked, consumed 1196 of 200000 compute units.
+
+Bug 1, client instruction encoding, in frontend/src/lib/solana.ts and keeper/recurring.mjs: both sent a 4 byte Borsh enum discriminant. Borsh 0.10 serializes an enum discriminant as 1 byte. Verified with a Rust test: borsh::to_vec of CreateMarket is 61 bytes, first byte 00, then id as 8 byte LE, then string length as u32. Sending 4 bytes misaligns every field, the program reads a huge string length and runs out of memory. Fixed in both clients to 1 byte. Added a regression test in program/src/instructions.rs, create_market_borsh_discriminant_is_one_byte, asserts len 61, first byte 0, id bytes, string length 32. Cargo test now 12 passed, 0 failed, was 11.
+
+Bug 2, program CPI accounts, in program/src/instructions.rs, found on the next keeper run after bug 1 was fixed: CreateMarket failed, Instruction references an unknown account SysvarRent111111111111111111111111111111111. Checked against spl-token 4.0.3 source in the cargo registry. initialize_account needs accounts [account, mint, owner, rent sysvar]. The program passed [vault, mint, market, token_program], token program in place of rent sysvar. Fixed to pass rent_account, which is already the 7th account in CreateMarket. Same class of bug in PlaceBet and Claim: transfer_checked needs [source, mint, destination, authority]. PlaceBet passed [bettor_token, vault, bettor, token_program], Claim passed [vault, bettor_token, market, token_program], mint missing, authority wrong. Neither PlaceBet nor Claim passes a mint account in, so the smallest fix that keeps clients unchanged is plain transfer instead of transfer_checked, accounts [source, destination, authority]. The mint is already checked with check_token_mint on both token accounts in PlaceBet, and in Claim a vault mint check was added alongside the existing bettor mint check. Fixed in instructions.rs, cargo test 12 passed, cargo build-sbf succeeded, output target/deploy/gerda.so 114K.
+
+These bugs mean CreateMarket, PlaceBet and Claim have never worked on chain. The deployed program is the old build, before these fixes. No market has ever been created on devnet, no bet has ever been placed.
+
+### What is still missing, redeploy needed, DO NOT redeploy without reporting back
+
+The program code is fixed locally, but the deployed program at 13NXgDuZUdnjrRcmbDhQUhcoa6fGBcjr8dKh7HfvCpjv is still the old build. A redeploy is needed, with the SAME program id, no new id, no frontend change. The deploy wallet is the upgrade authority, so an upgrade keeps the id.
+
+Redeploy command, from program/:
+  solana program deploy --program-id keypair.json target/deploy/gerda.so
+Note the .so is now gerda.so, not solana_prediction_market.so, after the package rename. Or copy gerda.so to solana_prediction_market.so first, then deploy that name. Verify after with solana program show 13NXgDuZUdnjrRcmbDhQUhcoa6fGBcjr8dKh7HfvCpjv, then run the keeper once for real, then check the 30m market appears in the frontend.
+
+After redeploy, still missing:
+- Keeper schedule, every 5 minutes, not set up yet. Run manually with cd keeper && npm install && npm start, or add a cron.
+- Keeper funding: deploy wallet 0.4986 SOL, about 90 markets at 0.005 SOL each. Refill from the web faucet if it runs out.
+- Bet test: deploy wallet has no devnet USDC account, and no bettor wallet with devnet USDC was available in this task. Get devnet USDC from faucet.circle.com, then bet on the 30m market, resolve, claim, end to end.
+- Frontend and keeper are NOT pushed to GitHub yet, left for the parent agent to push.
+- No em dashes in this log section.
+
+## Redeploy with fixed program and keeper run, 4 Dec 2026 about 11:34 WAT
+- Program .so is target/deploy/gerda.so, 114K, after the package rename.
+- Deploy wallet balance before redeploy: 0.49861675 SOL, checked live.
+- First redeploy attempt failed after about 206s: Data writes to account failed, Max retries exceeded. Buffer HiTnwWFr3cMtzuPKJKigpBKhHSXYrMLMup5rbqDPbyUR was created, balance fell to 0.199317075 SOL. Buffer was closed with solana program close, balance restored to 0.49860175 SOL. No seed phrase is logged here.
+- Second redeploy attempt, with --use-rpc, succeeded in about 21s.
+- Deploy tx: 2RkR1D13PpWH3GH51KTqdjX9kchX3kYYW82qQ4oL4zJBrQrXtLwQWWuaqhR2Kp1GYmmKLQUm7RrrNzSFZu5umTL, slot 529354611, err None.
+- Program ID unchanged: 13NXgDuZUdnjrRcmbDhQUhcoa6fGBcjr8dKh7HfvCpjv. Explorer: https://explorer.solana.com/address/13NXgDuZUdnjrRcmbDhQUhcoa6fGBcjr8dKh7HfvCpjv?cluster=devnet
+- Verified: solana program show, owner BPFLoaderUpgradeab1e11111111111111111111111, ProgramData GiHG6MsZDiXumqKMm4kCXKjvFtkRzB88BmmtSh8iJm58, Authority 2L2rThbRv4vBgWQfMhTVoq5BgeEUjbC9gwdQ7BN49hDb, Last Deployed In Slot 529354611, Data Length 116056 bytes, Balance 0.299289675 SOL. getAccountInfo executable true.
+- Deploy wallet balance after deploy: 0.49889755 SOL.
+- Keeper dry run first: all 4 series would create, live price $67.69, threshold $68.
+- Keeper run for real, 4 runs needed, one market per run. The keeper uses websocket confirmation, which fails in this VM with ws EPROTO errors, so each run timed out after 30 seconds even though the transaction had succeeded on chain. Each run was verified on chain before the next run, no duplicates, deterministic ids prevent duplicates.
+- CreateMarket now works on chain, first time ever. All 4 markets exist, each 343 bytes, verified via RPC getAccountInfo and decoded on chain:
+  - 30m, id 1997989, market EFxGdiyYpGDe3WWvKaAHSNhqqYJiqCroCTxBp3kXv8ox, question Will SOL close above $68 in 30m?, threshold 68000000 micro USD ($68), close 1796382000, tx 4sZebMhXXWrs1YV3ym9mbaLEyNCSPDRz7HYMP9hehAnxM49bR4dE6zquae1sREgjdyffGZgaJvrhSRynd8GZELF1, slot 529354684, err None.
+  - 1h, id 2498994, market 6eMa9YfbPszwTCZTsnRdvnc2k68iAR6hjNwwvqXASyYV, question Will SOL close above $68 in 1h?, threshold 68000000, close 1796382000, tx 2j586sA4oF2VbgwbSbs3G5HNFERRwH81894gJNnCk6nTQYdEpN2s2wjEUsGaT6vS4oqpuDJJLitWvSpDVNvs7qkV, slot 529354890, err None.
+  - 4h, id 3124748, market 2C8vuhC5vXmFLxAM1grCiXHEJTHUozqFpAAe9brf72WX, question Will SOL close above $68 in 4h?, threshold 68000000, close 1796385600, tx 32xJ2ieEzgNHTfyZ5o9wiM5egTrJtYDg3FD3rLiJ7ZBwwatjWauTzjoDRLpgfUnrb2AhtmE6qR8GxStSMGW29izi, slot 529355053, err None.
+  - 1d, id 4020791, market CC5YAdwKqu5BqjEn9NnCpoH1BLReM1oA1YndbrxfWc4, question Will SOL close above $68 in 1d?, threshold 68000000, close 1796428800, tx w4DDJhzNPiK1xuS2ULfainJCLSd7KRLfZJtkWGhhp2VW3Zpbm6iyNZy3Xsq5ZD23vJgGWUPyp9U164jo9KnuVXM, slot 529355185, err None.
+- Deploy wallet balance after keeper: 0.49100835 SOL.
+- No bet, no USDC spent, deploy and keeper create only.
+- Open issue: keeper confirmation relies on websocket, which fails in this VM, so a scheduled keeper will create one market per run and report a timeout even when the transaction succeeds. Fix for the cron keeper: confirm by polling getTransaction / getAccountInfo over HTTPS, not by websocket.

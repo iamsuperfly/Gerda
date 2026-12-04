@@ -3,14 +3,11 @@ import { Transaction } from '@solana/web3.js';
 import { useConnection, useWallet } from '@solana/wallet-adapter-react';
 import { WalletMultiButton } from '@solana/wallet-adapter-react-ui';
 import {
-  FIRST_MARKET_QUESTION,
-  FIRST_MARKET_THRESHOLD_MICRO_USD,
   SIDE_NO,
   SIDE_YES,
   baseUnitsToUsdc,
   claimIx,
   connection as makeConnection,
-  createMarketIx,
   decodeMarket,
   decodePosition,
   marketPda,
@@ -20,35 +17,54 @@ import {
   resolveIx,
   usdcToBaseUnits,
 } from './lib/solana';
+import {
+  KEEPER_CREATOR,
+  SERIES,
+  closeTsFor,
+  marketIdFor,
+  questionFor,
+  roundThresholdUsd,
+} from './lib/recurring';
 import { fetchLiveSolPrice, type LivePrice } from './lib/pyth';
 
 const STATUS_LABEL = ['Open', 'Resolved', 'Cancelled'];
 const RESOLVE_WINDOW = 600;
 
+function formatTimeLeft(secs: number): string {
+  if (secs <= 0) return 'Closed';
+  const h = Math.floor(secs / 3600);
+  const m = Math.floor((secs % 3600) / 60);
+  const s = secs % 60;
+  if (h > 0) return `${h}h ${String(m).padStart(2, '0')}m`;
+  return `${m}:${String(s).padStart(2, '0')}`;
+}
+
 export default function App() {
   const { connection } = useConnection();
   const { publicKey, sendTransaction } = useWallet();
   const [livePrice, setLivePrice] = useState<LivePrice | null>(null);
+  const [duration, setDuration] = useState(0);
   const [market, setMarket] = useState<ReturnType<typeof decodeMarket> | null>(null);
   const [marketError, setMarketError] = useState('');
   const [position, setPosition] = useState<ReturnType<typeof decodePosition> | null>(null);
   const [betSide, setBetSide] = useState<number>(SIDE_YES);
   const [betAmount, setBetAmount] = useState('5');
-  const [question, setQuestion] = useState(FIRST_MARKET_QUESTION);
-  const [closeInput, setCloseInput] = useState('');
   const [busy, setBusy] = useState('');
   const [notice, setNotice] = useState('');
+  const [nowSecs, setNowSecs] = useState(Math.floor(Date.now() / 1000));
 
-  const creator = useMemo(() => publicKey ?? null, [publicKey]);
+  const series = SERIES[duration];
+  const seriesClose = closeTsFor(series, nowSecs);
+  const previewThreshold = livePrice ? roundThresholdUsd(livePrice.priceUsd) : 70;
+  const previewQuestion = questionFor(series, previewThreshold);
 
   const marketAddress = useMemo(() => {
-    if (!creator) return null;
     try {
-      return marketPda(creator, BigInt(0))[0];
+      return marketPda(KEEPER_CREATOR, marketIdFor(series, nowSecs))[0];
     } catch {
       return null;
     }
-  }, [creator]);
+  }, [series, nowSecs]);
 
   const loadMarket = useCallback(async () => {
     if (!marketAddress) return;
@@ -57,7 +73,7 @@ export default function App() {
     const info = await conn.getAccountInfo(marketAddress);
     if (!info) {
       setMarket(null);
-      setMarketError('No market yet. Create it below.');
+      setMarketError('This market is not open yet. It opens automatically, pick another time or wait a moment.');
       return;
     }
     setMarket(decodeMarket(marketAddress, info.data));
@@ -83,15 +99,15 @@ export default function App() {
   }, [connection]);
 
   useEffect(() => {
-    loadMarket();
-  }, [loadMarket]);
+    const t = setInterval(() => setNowSecs(Math.floor(Date.now() / 1000)), 1000);
+    return () => clearInterval(t);
+  }, []);
 
   useEffect(() => {
-    if (!closeInput) {
-      const d = new Date(Date.now() + 24 * 60 * 60 * 1000);
-      setCloseInput(d.toISOString().slice(0, 16));
-    }
-  }, [closeInput]);
+    loadMarket();
+    const t = setInterval(loadMarket, 30_000);
+    return () => clearInterval(t);
+  }, [loadMarket]);
 
   async function run(label: string, build: () => Promise<Transaction>) {
     if (!publicKey) {
@@ -117,14 +133,16 @@ export default function App() {
   const yesOdds =
     market && pot > 0n ? Number((market.totalYes * 100n) / pot) : 50;
   const noOdds = 100 - yesOdds;
-  const now = Math.floor(Date.now() / 1000);
+  const threshold = market ? Number(market.thresholdMicroUsd) / 1000000 : previewThreshold;
+  const displayQuestion = market ? market.question : previewQuestion;
+  const timeLeft = market ? Number(market.closeTs) - nowSecs : seriesClose - nowSecs;
   const canResolve =
     market !== null &&
     market.status === 0 &&
-    now >= Number(market.closeTs) &&
-    now <= Number(market.closeTs) + RESOLVE_WINDOW;
+    nowSecs >= Number(market.closeTs) &&
+    nowSecs <= Number(market.closeTs) + RESOLVE_WINDOW;
   const tapeText = livePrice
-    ? `SOL $${livePrice.priceUsd.toFixed(2)}  |  YES ${yesOdds}%  |  NO ${noOdds}%  |  THRESHOLD $70.00  |  `
+    ? `SOL $${livePrice.priceUsd.toFixed(2)}  |  YES ${yesOdds}%  |  NO ${noOdds}%  |  THRESHOLD $${threshold.toFixed(0)}  |  CLOSES IN ${formatTimeLeft(timeLeft)}  |  `
     : 'LOADING LIVE SOL PRICE  |  ';
 
   return (
@@ -141,24 +159,42 @@ export default function App() {
         ) : (
           <>loading live price</>
         )}
-        <br />Market: <b>{FIRST_MARKET_QUESTION}</b> Threshold <b>$70.00</b>, strictly above wins Yes
+        <br />Pick a time, the market is already there. <b>{displayQuestion}</b>
       </div>
 
-      <h1 className="hero">Will SOL close above $70? <em>Every price leaves a trail.</em></h1>
-      <p className="lede">Gerda is a yes or no prediction market. Bet on the outcome, the market settles on its own, winners split the pot.</p>
+      <h1 className="hero">{displayQuestion} <em>Every price leaves a trail.</em></h1>
+      <p className="lede">Gerda is a yes or no prediction market. Pick a time, bet on the outcome, the market settles on its own, winners split the pot.</p>
 
       <div className="steps">
-        <div className="step"><div className="num">01</div><div className="t">Create the market</div><p>One question, one threshold, one close time.</p></div>
+        <div className="step"><div className="num">01</div><div className="t">Pick a time</div><p>30 minutes, 1 hour, 4 hours or 1 day. The market is already there.</p></div>
         <div className="step"><div className="num">02</div><div className="t">Bet Yes or No</div><p>Odds move with the pot.</p></div>
         <div className="step"><div className="num">03</div><div className="t">Claim your share</div><p>Winners split the pot. Losers get nothing back.</p></div>
       </div>
 
       <div className="tape" aria-hidden="true"><span>{tapeText}{tapeText}</span></div>
 
+      <section className="card">
+        <h2>Pick a time</h2>
+        <div className="sidegrid">
+          {SERIES.map((s, i) => (
+            <button
+              key={s.label}
+              type="button"
+              className={`side ${i === duration ? 'yes' : 'off'}`}
+              onClick={() => setDuration(i)}
+            >
+              {s.label}
+            </button>
+          ))}
+        </div>
+        <p>Next {series.label} market closes {new Date(seriesClose * 1000).toLocaleTimeString()}, threshold ${previewThreshold} at the live price now.</p>
+      </section>
+
       <div className="counters">
-        <div className="counter"><div className="big">$70</div><div className="lbl">Threshold</div></div>
+        <div className="counter"><div className="big">${threshold.toFixed(0)}</div><div className="lbl">Threshold</div></div>
         <div className="counter"><div className="big">{market ? baseUnitsToUsdc(pot) : '0'}</div><div className="lbl">Pot, USDC</div></div>
         <div className="counter"><div className="big">{yesOdds}%</div><div className="lbl">Yes</div></div>
+        <div className="counter"><div className="big">{formatTimeLeft(timeLeft)}</div><div className="lbl">Time left</div></div>
       </div>
 
       <section className="pricecard">
@@ -168,11 +204,11 @@ export default function App() {
         ) : (
           <div className="price">Loading</div>
         )}
-        <p style={{ fontFamily: 'Georgia, serif', margin: '10px 0 0' }}>First market: {FIRST_MARKET_QUESTION} Threshold $70.00, strictly above means Yes wins.</p>
+        <p style={{ fontFamily: 'Georgia, serif', margin: '10px 0 0' }}>{displayQuestion} Threshold ${threshold.toFixed(0)}, strictly above means Yes wins.</p>
       </section>
 
       <section className="card">
-        <h2>Market</h2>
+        <h2>Market, {series.label}</h2>
         {!publicKey && <p>Connect a wallet to see the market.</p>}
         {publicKey && marketError && !market && <p>{marketError}</p>}
         {market && (
@@ -190,36 +226,6 @@ export default function App() {
           </div>
         )}
       </section>
-
-      {market === null && publicKey && (
-        <section className="card">
-          <h2>Create the first market</h2>
-          <label>Question</label>
-          <input value={question} onChange={(e) => setQuestion(e.target.value)} />
-          <label>Closes at</label>
-          <input type="datetime-local" value={closeInput} onChange={(e) => setCloseInput(e.target.value)} />
-          <button
-            className="btn"
-            disabled={!publicKey || !!busy}
-            onClick={() =>
-              run('Create market', async () => {
-                const tx = new Transaction().add(
-                  createMarketIx(
-                    publicKey!,
-                    BigInt(0),
-                    question,
-                    BigInt(FIRST_MARKET_THRESHOLD_MICRO_USD),
-                    BigInt(Math.floor(new Date(closeInput).getTime() / 1000)),
-                  ),
-                );
-                return tx;
-              })
-            }
-          >
-            {busy === 'Create market' ? 'Working' : 'Create market'}
-          </button>
-        </section>
-      )}
 
       {market !== null && market.status === 0 && (
         <section className="card">
