@@ -25,7 +25,7 @@ import { TOKEN_PROGRAM_ID } from '@solana/spl-token';
 //   id = base + floor(now / duration)
 //   close = (epoch + 1) * duration
 //   question = Will SOL close above $X in 30m / 1h / 4h / 1d?
-//   threshold X = live SOL price at creation, rounded to the nearest dollar.
+//   threshold X = live SOL price at creation, to two decimals.
 //
 // Run: npm run dry (no transactions) or npm start (one pass, then exit).
 // Schedule it every 5 minutes. Each market costs rent for the market
@@ -215,14 +215,14 @@ async function main() {
     log({ error: 'live SOL price unavailable, aborting this pass' });
     process.exit(1);
   }
-  const thresholdUsd = Math.max(1, Math.round(live.priceUsd));
+  const thresholdUsd = Math.max(0.01, Math.round(live.priceUsd * 100) / 100);
   log({ livePriceUsd: live.priceUsd, thresholdUsd, publishTime: live.publishTime });
 
   for (const series of SERIES) {
     const epoch = Math.floor(now / series.seconds);
     const id = series.baseId + epoch;
     const closeTs = (epoch + 1) * series.seconds;
-    const question = `Will SOL close above $${thresholdUsd} in ${series.label}?`;
+    const question = `Will SOL close above $${thresholdUsd.toFixed(2)} in ${series.label}?`;
     const [market] = marketPda(keeper.publicKey, id);
     const info = await connection.getAccountInfo(market);
     if (info) {
@@ -234,7 +234,7 @@ async function main() {
       log({ series: series.label, id, action: 'would create', question, closeTs });
     } else {
       const tx = new Transaction().add(
-        createMarketIx(keeper.publicKey, id, question, BigInt(thresholdUsd * 1000000), closeTs),
+        createMarketIx(keeper.publicKey, id, question, BigInt(Math.round(thresholdUsd * 1000000)), closeTs),
       );
       const sig = await sendAndConfirmHttps(connection, tx, [keeper], 'CreateMarket');
       log({ series: series.label, id, action: 'created', question, closeTs, signature: sig });

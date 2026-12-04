@@ -86,10 +86,10 @@ If the Pyth price is not Fully verified, or its confidence is above 1%, Resolve 
 
 | Market | Question | Threshold | Close |
 | --- | --- | --- | --- |
-| 30m | Will SOL close above $X in 30m? | Live SOL price at start, rounded to the nearest dollar | Start plus 30 minutes |
-| 1h | Will SOL close above $X in 1h? | Live SOL price at start, rounded to the nearest dollar | Start plus 1 hour |
-| 4h | Will SOL close above $X in 4h? | Live SOL price at start, rounded to the nearest dollar | Start plus 4 hours |
-| 1d | Will SOL close above $X in 1d? | Live SOL price at start, rounded to the nearest dollar | Start plus 1 day |
+| 30m | Will SOL close above $X in 30m? | Live SOL price at start, to two decimals | Start plus 30 minutes |
+| 1h | Will SOL close above $X in 1h? | Live SOL price at start, to two decimals | Start plus 1 hour |
+| 4h | Will SOL close above $X in 4h? | Live SOL price at start, to two decimals | Start plus 4 hours |
+| 1d | Will SOL close above $X in 1d? | Live SOL price at start, to two decimals | Start plus 1 day |
 
 - Market ids: 30m base 1000000, 1h base 2000000, 4h base 3000000, 1d base 4000000. Id equals base plus floor(now divided by duration).
 - Close times are aligned to UTC epoch boundaries.

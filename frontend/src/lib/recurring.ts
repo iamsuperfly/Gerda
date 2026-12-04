@@ -30,9 +30,9 @@ export function closeTsFor(series: Series, nowSecs: number): number {
 }
 
 export function questionFor(series: Series, thresholdUsd: number): string {
-  return `Will SOL close above $${thresholdUsd} in ${series.label}?`;
+  return `Will SOL close above $${thresholdUsd.toFixed(2)} in ${series.label}?`;
 }
 
 export function roundThresholdUsd(priceUsd: number): number {
-  return Math.max(1, Math.round(priceUsd));
+  return Math.max(0.01, Math.round(priceUsd * 100) / 100);
 }

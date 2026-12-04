@@ -229,7 +229,7 @@ export default function App() {
     nowSecs >= Number(market.closeTs) &&
     nowSecs <= Number(market.closeTs) + RESOLVE_WINDOW;
   const tapeText = livePrice
-    ? `SOL $${livePrice.priceUsd.toFixed(2)}  |  YES ${yesOdds}%  |  NO ${noOdds}%  |  THRESHOLD $${threshold !== null ? threshold.toFixed(0) : '?'}  |  CLOSES IN ${formatTimeLeft(timeLeft)}  |  `
+    ? `SOL $${livePrice.priceUsd.toFixed(2)}  |  YES ${yesOdds}%  |  NO ${noOdds}%  |  THRESHOLD $${threshold !== null ? threshold.toFixed(2) : '?'}  |  CLOSES IN ${formatTimeLeft(timeLeft)}  |  `
     : `${priceError || 'LOADING LIVE SOL PRICE'}  |  `;
 
   return (
@@ -276,11 +276,11 @@ export default function App() {
             </button>
           ))}
         </div>
-        <p>Next {series.label} market closes {new Date(seriesClose * 1000).toLocaleTimeString()}{previewThreshold !== null ? `, threshold $${previewThreshold} at the live price now` : ', threshold set from the live price when it loads'}.</p>
+        <p>Next {series.label} market closes {new Date(seriesClose * 1000).toLocaleTimeString()}{previewThreshold !== null ? `, threshold $${previewThreshold.toFixed(2)} at the live price now` : ', threshold set from the live price when it loads'}.</p>
       </section>
 
       <div className="counters">
-        <div className="counter"><div className="big">{threshold !== null ? `$${threshold.toFixed(0)}` : '...'}</div><div className="lbl">Threshold</div></div>
+        <div className="counter"><div className="big">{threshold !== null ? `$${threshold.toFixed(2)}` : '...'}</div><div className="lbl">Threshold</div></div>
         <div className="counter"><div className="big">{market ? baseUnitsToUsdc(pot) : '0'}</div><div className="lbl">Pot, USDC</div></div>
         <div className="counter"><div className="big">{yesOdds}%</div><div className="lbl">Yes</div></div>
         <div className="counter"><div className="big">{formatTimeLeft(timeLeft)}</div><div className="lbl">Time left</div></div>
@@ -294,7 +294,7 @@ export default function App() {
           <div className="price">No price</div>
         )}
         <p className="meta">{livePrice ? `Source: ${livePrice.source}, updated ${livePrice.ageSeconds}s ago` : (priceError || 'Loading live price, retrying every 10 seconds.')}</p>
-        <p style={{ fontFamily: 'Georgia, serif', margin: '10px 0 0' }}>{displayQuestion}{threshold !== null ? ` Threshold $${threshold.toFixed(0)}, strictly above means Yes wins.` : ''}</p>
+        <p style={{ fontFamily: 'Georgia, serif', margin: '10px 0 0' }}>{displayQuestion}{threshold !== null ? ` Threshold $${threshold.toFixed(2)}, strictly above means Yes wins.` : ''}</p>
       </section>
       </div>
       <div className="col-side">
