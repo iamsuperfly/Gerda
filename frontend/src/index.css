@@ -4,6 +4,8 @@ a { color: #ffd400; }
 button { cursor: pointer; font-family: inherit; }
 input, select { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
 .page { max-width: 760px; margin: 0 auto; padding: 16px 16px 48px; }
+.desktop-grid { display: block; }
+.col-main, .col-side { min-width: 0; }
 .topbar { display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap; }
 .logo { background: #ffd400; color: #000; border: 3px solid #000; box-shadow: 5px 5px 0 #ffd400; padding: 10px 14px; font-size: 20px; letter-spacing: 0.02em; }
 .logo small { display: block; font-family: ui-monospace, monospace; font-size: 11px; letter-spacing: 0.12em; }
@@ -60,6 +62,20 @@ h1.hero em { font-family: Georgia, serif; font-style: italic; text-transform: no
   .steps { grid-template-columns: 1fr 1fr 1fr; }
   .counters { grid-template-columns: repeat(4, 1fr); }
   .price { font-size: 72px; }
+}
+@media (min-width: 1024px) {
+  .page { max-width: 1200px; padding: 24px 32px 64px; }
+  h1.hero { font-size: 84px; max-width: 1000px; }
+  .lede { font-size: 21px; max-width: 760px; }
+  .desktop-grid { display: grid; grid-template-columns: minmax(0, 7fr) minmax(0, 5fr); gap: 20px; align-items: start; }
+  .col-main { order: 2; }
+  .col-side { order: 1; }
+  .counters { grid-template-columns: repeat(4, 1fr); gap: 12px; }
+  .counter .big { font-size: 36px; }
+  .pricecard { position: sticky; top: 16px; }
+  .price { font-size: 84px; }
+  .card { padding: 20px; }
+  .sidegrid { grid-template-columns: repeat(4, 1fr); }
 }
 @media (prefers-reduced-motion: reduce) {
   .dot, .tape span { animation: none; }

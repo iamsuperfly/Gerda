@@ -43,6 +43,7 @@ export default function App() {
   const { connection } = useConnection();
   const { publicKey, sendTransaction } = useWallet();
   const [livePrice, setLivePrice] = useState<LivePrice | null>(null);
+  const [priceError, setPriceError] = useState('');
   const [duration, setDuration] = useState(0);
   const [market, setMarket] = useState<ReturnType<typeof decodeMarket> | null>(null);
   const [marketError, setMarketError] = useState('');
@@ -55,8 +56,10 @@ export default function App() {
 
   const series = SERIES[duration];
   const seriesClose = closeTsFor(series, nowSecs);
-  const previewThreshold = livePrice ? roundThresholdUsd(livePrice.priceUsd) : 70;
-  const previewQuestion = questionFor(series, previewThreshold);
+  const previewThreshold = livePrice ? roundThresholdUsd(livePrice.priceUsd) : null;
+  const previewQuestion = previewThreshold !== null
+    ? questionFor(series, previewThreshold)
+    : `Will SOL close above the live price in ${series.label}?`;
 
   const marketAddress = useMemo(() => {
     try {
@@ -87,8 +90,18 @@ export default function App() {
   useEffect(() => {
     let stop = false;
     const tick = async () => {
-      const price = await fetchLiveSolPrice(connection);
-      if (!stop) setLivePrice(price);
+      try {
+        const price = await fetchLiveSolPrice(connection);
+        if (stop) return;
+        if (price) {
+          setLivePrice(price);
+          setPriceError('');
+        } else {
+          setPriceError('Live price is unavailable right now, retrying.');
+        }
+      } catch {
+        if (!stop) setPriceError('Live price is unavailable right now, retrying.');
+      }
     };
     tick();
     const t = setInterval(tick, 10_000);
@@ -142,7 +155,7 @@ export default function App() {
     nowSecs >= Number(market.closeTs) &&
     nowSecs <= Number(market.closeTs) + RESOLVE_WINDOW;
   const tapeText = livePrice
-    ? `SOL $${livePrice.priceUsd.toFixed(2)}  |  YES ${yesOdds}%  |  NO ${noOdds}%  |  THRESHOLD $${threshold.toFixed(0)}  |  CLOSES IN ${formatTimeLeft(timeLeft)}  |  `
+    ? `SOL $${livePrice.priceUsd.toFixed(2)}  |  YES ${yesOdds}%  |  NO ${noOdds}%  |  THRESHOLD $${threshold !== null ? threshold.toFixed(0) : '?'}  |  CLOSES IN ${formatTimeLeft(timeLeft)}  |  `
     : 'LOADING LIVE SOL PRICE  |  ';
 
   return (
@@ -155,9 +168,9 @@ export default function App() {
       <div className="evidence">
         <span className="dot" />LIVE{' '}
         {livePrice ? (
-          <>SOL <b>${livePrice.priceUsd.toFixed(2)}</b></>
+          <>SOL <b>${livePrice.priceUsd.toFixed(2)}</b> via {livePrice.source}</>
         ) : (
-          <>loading live price</>
+          <>{priceError || 'loading live price'}</>
         )}
         <br />Pick a time, the market is already there. <b>{displayQuestion}</b>
       </div>
@@ -173,6 +186,8 @@ export default function App() {
 
       <div className="tape" aria-hidden="true"><span>{tapeText}{tapeText}</span></div>
 
+      <div className="desktop-grid">
+      <div className="col-main">
       <section className="card">
         <h2>Pick a time</h2>
         <div className="sidegrid">
@@ -187,11 +202,11 @@ export default function App() {
             </button>
           ))}
         </div>
-        <p>Next {series.label} market closes {new Date(seriesClose * 1000).toLocaleTimeString()}, threshold ${previewThreshold} at the live price now.</p>
+        <p>Next {series.label} market closes {new Date(seriesClose * 1000).toLocaleTimeString()}{previewThreshold !== null ? `, threshold $${previewThreshold} at the live price now` : ', threshold set from the live price when it loads'}.</p>
       </section>
 
       <div className="counters">
-        <div className="counter"><div className="big">${threshold.toFixed(0)}</div><div className="lbl">Threshold</div></div>
+        <div className="counter"><div className="big">{threshold !== null ? `$${threshold.toFixed(0)}` : '...'}</div><div className="lbl">Threshold</div></div>
         <div className="counter"><div className="big">{market ? baseUnitsToUsdc(pot) : '0'}</div><div className="lbl">Pot, USDC</div></div>
         <div className="counter"><div className="big">{yesOdds}%</div><div className="lbl">Yes</div></div>
         <div className="counter"><div className="big">{formatTimeLeft(timeLeft)}</div><div className="lbl">Time left</div></div>
@@ -202,15 +217,18 @@ export default function App() {
         {livePrice ? (
           <div className="price">${livePrice.priceUsd.toFixed(2)}</div>
         ) : (
-          <div className="price">Loading</div>
+          <div className="price">No price</div>
         )}
-        <p style={{ fontFamily: 'Georgia, serif', margin: '10px 0 0' }}>{displayQuestion} Threshold ${threshold.toFixed(0)}, strictly above means Yes wins.</p>
+        <p className="meta">{livePrice ? `Source: ${livePrice.source}, updated ${livePrice.ageSeconds}s ago` : (priceError || 'Loading live price, retrying every 10 seconds.')}</p>
+        <p style={{ fontFamily: 'Georgia, serif', margin: '10px 0 0' }}>{displayQuestion}{threshold !== null ? ` Threshold $${threshold.toFixed(0)}, strictly above means Yes wins.` : ''}</p>
       </section>
-
+      </div>
+      <div className="col-side">
       <section className="card">
         <h2>Market, {series.label}</h2>
-        {!publicKey && <p>Connect a wallet to see the market.</p>}
-        {publicKey && marketError && !market && <p>{marketError}</p>}
+        {!market && marketError && <p>{marketError}</p>}
+        {!market && !marketError && <p>Loading this market from the chain.</p>}
+        {!publicKey && market && <p>Connect a wallet to bet on this market.</p>}
         {market && (
           <div>
             <h3 style={{ marginBottom: 4 }}>{market.question}</h3>
@@ -267,6 +285,8 @@ export default function App() {
         </section>
       )}
 
+      </div>
+      </div>
       {busy && <p>Working: {busy}</p>}
       {notice && <div className="notice">{notice}</div>}
 
