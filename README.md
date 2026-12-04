@@ -1,4 +1,4 @@
-# 🔮 Gerda, Solana Prediction Market
+# Gerda, Solana Prediction Market
 
 ### Pick a time. Bet Yes or No. The oracle settles it.
 
@@ -10,7 +10,7 @@
 
 Built for the **Solana Perps and Prediction Markets Hackathon**
 
-### ▶ [Live app](https://vercel.com/new/import?framework=vite&path=frontend&project-name=frontend&provider=github&s=https%3A%2F%2Fgithub.com%2Fiamsuperfly%2FGerda&import-source=import-candidates-email) · [Program on Solana Explorer](https://explorer.solana.com/address/13NXgDuZUdnjrRcmbDhQUhcoa6fGBcjr8dKh7HfvCpjv?cluster=devnet) · [GitHub](https://github.com/iamsuperfly/Gerda)
+### [Live app](https://vercel.com/new/import?framework=vite&path=frontend&project-name=frontend&provider=github&s=https%3A%2F%2Fgithub.com%2Fiamsuperfly%2FGerda&import-source=import-candidates-email) · [Program on Solana Explorer](https://explorer.solana.com/address/13NXgDuZUdnjrRcmbDhQUhcoa6fGBcjr8dKh7HfvCpjv?cluster=devnet) · [GitHub](https://github.com/iamsuperfly/Gerda)
 
 ---
 
@@ -31,7 +31,7 @@ Built for the **Solana Perps and Prediction Markets Hackathon**
 
 ---
 
-## ⚡ The 60-second pitch
+## The 60-second pitch
 
 Creating a prediction market today means finding liquidity, setting odds, and trusting someone to resolve it by hand. For a short market, like will SOL go up in the next 30 minutes, that work costs more than the market is worth, so those markets never exist.
 
@@ -45,7 +45,7 @@ Solana makes this practical: fees are tiny, settlement is fast, and a market wor
 
 ---
 
-## 🔄 How it works
+## How it works
 
 | Step | What happens | Onchain? |
 | --- | --- | --- |
@@ -59,7 +59,7 @@ If the Pyth price is not Fully verified, or its confidence is above 1%, Resolve 
 
 ---
 
-## 🔵 Why Solana
+## Why Solana
 
 - **Tiny fees**, a bet costs cents in devnet SOL, not dollars in ETH.
 - **Fast settlement**, markets close and resolve in minutes, not days.
@@ -68,9 +68,9 @@ If the Pyth price is not Fully verified, or its confidence is above 1%, Resolve 
 
 ---
 
-## 📄 Program
+## Program
 
-|  |  |
+| | |
 | --- | --- |
 | **Address** | `13NXgDuZUdnjrRcmbDhQUhcoa6fGBcjr8dKh7HfvCpjv` |
 | **Chain** | Solana Devnet |
@@ -82,7 +82,7 @@ If the Pyth price is not Fully verified, or its confidence is above 1%, Resolve 
 
 ---
 
-## 💰 Market model
+## Market model
 
 | Market | Question | Threshold | Close |
 | --- | --- | --- | --- |
@@ -108,7 +108,7 @@ Live markets on devnet, 4 Dec 2026:
 
 ---
 
-## 🛠 Tech stack
+## Tech stack
 
 - **Smart contract**, Native Rust, no Anchor, deployed on Solana Devnet
 - **Frontend**, React 19 + Vite + TypeScript
@@ -119,7 +119,7 @@ Live markets on devnet, 4 Dec 2026:
 
 ---
 
-## 🏃 Quick start
+## Quick start
 
 ```
 git clone https://github.com/iamsuperfly/Gerda.git
@@ -138,7 +138,7 @@ You need in your wallet:
 
 ---
 
-## 🔑 Environment variables
+## Environment variables
 
 None needed. The two public values are hardcoded in `frontend/src/lib/solana.ts`, because they end up in the browser build anyway:
 
@@ -158,7 +158,7 @@ Other verified constants, hardcoded in code, not env:
 
 ---
 
-## 🗄 Keeper setup
+## Keeper setup
 
 The keeper creates the next market in each series and settles the previous one. It runs one pass and exits, schedule it every 5 minutes.
 
@@ -174,7 +174,7 @@ The keeper confirms by polling over HTTPS, not by websocket, otherwise every run
 
 ---
 
-## 🚀 Deploying your own program
+## Deploying your own program
 
 ```
 # 1. Point the CLI at devnet and make sure you have devnet SOL
@@ -187,8 +187,8 @@ cargo build-sbf
 
 # 3. Deploy with the keypair in this repo, so the program id matches
 solana program deploy \
-  --program-id keypair.json \
-  target/deploy/gerda.so
+ --program-id keypair.json \
+ target/deploy/gerda.so
 
 # 4. Check it
 solana program show 13NXgDuZUdnjrRcmbDhQUhcoa6fGBcjr8dKh7HfvCpjv
@@ -198,22 +198,22 @@ The program is deployed upgradeable by default, the wallet you deploy from stays
 
 ---
 
-## 🏆 Hackathon alignment
+## Hackathon alignment
 
 | Requirement | Status |
 | --- | --- |
-| Prediction market on Solana | ✅ Gerda, native Rust program, devnet |
-| Real product people would use | ✅ Pick a time, bet, claim, markets keep recurring |
-| Working end to end demo | ✅ Program deployed, 4 markets live on devnet, frontend builds |
-| Reason it belongs on Solana | ✅ Tiny fees, fast settlement, no liquidity needed |
-| Built during the hackathon | ✅ Built 4 Dec 2026, inside the 1 to 8 Dec window |
-| Public repo | ✅ https://github.com/iamsuperfly/Gerda |
-| Live demo | ⏳ Vercel import, one click from the email link |
-| Demo video | ⏳ Under 3 minutes, not recorded yet |
-| Submission | ⏳ Deadline Tue 8 Dec 2026, 22:00 WAT |
+| Prediction market on Solana | Gerda, native Rust program, devnet |
+| Real product people would use | Pick a time, bet, claim, markets keep recurring |
+| Working end to end demo | Program deployed, 4 markets live on devnet, frontend builds |
+| Reason it belongs on Solana | Tiny fees, fast settlement, no liquidity needed |
+| Built during the hackathon | Built 4 Dec 2026, inside the 1 to 8 Dec window |
+| Public repo | https://github.com/iamsuperfly/Gerda |
+| Live demo | Pending: Vercel import, one click from the email link |
+| Demo video | Pending: Under 3 minutes, not recorded yet |
+| Submission | Pending: Deadline Tue 8 Dec 2026, 22:00 WAT |
 
 ---
 
-## 📄 License
+## License
 
 MIT
