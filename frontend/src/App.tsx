@@ -88,7 +88,7 @@ import {
 } from './lib/mybets';
 import {
   copyShare,
-  createMultiShare,
+  createMultiShareDetailed,
   createShare,
   extractShareCode,
   listMyShares,
@@ -1266,19 +1266,40 @@ export default function App() {
 
   // Make a share code for one of My multi bets. An existing code
   // for that slip is reused, so the same slip never gets two codes.
+  // When the saved slip has no picks, refresh it first: the
+  // server backfills missing legs from the chain, so a slip
+  // saved before the legs fix can still be shared. When sharing
+  // still fails, say why in plain words instead of only
+  // "Could not make a share link, try again."
   async function shareMyMulti(row: MultiBetRow): Promise<void> {
     if (!publicKey) return;
     const auth = await getAuth();
     if (!auth) return;
     setShareBusy(true);
     try {
+      let slip = row;
+      if (slip.legs.length < 2) {
+        try {
+          await refreshMultiBet(auth, slip.multi_address);
+          const rows = await fetchMyMultiBets(auth);
+          const fresh = rows?.find((r) => r.multi_address === slip.multi_address);
+          if (fresh) slip = fresh;
+        } catch {
+          // Refresh is best effort, the share call below
+          // will say plainly if the slip still has no picks.
+        }
+      }
+      if (slip.legs.length < 2) {
+        setNotice('This slip has no picks saved yet. Refresh My bets and try again.');
+        return;
+      }
       const bet: MultiBetInput = {
-        multi_address: row.multi_address,
-        multi_id: row.multi_id,
-        stake_usdc: row.stake_usdc,
-        combined_odds_milli: row.combined_odds_milli,
-        capped_payout_usdc: row.capped_payout_usdc,
-        legs: row.legs.map((l) => ({
+        multi_address: slip.multi_address,
+        multi_id: slip.multi_id,
+        stake_usdc: slip.stake_usdc,
+        combined_odds_milli: slip.combined_odds_milli,
+        capped_payout_usdc: slip.capped_payout_usdc,
+        legs: slip.legs.map((l) => ({
           market_address: l.market_address,
           market_id: l.market_id,
           series: l.series,
@@ -1288,9 +1309,10 @@ export default function App() {
           close_ts: l.close_ts,
         })),
       };
-      const shared = await createMultiShare(auth, bet, undefined);
-      if (shared) setMultiShareByAddress((prev) => ({ ...prev, [row.multi_address]: shared }));
-      else setNotice('Could not make a share link, try again.');
+      const { share: shared, error } = await createMultiShareDetailed(auth, bet, undefined);
+      if (shared) setMultiShareByAddress((prev) => ({ ...prev, [slip.multi_address]: shared }));
+      else if (error === 'Bad bet') setNotice('This slip has no picks saved yet. Refresh My bets and try again.');
+      else setNotice(`Could not make a share link: ${error ?? 'try again.'}`);
     } finally {
       setShareBusy(false);
     }

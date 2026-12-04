@@ -65,6 +65,33 @@ async function callShare(body: Record<string, unknown>): Promise<any | null> {
   }
 }
 
+// Same call, but keeps the server reason instead of swallowing
+// it. The old callShare returns null on any failure, so the
+// page could only say "Could not make a share link, try again"
+// and never say why. A multi share that fails because the slip
+// was saved with no picks, for example, comes back as Bad bet,
+// and the page should say that in plain words instead.
+export async function callShareDetailed(
+  body: Record<string, unknown>,
+): Promise<{ data: any | null; error: string | null }> {
+  if (typeof window === 'undefined') return { data: null, error: 'Share is not available here.' };
+  try {
+    const res = await fetch(`${window.location.origin}/api/share`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+    const data = await res.json().catch(() => null);
+    if (!res.ok) {
+      const reason = typeof data?.error === 'string' && data.error ? data.error : 'Share failed.';
+      return { data: null, error: reason };
+    }
+    return { data, error: null };
+  } catch {
+    return { data: null, error: 'Share failed, check the connection and try again.' };
+  }
+}
+
 export async function createShare(
   auth: ServerAuth,
   bet: BetInput,
@@ -102,6 +129,25 @@ export async function createMultiShare(
   });
   if (!data || !data.share) return null;
   return data.share as ShareRow;
+}
+
+// Multi share with the server reason kept, so the page can say
+// why it failed instead of only "Could not make a share link".
+export async function createMultiShareDetailed(
+  auth: ServerAuth,
+  bet: MultiBetInput,
+  txSignature?: string,
+): Promise<{ share: ShareRow | null; error: string | null }> {
+  const { data, error } = await callShareDetailed({
+    action: 'create',
+    ...auth,
+    bet_kind: 'multi',
+    bet,
+    tx_signature: txSignature ?? null,
+    position_address: bet.multi_address,
+  });
+  if (!data || !data.share) return { share: null, error: error ?? 'Share failed.' };
+  return { share: data.share as ShareRow, error: null };
 }
 
 // Pull a share code out of what a user pastes: a code on its own

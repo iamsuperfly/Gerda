@@ -407,7 +407,7 @@ async function recordBet(wallet: string, bet: any, txSignature: unknown, positio
     throw new Error('Missing transaction or position proof');
   }
   // Users row first, the bets table references it.
-  await sb('users?on_conflict=wallet_address', 'POST', { wallet_address: wallet }, 'resolution=merge-duplicates');
+  await sb('users?on_conflict=wallet_address', 'POST', { wallet_address: wallet }, 'return=representation, resolution=merge-duplicates');
   // Do not overwrite a bet that already has a result.
   const existing = await sb(
     `bets?wallet_address=eq.${encodeURIComponent(wallet)}&market_address=eq.${encodeURIComponent(marketAddress)}&limit=1`,
@@ -429,7 +429,7 @@ async function recordBet(wallet: string, bet: any, txSignature: unknown, positio
     payout_usdc: null,
     claimed: false,
   };
-  const saved = await sb('bets?on_conflict=wallet_address,market_address', 'POST', row, 'resolution=merge-duplicates');
+  const saved = await sb('bets?on_conflict=wallet_address,market_address', 'POST', row, 'return=representation, resolution=merge-duplicates');
   const savedBet = Array.isArray(saved) ? saved[0] ?? row : row;
   // A bet placed by a registered user updates their totals.
   // Counted fresh from the bets table, so it cannot double count.
@@ -575,7 +575,7 @@ async function cashOutBet(
     const maxPay = lockedOddsMilli ? (stake * lockedOddsMilli) / 1000 : stake;
     if (amount > maxPay + 0.000001) throw new Error('Cash out amount is more than the bet could pay');
   }
-  await sb('users?on_conflict=wallet_address', 'POST', { wallet_address: wallet }, 'resolution=merge-duplicates');
+  await sb('users?on_conflict=wallet_address', 'POST', { wallet_address: wallet }, 'return=representation, resolution=merge-duplicates');
   const existing = await sb(
     `bets?wallet_address=eq.${encodeURIComponent(wallet)}&market_address=eq.${encodeURIComponent(marketAddress)}&limit=1`,
     'GET',
@@ -614,7 +614,7 @@ async function cashOutBet(
     cashout_usdc: amount,
     claimed: true,
   };
-  const saved = await sb('bets?on_conflict=wallet_address,market_address', 'POST', row, 'resolution=merge-duplicates');
+  const saved = await sb('bets?on_conflict=wallet_address,market_address', 'POST', row, 'return=representation, resolution=merge-duplicates');
   const savedBet = Array.isArray(saved) ? saved[0] ?? row : row;
   try {
     await syncUserTotals(wallet);

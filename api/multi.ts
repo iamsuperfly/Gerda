@@ -255,6 +255,9 @@ function decodeMarket(dataB64: string): any {
     mode: bytes[316],
     thresholdMicroUsd: u64(200),
     closeTs: i64(240),
+    // Market id lives in reserved[0..8], which starts at
+    // offset 308, and the mode byte is reserved[8] at 316.
+    marketId: u64(308),
   };
 }
 
@@ -310,6 +313,85 @@ function bytesToBase58(bytes: Uint8Array): string {
 function num(v: unknown): number {
   const n = typeof v === 'string' ? Number(v) : (v as number);
   return Number.isFinite(n) ? n : 0;
+}
+
+// PostgREST upsert Prefer: when a Prefer header is sent at all,
+// the row is only returned when return=representation is in it.
+// Sending resolution=merge-duplicates on its own makes the
+// insert return nothing, so a caller that needs the new row id
+// gets no id at all. That was the multi share bug: recordMulti
+// saved the slip, got no row back, fell back to the request row
+// with no id, and the legs insert sent multi_bet_id null, which
+// Supabase rejected with 400 / 23502. Every slip since launch
+// was saved with no legs, so My multi bets showed 0 picks and
+// Share sent legs [] and failed with Bad bet.
+const MULTI_UPSERT_PREFER = 'return=representation, resolution=merge-duplicates';
+
+// Read one saved slip back by its on chain address. Used when
+// an upsert returns no row, so the legs insert never has to
+// guess at an id. Throws when no row is saved at all.
+async function readMultiBetRow(multiAddress: string): Promise<any> {
+  const rows = await sb(
+    `multi_bets?multi_address=eq.${encodeURIComponent(multiAddress)}&limit=1`,
+    'GET',
+  );
+  const row = Array.isArray(rows) ? rows[0] : null;
+  if (!row || !row.id) throw new Error('Multi bet was not saved');
+  return row;
+}
+
+async function resolveMultiBetId(saved: unknown, multiAddress: string): Promise<string> {
+  if (Array.isArray(saved) && saved[0]?.id) return saved[0].id as string;
+  const row = await readMultiBetRow(multiAddress);
+  return row.id as string;
+}
+
+// Insert legs for a slip, idempotent on (multi_bet_id,
+// leg_index): re-recording a slip never duplicates a leg, and
+// backfilling a slip that was saved with no legs just fills
+// the missing rows. Throws when the id is missing, instead of
+// sending a null multi_bet_id to Supabase.
+async function insertMultiLegs(
+  multiBetId: string,
+  legs: any[],
+  results?: string[],
+): Promise<void> {
+  if (typeof multiBetId !== 'string' || !multiBetId) {
+    throw new Error('Multi bet was not saved');
+  }
+  for (let i = 0; i < legs.length; i += 1) {
+    const leg = legs[i];
+    await sb(
+      'multi_legs?on_conflict=multi_bet_id,leg_index',
+      'POST',
+      {
+        multi_bet_id: multiBetId,
+        leg_index: i,
+        market_address: leg.market_address,
+        market_id: Number(leg.market_id),
+        series: typeof leg.series === 'string' ? leg.series : '',
+        side: Number(leg.side),
+        locked_odds_milli: leg.locked_odds_milli ?? null,
+        threshold_usd: Number(leg.threshold_usd),
+        close_ts: Number(leg.close_ts),
+        result: results?.[i] ?? 'pending',
+      },
+      MULTI_UPSERT_PREFER,
+    );
+  }
+}
+
+// Series label for a market id. Market ids are base + epoch
+// slot, with bases 1000000 for 30m, 2000000 for 1h, 3000000
+// for 4h and 4000000 for 1d. Used only to backfill legs from
+// the chain, where the series was never stored on chain.
+function seriesForMarketId(marketId: number): string {
+  const base = Math.floor(marketId / 1000000);
+  if (base === 1) return '30m';
+  if (base === 2) return '1h';
+  if (base === 3) return '4h';
+  if (base === 4) return '1d';
+  return '';
 }
 
 // Payout for a multi bet, from the leg odds on chain: stake x
@@ -481,10 +563,20 @@ async function recordMulti(wallet: string, bet: any, txSignature: unknown, posit
     'GET',
   );
   if (Array.isArray(existing) && existing.length > 0) {
-    const legs = await sb(
+    let legs = await sb(
       `multi_legs?multi_bet_id=eq.${existing[0].id}&order=leg_index.asc`,
       'GET',
     );
+    // A slip saved before the legs fix has no legs. The slip
+    // is on chain with its legs, so backfill them here instead
+    // of returning an empty slip that can never be shared.
+    if (!Array.isArray(legs) || legs.length === 0) {
+      await insertMultiLegs(existing[0].id, onChain.legs);
+      legs = await sb(
+        `multi_legs?multi_bet_id=eq.${existing[0].id}&order=leg_index.asc`,
+        'GET',
+      );
+    }
     return { ...existing[0], legs: Array.isArray(legs) ? legs : [] };
   }
   const row = {
@@ -498,25 +590,14 @@ async function recordMulti(wallet: string, bet: any, txSignature: unknown, posit
     payout_usdc: null,
     claimed: false,
   };
-  const saved = await sb('multi_bets?on_conflict=wallet_address,multi_address', 'POST', row, 'resolution=merge-duplicates');
-  const savedRow = Array.isArray(saved) ? saved[0] ?? row : row;
-  for (let i = 0; i < onChain.legs.length; i += 1) {
-    const leg = onChain.legs[i];
-    await sb('multi_legs', 'POST', {
-      multi_bet_id: savedRow.id,
-      leg_index: i,
-      market_address: leg.market_address,
-      market_id: Number(leg.market_id),
-      series: typeof leg.series === 'string' ? leg.series : '',
-      side: Number(leg.side),
-      locked_odds_milli: leg.locked_odds_milli ?? null,
-      threshold_usd: Number(leg.threshold_usd),
-      close_ts: Number(leg.close_ts),
-      result: 'pending',
-    });
-  }
+  const saved = await sb('multi_bets?on_conflict=wallet_address,multi_address', 'POST', row, MULTI_UPSERT_PREFER);
+  const multiBetId = await resolveMultiBetId(saved, checked.multiAddress);
+  const savedRow = Array.isArray(saved) && saved[0]?.id
+    ? saved[0]
+    : await readMultiBetRow(checked.multiAddress);
+  await insertMultiLegs(multiBetId, onChain.legs);
   const legs = await sb(
-    `multi_legs?multi_bet_id=eq.${savedRow.id}&order=leg_index.asc`,
+    `multi_legs?multi_bet_id=eq.${multiBetId}&order=leg_index.asc`,
     'GET',
   );
   try {
@@ -524,7 +605,7 @@ async function recordMulti(wallet: string, bet: any, txSignature: unknown, posit
   } catch {
     // Best effort, the profile read counts the same totals again.
   }
-  return { ...savedRow, legs: Array.isArray(legs) ? legs : [] };
+  return { ...savedRow, id: multiBetId, legs: Array.isArray(legs) ? legs : [] };
 }
 
 async function refreshMulti(wallet: string, multiAddress: string): Promise<any> {
@@ -544,6 +625,7 @@ async function refreshMulti(wallet: string, multiAddress: string): Promise<any> 
   // pending while its market is still open. The slip is only
   // claimable when the last leg closes and every leg has won.
   const legResults: string[] = [];
+  const legMeta: any[] = [];
   const wonOdds: number[] = [];
   let anyLost = false;
   let anyPending = false;
@@ -552,6 +634,18 @@ async function refreshMulti(wallet: string, multiAddress: string): Promise<any> 
     const marketInfo = await helius('getAccountInfo', [marketAddress, { encoding: 'base64' }]);
     if (!marketInfo?.value?.data?.[0]) throw new Error('Leg market not found on chain');
     const market = decodeMarket(marketInfo.value.data[0]);
+    // Full leg detail from the chain, for backfilling a slip
+    // that was saved with no legs: market id and series come
+    // from the market account, threshold and close from it too.
+    legMeta.push({
+      market_address: marketAddress,
+      market_id: Number(market.marketId),
+      series: seriesForMarketId(Number(market.marketId)),
+      side: leg.side,
+      locked_odds_milli: leg.lockedOddsMilli > 0 ? leg.lockedOddsMilli : null,
+      threshold_usd: Number(market.thresholdMicroUsd) / 1000000,
+      close_ts: Number(market.closeTs),
+    });
     if (market.status === 2) {
       legResults.push('void');
     } else if (market.status === 1) {
@@ -610,10 +704,21 @@ async function refreshMulti(wallet: string, multiAddress: string): Promise<any> 
   }
   const patch: Record<string, unknown> = { status, payout_usdc: payout, claimed };
   await sb(`multi_bets?id=eq.${saved.id}`, 'PATCH', patch);
-  const legs = await sb(
+  let legs = await sb(
     `multi_legs?multi_bet_id=eq.${saved.id}&order=leg_index.asc`,
     'GET',
   );
+  // Backfill a slip saved with no legs, from the chain. The
+  // insert is idempotent on (multi_bet_id, leg_index), so
+  // calling it for a slip that already has its legs is safe,
+  // it just rewrites the same rows with their results.
+  if (!Array.isArray(legs) || legs.length < legResults.length) {
+    await insertMultiLegs(saved.id, legMeta, legResults);
+    legs = await sb(
+      `multi_legs?multi_bet_id=eq.${saved.id}&order=leg_index.asc`,
+      'GET',
+    );
+  }
   if (Array.isArray(legs)) {
     for (let i = 0; i < legs.length && i < legResults.length; i += 1) {
       if (legs[i].result !== legResults[i]) {
@@ -686,18 +791,34 @@ async function cashOutMulti(
   if (Array.isArray(existing) && existing.length > 0) {
     const row = existing[0];
     if (row.status === 'cashed_out') {
-      const legs = await sb(
+      let legs = await sb(
         `multi_legs?multi_bet_id=eq.${row.id}&order=leg_index.asc`,
         'GET',
       );
+      if (!Array.isArray(legs) || legs.length === 0) {
+        const onChain = await checkMultiOnChain(wallet, checked);
+        await insertMultiLegs(row.id, onChain.legs);
+        legs = await sb(
+          `multi_legs?multi_bet_id=eq.${row.id}&order=leg_index.asc`,
+          'GET',
+        );
+      }
       return { ...row, legs: Array.isArray(legs) ? legs : [] };
     }
     const updated = await sb(`multi_bets?id=eq.${row.id}`, 'PATCH', patch);
     const savedRow = Array.isArray(updated) ? updated[0] ?? row : row;
-    const legs = await sb(
+    let legs = await sb(
       `multi_legs?multi_bet_id=eq.${savedRow.id}&order=leg_index.asc`,
       'GET',
     );
+    if (!Array.isArray(legs) || legs.length === 0) {
+      const onChain = await checkMultiOnChain(wallet, checked);
+      await insertMultiLegs(savedRow.id, onChain.legs);
+      legs = await sb(
+        `multi_legs?multi_bet_id=eq.${savedRow.id}&order=leg_index.asc`,
+        'GET',
+      );
+    }
     try {
       await syncUserTotals(wallet);
     } catch {
@@ -718,25 +839,14 @@ async function cashOutMulti(
     cashout_usdc: amount,
     claimed: true,
   };
-  const saved = await sb('multi_bets?on_conflict=wallet_address,multi_address', 'POST', row, 'resolution=merge-duplicates');
-  const savedRow = Array.isArray(saved) ? saved[0] ?? row : row;
-  for (let i = 0; i < onChain.legs.length; i += 1) {
-    const leg = onChain.legs[i];
-    await sb('multi_legs', 'POST', {
-      multi_bet_id: savedRow.id,
-      leg_index: i,
-      market_address: leg.market_address,
-      market_id: Number(leg.market_id),
-      series: typeof leg.series === 'string' ? leg.series : '',
-      side: Number(leg.side),
-      locked_odds_milli: leg.locked_odds_milli ?? null,
-      threshold_usd: Number(leg.threshold_usd),
-      close_ts: Number(leg.close_ts),
-      result: 'pending',
-    });
-  }
+  const saved = await sb('multi_bets?on_conflict=wallet_address,multi_address', 'POST', row, MULTI_UPSERT_PREFER);
+  const multiBetId = await resolveMultiBetId(saved, checked.multiAddress);
+  const savedRow = Array.isArray(saved) && saved[0]?.id
+    ? saved[0]
+    : await readMultiBetRow(checked.multiAddress);
+  await insertMultiLegs(multiBetId, onChain.legs);
   const legs = await sb(
-    `multi_legs?multi_bet_id=eq.${savedRow.id}&order=leg_index.asc`,
+    `multi_legs?multi_bet_id=eq.${multiBetId}&order=leg_index.asc`,
     'GET',
   );
   try {
@@ -744,7 +854,7 @@ async function cashOutMulti(
   } catch {
     // Best effort, the profile read counts the same totals again.
   }
-  return { ...savedRow, legs: Array.isArray(legs) ? legs : [] };
+  return { ...savedRow, id: multiBetId, legs: Array.isArray(legs) ? legs : [] };
 }
 
 export default async function handler(req: any, res: any): Promise<void> {
