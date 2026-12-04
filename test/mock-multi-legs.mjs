@@ -140,6 +140,9 @@ function check(name, cond, extra) {
   console.log(`${cond ? 'PASS' : 'FAIL'} ${name}${extra !== undefined ? ' ' + JSON.stringify(extra) : ''}`);
   if (!cond) failures += 1;
 }
+function eq(name, actual, expected) {
+  check(name, JSON.stringify(actual) === JSON.stringify(expected), { actual, expected });
+}
 
 // 1. Record a fresh slip. The mock upsert returns no row when
 // Prefer lacks return=representation, so the old code would
@@ -163,8 +166,8 @@ r = res();
 await handler({ method: 'POST', body: { action: 'list', ...auth } }, r);
 check('list shows 2 legs after refresh backfill', r.body?.multis?.[0]?.legs?.length === 2, r.body?.multis?.[0]?.legs?.length);
 check('backfilled legs won', r.body?.multis?.[0]?.legs?.every((l) => l.result === 'won'));
-check('backfilled leg market ids', r.body?.multis?.[0]?.legs?.map((l) => l.market_id), [5998011, 6499005]);
-check('backfilled leg series', r.body?.multis?.[0]?.legs?.map((l) => l.series), ['30m', '1h']);
+eq('backfilled leg market ids', r.body?.multis?.[0]?.legs?.map((l) => l.market_id), [5998011, 6499005]);
+eq('backfilled leg series', r.body?.multis?.[0]?.legs?.map((l) => l.series), ['30m', '1h']);
 
 // 3. Simulate the pre-fix state again, then re-record the same
 // slip. The existing-slip branch must backfill legs too.

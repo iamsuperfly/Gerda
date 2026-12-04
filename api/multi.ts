@@ -382,15 +382,18 @@ async function insertMultiLegs(
 }
 
 // Series label for a market id. Market ids are base + epoch
-// slot, with bases 1000000 for 30m, 2000000 for 1h, 3000000
-// for 4h and 4000000 for 1d. Used only to backfill legs from
+// slot, with bases 1000000 to 4000000 for parimutuel 30m, 1h,
+// 4h, 1d, and 5000000 to 8000000 for the same four series in
+// house mode. Multi legs are house only, so a 30m leg id is
+// near 5998000, not 1998000. Used only to backfill legs from
 // the chain, where the series was never stored on chain.
 function seriesForMarketId(marketId: number): string {
-  const base = Math.floor(marketId / 1000000);
-  if (base === 1) return '30m';
-  if (base === 2) return '1h';
-  if (base === 3) return '4h';
-  if (base === 4) return '1d';
+  const base = Math.floor(marketId / 1000000) * 1000000;
+  const idx = base >= 5000000 ? (base - 5000000) / 1000000 : (base - 1000000) / 1000000;
+  if (idx === 0) return '30m';
+  if (idx === 1) return '1h';
+  if (idx === 2) return '4h';
+  if (idx === 3) return '1d';
   return '';
 }
 
