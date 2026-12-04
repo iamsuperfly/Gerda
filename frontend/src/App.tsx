@@ -29,6 +29,7 @@ import {
   roundThresholdUsd,
 } from './lib/recurring';
 import { fetchLiveSolPrice, type LivePrice } from './lib/pyth';
+import { GERDA_LOGO_DATA_URI } from './lib/logo';
 
 const STATUS_LABEL = ['Open', 'Resolved', 'Cancelled'];
 const RESOLVE_WINDOW = 600;
@@ -236,7 +237,7 @@ export default function App() {
 
       <div className="desktop-grid">
       <div className="col-main">
-      <section className="card">
+      <section className="card" id="pick">
         <h2>Pick a time</h2>
         <div className="sidegrid">
           {SERIES.map((s, i) => (
@@ -272,7 +273,7 @@ export default function App() {
       </section>
       </div>
       <div className="col-side">
-      <section className="card">
+      <section className="card" id="market">
         <h2>Market, {series.label}</h2>
         {!market && marketError && <p>{marketError}</p>}
         {!market && !marketError && <p>Loading this market from the chain.</p>}
@@ -294,7 +295,7 @@ export default function App() {
       </section>
 
       {market !== null && market.status === 0 && (
-        <section className="card">
+        <section className="card" id="bet">
           <h2>Place a bet</h2>
           <div className="sidegrid">
             <button type="button" className={`side yes ${betSide === SIDE_YES ? '' : 'off'}`} onClick={() => setBetSide(SIDE_YES)}>YES · {yesOdds}%</button>
@@ -338,7 +339,20 @@ export default function App() {
       {busy && <p>Working: {busy}</p>}
       {notice && <div className="notice">{notice}</div>}
 
-      <p className="footer">Gerda is a prediction market. No real money is involved.</p>
+      <footer>
+        <div className="footer-inner">
+          <div className="footer-top">
+            <div className="footer-signature">
+              <img src={GERDA_LOGO_DATA_URI} alt="Gerda logo" width="28" height="28" />
+              <a className="footer-brand" href="#pick">GERDA</a>
+              <span>Built by <a href="https://x.com/iamsuperflly" target="_blank" rel="noopener">Superfly</a>.</span>
+            </div>
+            <nav aria-label="Footer navigation"><a href="#pick">Pick a time</a><a href="#market">Market</a><a href="#bet">Bet</a></nav>
+          </div>
+          <p className="footer-note">Pick a time. Bet Yes or No. Winners split the pot. No real money is involved.</p>
+          <div className="footer-giant" aria-hidden="true">GERDA</div>
+        </div>
+      </footer>
     </div>
   );
 }

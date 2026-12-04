@@ -56,7 +56,20 @@ h1.hero em { font-family: Georgia, serif; font-style: italic; text-transform: no
 .record { border: 3px solid #ffd400; background: #0d0d0d; padding: 16px; font-family: ui-monospace, monospace; font-size: 12px; line-height: 1.8; color: #bdbdbd; overflow-wrap: anywhere; }
 .record h2 { color: #ffd400; font-family: "Arial Black", Arial, sans-serif; font-size: 18px; margin: 0 0 8px; }
 .record b { color: #ffd400; }
-.footer { font-family: ui-monospace, monospace; font-size: 12px; color: #888; margin-top: 24px; line-height: 1.7; }
+footer { background: #0d0d0d; border-top: 3px solid #ffd400; margin-top: 56px; overflow: hidden; }
+.footer-inner { max-width: 1200px; margin: 0 auto; padding: 0 20px; }
+.footer-top { display: flex; justify-content: space-between; align-items: center; gap: 16px 32px; flex-wrap: wrap; padding: 28px 0 18px; border-bottom: 1px solid #333; }
+.footer-signature { display: flex; align-items: center; gap: 14px; flex-wrap: wrap; }
+.footer-signature img { display: block; }
+.footer-brand { font-size: 18px; font-weight: 800; color: #ffd400; text-decoration: none; letter-spacing: -0.02em; }
+.footer-signature span { color: #bdbdbd; font-size: 14px; font-family: Georgia, serif; }
+.footer-signature span a { color: #ffd400; text-decoration: none; font-weight: 600; }
+.footer-signature span a:hover { text-decoration: underline; }
+footer nav { display: flex; gap: 20px; flex-wrap: wrap; }
+footer nav a { font-size: 13px; color: #bdbdbd; text-decoration: none; font-family: ui-monospace, monospace; }
+footer nav a:hover { text-decoration: underline; }
+.footer-note { margin: 16px 0 0; font-size: 13px; color: #bdbdbd; font-family: ui-monospace, monospace; }
+.footer-giant { font-weight: 900; font-size: clamp(90px, 24vw, 420px); line-height: 0.74; letter-spacing: -0.085em; color: #ffd400; opacity: 0.14; text-align: center; white-space: nowrap; user-select: none; margin: 16px 0 -0.13em; padding-right: 0.08em; }
 @media (min-width: 720px) {
   h1.hero { font-size: 68px; }
   .steps { grid-template-columns: 1fr 1fr 1fr; }
