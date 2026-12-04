@@ -37,9 +37,9 @@ Creating a prediction market today means finding liquidity, setting odds, and tr
 
 Gerda turns it into three steps:
 
-1. **Pick a time** — 30m, 1h, 4h or 1d. The market is already there.
-2. **Bet Yes or No** — devnet USDC only. Odds move with the pot.
-3. **Claim your share** — winners split the pot. The Pyth oracle settles it, nobody resolves by hand.
+1. **Pick a time**, 30m, 1h, 4h or 1d. The market is already there.
+2. **Bet Yes or No**, devnet USDC only. Odds move with the pot.
+3. **Claim your share**, winners split the pot. The Pyth oracle settles it, nobody resolves by hand.
 
 Solana makes this practical: fees are tiny, settlement is fast, and a market works with just two people, because winners split the pot instead of trading against an AMM.
 
@@ -61,10 +61,10 @@ If the Pyth price is not Fully verified, or its confidence is above 1%, Resolve 
 
 ## 🔵 Why Solana
 
-- **Tiny fees** — a bet costs cents in devnet SOL, not dollars in ETH.
-- **Fast settlement** — markets close and resolve in minutes, not days.
-- **No liquidity needed** — parimutuel means a market works with two people, no AMM, no market maker.
-- **Same tooling** — Rust, Solana CLI, Phantom and Solflare all work without modification.
+- **Tiny fees**, a bet costs cents in devnet SOL, not dollars in ETH.
+- **Fast settlement**, markets close and resolve in minutes, not days.
+- **No liquidity needed**, parimutuel means a market works with two people, no AMM, no market maker.
+- **Same tooling**, Rust, Solana CLI, Phantom and Solflare all work without modification.
 
 ---
 
@@ -74,7 +74,7 @@ If the Pyth price is not Fully verified, or its confidence is above 1%, Resolve 
 | --- | --- |
 | **Address** | `13NXgDuZUdnjrRcmbDhQUhcoa6fGBcjr8dKh7HfvCpjv` |
 | **Chain** | Solana Devnet |
-| **Verified** | [Solana Explorer](https://explorer.solana.com/address/13NXgDuZUdnjrRcmbDhQUhcoa6fGBcjr8dKh7HfvCpjv?cluster=devnet) — executable, owner BPFLoaderUpgradeab1e11111111111111111111111 |
+| **Verified** | [Solana Explorer](https://explorer.solana.com/address/13NXgDuZUdnjrRcmbDhQUhcoa6fGBcjr8dKh7HfvCpjv?cluster=devnet), executable, owner BPFLoaderUpgradeab1e11111111111111111111111 |
 | **Deploy tx** | `2RkR1D13PpWH3GH51KTqdjX9kchX3kYYW82qQ4oL4zJBrQrXtLwQWWuaqhR2Kp1GYmmKLQUm7RrrNzSFZu5umTL` |
 | **Deploy slot** | 529354611 |
 | **Source** | `program/src/lib.rs` |
@@ -110,12 +110,12 @@ Live markets on devnet, 4 Dec 2026:
 
 ## 🛠 Tech stack
 
-- **Smart contract** — Native Rust, no Anchor, deployed on Solana Devnet
-- **Frontend** — React 19 + Vite + TypeScript
-- **Onchain** — @solana/web3.js, Phantom and Solflare via wallet adapter, devnet only
-- **Oracle** — Pyth SOL/USD, sponsored push feed, Fully verified only
-- **Keeper** — Node, runs every 5 minutes, creates the next market in each series
-- **Deploy** — Vercel
+- **Smart contract**, Native Rust, no Anchor, deployed on Solana Devnet
+- **Frontend**, React 19 + Vite + TypeScript
+- **Onchain**, @solana/web3.js, Phantom and Solflare via wallet adapter, devnet only
+- **Oracle**, Pyth SOL/USD, sponsored push feed, Fully verified only
+- **Keeper**, Node, runs every 5 minutes, creates the next market in each series
+- **Deploy**, Vercel
 
 ---
 
