@@ -179,10 +179,13 @@ pub fn house_odds_milli(
 }
 
 /// House claim payout: resolved, winner gets stake x locked odds from
-/// the pool, loser gets 0. Cancelled: full stake refund from the pool.
-/// In house mode a market with no bets on the winning side is a house
-/// profit, not a stuck pot: the house simply pays nobody and keeps
-/// every stake already in the pool.
+/// the pool, capped at 100 USDC, the only safety, no matter the stake
+/// and the odds. 1 USDC at 50x pays 50, 5 USDC at 50x would pay 250
+/// so it pays 100 capped, 10 USDC at 20x would pay 200 so it pays
+/// 100 capped. Loser gets 0. Cancelled: full stake refund from the
+/// pool. In house mode a market with no bets on the winning side is
+/// a house profit, not a stuck pot: the house simply pays nobody
+/// and keeps every stake already in the pool.
 pub fn house_claim_payout(
     status: u8,
     position_side: u8,
@@ -194,9 +197,10 @@ pub fn house_claim_payout(
         crate::state::STATUS_CANCELLED => Ok(stake),
         crate::state::STATUS_RESOLVED => {
             if position_side == winning_side {
-                Ok((stake as u128)
+                let raw = (stake as u128)
                     .saturating_mul(locked_odds_milli as u128)
-                    .saturating_div(1000) as u64)
+                    .saturating_div(1000) as u64;
+                Ok(std::cmp::min(raw, crate::state::HOUSE_MAX_PAYOUT_BASE))
             } else {
                 Ok(0)
             }
@@ -219,9 +223,12 @@ pub fn cashout_payout(
     if current_odds_milli == 0 || locked_odds_milli == 0 {
         return Err(PredictionMarketError::ArithmeticOverflow);
     }
-    let full = (stake as u128)
-        .saturating_mul(locked_odds_milli as u128)
-        .saturating_div(1000);
+    let full = std::cmp::min(
+        (stake as u128)
+            .saturating_mul(locked_odds_milli as u128)
+            .saturating_div(1000),
+        crate::state::HOUSE_MAX_PAYOUT_BASE as u128,
+    );
     let value = (stake as u128)
         .saturating_mul(locked_odds_milli as u128)
         .saturating_div(current_odds_milli as u128)
@@ -507,6 +514,32 @@ mod tests {
             house_claim_payout(crate::state::STATUS_RESOLVED, crate::state::SIDE_YES, crate::state::SIDE_YES, 5_000_000, 2810).unwrap(),
             14_050_000
         );
+        // The 100 USDC payout cap, the only safety, decided 4 Dec 2026:
+        // 1 USDC at 50x pays 50, 5 USDC at 50x would pay 250 so it pays
+        // 100 capped, 10 USDC at 20x would pay 200 so it pays 100 capped,
+        // 1 USDC at 2x pays 2.
+        assert_eq!(
+            house_claim_payout(crate::state::STATUS_RESOLVED, crate::state::SIDE_YES, crate::state::SIDE_YES, 1_000_000, 50000).unwrap(),
+            50_000_000
+        );
+        assert_eq!(
+            house_claim_payout(crate::state::STATUS_RESOLVED, crate::state::SIDE_YES, crate::state::SIDE_YES, 5_000_000, 50000).unwrap(),
+            100_000_000
+        );
+        assert_eq!(
+            house_claim_payout(crate::state::STATUS_RESOLVED, crate::state::SIDE_YES, crate::state::SIDE_YES, 10_000_000, 20000).unwrap(),
+            100_000_000
+        );
+        assert_eq!(
+            house_claim_payout(crate::state::STATUS_RESOLVED, crate::state::SIDE_YES, crate::state::SIDE_YES, 1_000_000, 2000).unwrap(),
+            2_000_000
+        );
+        // Cash out is capped at the capped full payout too: 10 USDC at
+        // 50x, current 1.01x, raw value 470 USDC, capped at 100 USDC.
+        assert_eq!(
+            cashout_payout(10_000_000, 50000, 1010).unwrap(),
+            100_000_000
+        );
         // Loser: 0. Losing stakes stay in the pool.
         assert_eq!(
             house_claim_payout(crate::state::STATUS_RESOLVED, crate::state::SIDE_NO, crate::state::SIDE_YES, 5_000_000, 1440).unwrap(),
@@ -546,6 +579,11 @@ mod tests {
             multi_capped_payout(20_000_000, &[1800, 1700, 1900]),
             100_000_000
         );
+        // The 100 USDC payout cap, the only safety: 1 USDC at 50x pays
+        // 50, 5 USDC at 50x would pay 250 so it pays 100 capped.
+        assert_eq!(multi_capped_payout(1_000_000, &[50000]), 50_000_000);
+        assert_eq!(multi_capped_payout(5_000_000, &[50000]), 100_000_000);
+        assert_eq!(multi_capped_payout(5_000_000, &[50000, 1010]), 100_000_000);
         // Empty legs pay nothing, zero stake pays nothing.
         assert_eq!(multi_capped_payout(5_000_000, &[]), 0);
         assert_eq!(multi_capped_payout(0, &[1800, 1700]), 0);

@@ -93,15 +93,17 @@ pub const STATUS_CANCELLED: u8 = 2;
 pub const MODE_PARIMUTUEL: u8 = 0;
 pub const MODE_HOUSE: u8 = 1;
 
-/// House odds limits, revised 4 Dec 2026 for max bet 5 USDC.
-/// Pool 100 USDC. A 5 USDC bet at 50.00x pays 250 USDC gross, so
-/// the liability cap, not the odds cap, is what binds.
+/// House odds limits, revised 4 Dec 2026, 23:13 WAT, at Superfly's
+/// say so: the ONLY safety is a 100 USDC payout cap per bet and
+/// per slip, no matter the stake and the odds, like Sporty. There
+/// is no per market net liability cap and no per market total
+/// stakes cap any more: a 5 USDC bet at 50.00x pays 250 USDC gross,
+/// so it pays 100 USDC capped, not 250. The pool must still cover
+/// the capped payout, that is the only other check.
 pub const HOUSE_MAX_BET_BASE: u64 = 5_000_000; // 5 USDC
 pub const HOUSE_MAX_BET_LAST_MIN_BASE: u64 = 1_000_000; // 1 USDC, last 60s
 pub const HOUSE_LAST_MIN_SECS: i64 = 60;
-pub const HOUSE_MAX_NET_LIABILITY_BASE: u64 = 20_000_000; // 20 USDC per market
-pub const HOUSE_MAX_TOTAL_STAKES_BASE: u64 = 100_000_000; // 100 USDC per market
-pub const HOUSE_POOL_TARGET_BASE: u64 = 100_000_000; // 100 USDC
+pub const HOUSE_MAX_PAYOUT_BASE: u64 = 100_000_000; // 100 USDC, the only safety
 pub const HOUSE_MIN_ODDS_MILLI: u32 = 1010; // 1.01x
 pub const HOUSE_MAX_ODDS_MILLI: u32 = 50_000; // 50.00x
 pub const HOUSE_OVERROUND_BPS: u64 = 10500; // 1.05x, 5 percent margin
@@ -252,6 +254,8 @@ impl Market {
     }
 
     /// Gross payout owed if Yes wins, reserved[9..17], house mode only.
+    /// This is the capped payout owed, at most 100 USDC per bet, so
+    /// the sum on a side is what the pool must cover if that side wins.
     pub fn yes_liability(&self) -> u64 {
         u64::from_le_bytes(self.reserved[9..17].try_into().unwrap())
     }
@@ -269,9 +273,8 @@ impl Market {
         self.reserved[17..25].copy_from_slice(&v.to_le_bytes());
     }
 
-    /// Worst case net loss if `side` wins, after adding `amount` stake
-    /// at `odds_milli` on that side. Net loss = gross payout owed on
-    /// the winning side minus all stakes in the market.
+    /// Net loss helper, kept for bookkeeping only. There is no cap
+    /// on it any more: the only safety is the 100 USDC payout cap.
     pub fn net_loss_if_wins(&self, side: u8, amount: u64, odds_milli: u32) -> u64 {
         let liability = match side {
             SIDE_YES => self.yes_liability(),

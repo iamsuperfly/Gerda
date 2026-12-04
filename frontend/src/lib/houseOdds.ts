@@ -115,17 +115,33 @@ export function payoutFor(stakeUsdc: number, odds: number): number {
   return stakeUsdc * odds;
 }
 
+// Final payout for a single house bet: stake x odds, capped at
+// 100 USDC, the only safety, no matter the stake and the odds.
+// 1 USDC at 50x pays 50, 5 USDC at 50x would pay 250 so it pays
+// 100 capped. Same cap as a multi bet slip, see lib/multi.ts.
+export const HOUSE_MAX_PAYOUT_USDC = 100;
+
+export function cappedPayoutFor(stakeUsdc: number, odds: number): number {
+  if (stakeUsdc <= 0 || odds <= 0) return 0;
+  return Math.min(stakeUsdc * odds, HOUSE_MAX_PAYOUT_USDC);
+}
+
+export function isPayoutCapped(stakeUsdc: number, odds: number): boolean {
+  return stakeUsdc * odds > HOUSE_MAX_PAYOUT_USDC;
+}
+
 // Cash out value, SportyBet style: the house buys the bet back at
 // the current odds, with a 5 percent discount. Capped at the full
-// locked payout (stake x locked odds), floored at 0. currentOdds is
-// the live odds for the position's side right now, from houseOdds().
+// locked payout (stake x locked odds), and at the 100 USDC payout
+// cap, floored at 0. currentOdds is the live odds for the
+// position's side right now, from houseOdds().
 export function cashOutFor(
   stakeUsdc: number,
   lockedOdds: number,
   currentOdds: number,
 ): number {
   if (stakeUsdc <= 0 || lockedOdds <= 0 || currentOdds <= 0) return 0;
-  const gross = stakeUsdc * lockedOdds;
+  const gross = Math.min(stakeUsdc * lockedOdds, HOUSE_MAX_PAYOUT_USDC);
   const value =
     ((stakeUsdc * lockedOdds) / currentOdds) * HOUSE_CASHOUT_MULTIPLIER;
   return Math.max(0, Math.min(gross, value));

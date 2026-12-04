@@ -33,7 +33,7 @@ use crate::oracle::{
 };
 use crate::state::{
     Market, MultiBet, MultiLeg, Position, HOUSE_LAST_MIN_SECS, HOUSE_MAX_BET_BASE,
-    HOUSE_MAX_BET_LAST_MIN_BASE, HOUSE_MAX_NET_LIABILITY_BASE, HOUSE_MAX_TOTAL_STAKES_BASE,
+    HOUSE_MAX_BET_LAST_MIN_BASE, HOUSE_MAX_PAYOUT_BASE,
     HOUSE_SEED, MARKET_LEN, MARKET_SEED, MAX_QUESTION_LEN, MODE_HOUSE, MODE_PARIMUTUEL,
     MULTI_BET_LEN, MULTI_LEG_LOST, MULTI_LEG_VOID, MULTI_LEG_WON,
     MULTI_MAX_LEGS, MULTI_MAX_STAKE_BASE, MULTI_MIN_LEGS,
@@ -444,8 +444,12 @@ fn place_bet(
     check_token_mint(bettor_token_account, &crate::state::usdc_mint_devnet())?;
     check_token_mint(vault_account, &crate::state::usdc_mint_devnet())?;
 
-    // House mode: max bet, on chain odds, liability cap, pool solvency.
-    // Parimutuel mode skips all of this, exactly as before.
+    // House mode: max bet, on chain odds, pool solvency. Parimutuel
+    // mode skips all of this, exactly as before. The only safety is
+    // the 100 USDC payout cap, decided 4 Dec 2026: there is no per
+    // market net liability cap and no per market total stakes cap.
+    // A bet is refused only if the pool cannot cover its capped
+    // payout after the stake lands in the pool.
     let mut locked_odds_milli: u32 = 0;
     let mut pool_account: Option<&AccountInfo> = None;
     if market.mode() == MODE_HOUSE {
@@ -457,9 +461,6 @@ fn place_bet(
         };
         if amount > max_bet {
             return Err(PredictionMarketError::MaxBetExceeded.into());
-        }
-        if market.total_pot().saturating_add(amount) > HOUSE_MAX_TOTAL_STAKES_BASE {
-            return Err(PredictionMarketError::HouseLiabilityExceeded.into());
         }
         let price_account = price_update.ok_or(PredictionMarketError::OracleFeedMismatch)?;
         let pool = house_pool.ok_or(PredictionMarketError::PoolInsufficient)?;
@@ -479,26 +480,22 @@ fn place_bet(
             side,
         )?;
         locked_odds_milli = odds;
-        // Liability cap: worst case net loss if this side wins must
-        // stay under 20 USDC. With max bet 5 USDC, a 5 USDC bet at
-        // 50.00x pays 250 USDC gross, so this cap, not the odds cap,
-        // is what binds, and high odds bets are rejected unless the
-        // stake is small enough to fit the cap.
-        if market.net_loss_if_wins(side, amount, odds) > HOUSE_MAX_NET_LIABILITY_BASE {
-            return Err(PredictionMarketError::HouseLiabilityExceeded.into());
-        }
-        // Pool solvency: after this stake lands in the pool, the pool
-        // must cover the gross payout owed on the winning side.
+        // Pool solvency, on the capped payout only: after this stake
+        // lands in the pool, the pool must cover the capped payouts
+        // owed on the winning side. A 5 USDC bet at 50x owes 100
+        // capped, not 250, so that is what the pool must cover.
+        let capped_payout = std::cmp::min(
+            (amount as u128)
+                .saturating_mul(odds as u128)
+                .saturating_div(1000) as u64,
+            HOUSE_MAX_PAYOUT_BASE,
+        );
         let new_liability = match side {
             SIDE_YES => market.yes_liability(),
             SIDE_NO => market.no_liability(),
             _ => 0,
         }
-        .saturating_add(
-            (amount as u128)
-                .saturating_mul(odds as u128)
-                .saturating_div(1000) as u64,
-        );
+        .saturating_add(capped_payout);
         let pool_balance = token_balance(pool)?;
         if new_liability > pool_balance.saturating_add(amount) {
             return Err(PredictionMarketError::PoolInsufficient.into());
@@ -588,9 +585,12 @@ fn place_bet(
             .checked_add(amount)
             .ok_or(PredictionMarketError::ArithmeticOverflow)?;
         if market.mode() == MODE_HOUSE {
-            let payout = (amount as u128)
-                .saturating_mul(locked_odds_milli as u128)
-                .saturating_div(1000) as u64;
+            let payout = std::cmp::min(
+                (amount as u128)
+                    .saturating_mul(locked_odds_milli as u128)
+                    .saturating_div(1000) as u64,
+                HOUSE_MAX_PAYOUT_BASE,
+            );
             market.set_yes_liability(
                 market
                     .yes_liability()
@@ -608,9 +608,12 @@ fn place_bet(
             .checked_add(amount)
             .ok_or(PredictionMarketError::ArithmeticOverflow)?;
         if market.mode() == MODE_HOUSE {
-            let payout = (amount as u128)
-                .saturating_mul(locked_odds_milli as u128)
-                .saturating_div(1000) as u64;
+            let payout = std::cmp::min(
+                (amount as u128)
+                    .saturating_mul(locked_odds_milli as u128)
+                    .saturating_div(1000) as u64,
+                HOUSE_MAX_PAYOUT_BASE,
+            );
             market.set_no_liability(
                 market
                     .no_liability()
@@ -892,9 +895,10 @@ fn cash_out(program_id: &Pubkey, accounts: &[AccountInfo]) -> ProgramResult {
         return Err(PredictionMarketError::PoolInsufficient.into());
     }
 
-    // Remove this position's liability and stake from the market, so
-    // the liability cap for later bets is computed on what is left.
-    let gross = position.house_payout();
+    // Remove this position's capped payout and stake from the market,
+    // so the pool solvency check for later bets is computed on what
+    // is left. There is no liability cap any more.
+    let gross = std::cmp::min(position.house_payout(), HOUSE_MAX_PAYOUT_BASE);
     if position.side == SIDE_YES {
         market.total_yes = market.total_yes.saturating_sub(position.stake());
         market.set_yes_liability(market.yes_liability().saturating_sub(gross));
@@ -993,12 +997,13 @@ fn fund_pool(program_id: &Pubkey, accounts: &[AccountInfo]) -> ProgramResult {
     Ok(())
 }
 
-/// Release one multi bet's risk from a leg market: the stake leaves
-/// the market totals and the capped payout leaves the winning side
-/// liability. Used when a slip is lost or cashed out, so a dead slip
-/// stops blocking later bets on markets that are still open.
-/// Saturating, so a market that already settled is untouched in
-/// practice: its totals are history, no new bets can land on it.
+/// Release one multi bet's capped payout from a leg market: the stake
+/// leaves the market totals and the capped payout leaves the winning
+/// side liability. Used when a slip is lost or cashed out, so a dead
+/// slip stops counting toward the pool solvency check on markets
+/// that are still open. Saturating, so a market that already settled
+/// is untouched in practice: its totals are history, no new bets
+/// can land on it.
 fn release_multi_leg(market: &mut Market, side: u8, stake: u64, capped_payout: u64) {
     if side == SIDE_YES {
         market.total_yes = market.total_yes.saturating_sub(stake);
@@ -1105,32 +1110,16 @@ fn place_multi_bet(
         markets.push(market);
     }
 
-    // Combined odds multiply, payout is capped at 100 USDC.
+    // Combined odds multiply, payout is capped at 100 USDC, the
+    // only safety. A slip that would pay 250 USDC pays 100 capped.
     let combined = combined_odds_milli(&leg_odds);
     let capped_payout = multi_capped_payout(stake, &leg_odds);
-    // Effective odds are the capped payout over the stake. The
-    // per market liability check runs on the effective odds, so a
-    // slip that would pay 100 USDC is checked as a 100 USDC
-    // liability on each leg market, not as its raw combined odds.
-    let effective_odds_milli = ((capped_payout as u128)
-        .saturating_mul(1000)
-        .saturating_div(stake as u128)) as u32;
 
-    // Pass 2: house checks, per leg market and for the pool.
-    // The slip counts toward the open risk on each market it
-    // touches, and the capped payout must fit in the pool after
-    // this stake lands in it. A failed check refuses the slip
-    // before any funds move.
-    for (i, market) in markets.iter().enumerate() {
-        if market.total_pot().saturating_add(stake) > HOUSE_MAX_TOTAL_STAKES_BASE {
-            return Err(PredictionMarketError::HouseLiabilityExceeded.into());
-        }
-        if market.net_loss_if_wins(legs[i].side, stake, effective_odds_milli)
-            > HOUSE_MAX_NET_LIABILITY_BASE
-        {
-            return Err(PredictionMarketError::HouseLiabilityExceeded.into());
-        }
-    }
+    // The only house check left is pool solvency: the capped payout
+    // must fit in the pool after this stake lands in it. There is
+    // no per market net liability cap and no per market total
+    // stakes cap. A failed check refuses the slip before any funds
+    // move.
     let pool_balance = token_balance(pool_account)?;
     if capped_payout > pool_balance.saturating_add(stake) {
         return Err(PredictionMarketError::PoolInsufficient.into());

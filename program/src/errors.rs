@@ -54,7 +54,10 @@ pub enum PredictionMarketError {
     ArithmeticOverflow = 19,
     /// Token mint is not the devnet USDC mint.
     InvalidMint = 20,
-    /// A house bet would push the worst case net loss over the cap.
+    /// Retained for compatibility with older clients, the program
+    /// no longer returns it. The 20 USDC per market net liability
+    /// cap was removed 4 Dec 2026: the only safety is the 100 USDC
+    /// payout cap per bet and per slip.
     HouseLiabilityExceeded = 21,
     /// The house pool cannot cover a payout.
     PoolInsufficient = 22,

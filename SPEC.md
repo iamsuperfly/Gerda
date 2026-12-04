@@ -168,6 +168,17 @@ locked_odds_milli 4, result 1. Status: 0 Open, 1 Lost,
 
 ## Payout math
 
+House mode, single bet: payout = min(stake x locked odds, 100 USDC).
+The 100 USDC payout cap is the only safety, decided 4 Dec 2026 at
+Superfly's say so, no matter the stake and the odds, like Sporty.
+1 USDC at 50x pays 50, 5 USDC at 50x would pay 250 so it pays 100
+capped, 10 USDC at 20x would pay 200 so it pays 100 capped. The UI
+shows "Payout capped at 100 USDC" with the raw payout when the cap
+binds, before the bettor confirms. Cash out is capped at the capped
+full payout too. There is no per market net liability cap and no per
+market total stakes cap any more, removed the same day. The pool
+must still cover the capped payout, that is the only other check.
+
 Parimutuel: winner's share = `stake * pot / total_winning_side`,
 integer division. A few base units of dust can remain in the vault after
 everyone claims; that is by design, not a bug. Losers claim 0 (their
@@ -193,12 +204,12 @@ open house markets.
   The cap is per slip, it is not the pool target: the house pool
   has no target. When the cap binds, the effective odds fall with
   it, and the slip shows this before the bettor confirms.
-- House checks, per leg market and for the pool: the slip counts
-  toward the open risk on each market it touches. The worst case
-  net loss on each leg market, at the effective odds, must stay
-  under 20 USDC, and the capped payout must fit in the pool after
-  the stake lands in it. A failed check refuses the slip before
-  any funds move. The stake goes to the HousePool once, not once
+- House checks, for the pool only: the capped payout must fit in the
+  pool after the stake lands in it. There is no per market net
+  liability cap and no per market total stakes cap, removed 4 Dec
+  2026 at Superfly's say so. The only safety is the 100 USDC payout
+  cap per bet and per slip, no matter the stake and the odds, like
+  Sporty. A failed check refuses the slip before any funds move. The stake goes to the HousePool once, not once
   per leg. Each leg market carries the stake in its totals, for
   money flow, and the capped payout in its winning side liability.
 - Settlement: resolve only happens when the last leg closes. A
@@ -246,7 +257,7 @@ open house markets.
 | 18 | QuestionTooLong | Question is empty or longer than 160 bytes. |
 | 19 | ArithmeticOverflow | Checked arithmetic overflowed. |
 | 20 | InvalidMint | Token mint is not the devnet USDC mint. |
-| 21 | HouseLiabilityExceeded | A house bet would push the worst case net loss over the cap. |
+| 21 | HouseLiabilityExceeded | Retained for compatibility, no longer returned. The 20 USDC per market net liability cap was removed 4 Dec 2026. |
 | 22 | PoolInsufficient | The house pool cannot cover a payout. |
 | 23 | InvalidMode | Market mode is not 0 parimutuel or 1 house. |
 | 24 | MaxBetExceeded | Bet amount is over the max bet for this market and time left. |

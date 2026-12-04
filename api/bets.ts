@@ -345,7 +345,9 @@ function payoutForBet(bet: any, market: any): { status: string; payoutUsdc: numb
   const won = bet.side === market.winningSide;
   if (!won) return { status: 'lost', payoutUsdc: 0 };
   if (bet.mode === 1 && bet.locked_odds_milli) {
-    return { status: 'won', payoutUsdc: (stake * bet.locked_odds_milli) / 1000 };
+    // House mode payout is capped at 100 USDC, the only safety,
+    // no matter the stake and the odds, like the program.
+    return { status: 'won', payoutUsdc: Math.min((stake * bet.locked_odds_milli) / 1000, 100) };
   }
   return { status: 'won', payoutUsdc: (stake * pot) / winningTotal };
 }
