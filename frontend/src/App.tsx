@@ -74,6 +74,15 @@ export default function App() {
   const [market, setMarket] = useState<ReturnType<typeof decodeMarket> | null>(null);
   const [marketError, setMarketError] = useState('');
   const [position, setPosition] = useState<ReturnType<typeof decodePosition> | null>(null);
+  // Past bets on earlier markets in the selected series. The main
+  // view only ever loads the current market, so after the epoch
+  // rolls over a bet on the last market vanished from the page and
+  // its Claim button went dead. These entries keep the last few
+  // markets the wallet bet on, with working Settle and Claim buttons.
+  const [prevBets, setPrevBets] = useState<
+    { market: ReturnType<typeof decodeMarket>; position: ReturnType<typeof decodePosition> }[]
+  >([]);
+  const prevInFlight = useRef(false);
   const [cashOutConfirm, setCashOutConfirm] = useState(false);
   const [betSide, setBetSide] = useState<number>(SIDE_YES);
   const [betAmount, setBetAmount] = useState('5');
@@ -250,11 +259,69 @@ export default function App() {
     return () => clearInterval(t);
   }, []);
 
+  // Load the last few markets in this series that the connected
+  // wallet bet on. Previous epoch ids are the current id minus 1, 2.
+  // Only markets where the wallet has a bet are shown.
+  const loadPrevious = useCallback(async () => {
+    if (!publicKey) {
+      setPrevBets([]);
+      return;
+    }
+    if (prevInFlight.current) return;
+    prevInFlight.current = true;
+    const conn = makeConnection();
+    try {
+      const found: { market: ReturnType<typeof decodeMarket>; position: ReturnType<typeof decodePosition> }[] = [];
+      for (let offset = 1; offset <= 3; offset += 1) {
+        const prevId = marketId - BigInt(offset);
+        let addr;
+        try {
+          [addr] = marketPda(KEEPER_CREATOR, prevId);
+        } catch {
+          continue;
+        }
+        let info;
+        try {
+          info = await fetchAccountInfoWithRetry(conn, addr, 1);
+        } catch {
+          continue;
+        }
+        if (!info) continue;
+        let decoded;
+        try {
+          decoded = decodeMarket(addr, info.data);
+        } catch {
+          continue;
+        }
+        let posInfo;
+        try {
+          const [pos] = positionPda(addr, publicKey);
+          posInfo = await fetchAccountInfoWithRetry(conn, pos, 1);
+        } catch {
+          continue;
+        }
+        if (!posInfo) continue;
+        const pos = decodePosition(posInfo.data);
+        if (pos.amountYes + pos.amountNo === 0n) continue;
+        found.push({ market: decoded, position: pos });
+      }
+      setPrevBets(found);
+    } finally {
+      prevInFlight.current = false;
+    }
+  }, [marketId, publicKey]);
+
   useEffect(() => {
     loadMarket();
     const t = setInterval(loadMarket, 10_000);
     return () => clearInterval(t);
   }, [loadMarket]);
+
+  useEffect(() => {
+    loadPrevious();
+    const t = setInterval(loadPrevious, 30_000);
+    return () => clearInterval(t);
+  }, [loadPrevious]);
 
   async function run(label: string, build: () => Promise<Transaction>) {
     if (!publicKey) {
@@ -269,6 +336,7 @@ export default function App() {
       await confirmTransactionHttps(connection, sig);
       setNotice(`${label} confirmed.`);
       await loadMarket();
+      await loadPrevious();
     } catch {
       setNotice(`${label} failed, try again.`);
     } finally {
@@ -276,8 +344,13 @@ export default function App() {
     }
   }
 
-  async function resolveMarket() {
-    if (!publicKey || !market) {
+  // Settle a market: the current one by default, or a past one from
+  // My bets when the caller passes it. The keeper usually settles a
+  // market within a minute of close, so this is the backup when it
+  // has not run yet.
+  async function resolveMarket(target?: ReturnType<typeof decodeMarket>) {
+    const targetMarket = target ?? market;
+    if (!publicKey || !targetMarket) {
       setNotice('Connect a wallet first.');
       return;
     }
@@ -286,7 +359,7 @@ export default function App() {
     try {
       const fresh = await waitForFreshPythPrice(
         connection,
-        Number(market.closeTs),
+        Number(targetMarket.closeTs),
         (attempt) => {
           if (attempt % 6 === 0) {
             setNotice('Waiting for the closing price, this can take up to a minute.');
@@ -298,11 +371,12 @@ export default function App() {
         return;
       }
       setNotice('Closing price is ready, settling the market.');
-      const tx = new Transaction().add(resolveIx(publicKey, market.address));
+      const tx = new Transaction().add(resolveIx(publicKey, targetMarket.address));
       const sig = await sendTransaction(tx, connection);
       await confirmTransactionHttps(connection, sig);
       setNotice('Settle confirmed.');
       await loadMarket();
+      await loadPrevious();
     } catch {
       setNotice('Settle failed, try again.');
     } finally {
@@ -413,7 +487,7 @@ export default function App() {
       </div>
 
       <h1 className="hero">{displayQuestion} <em>Every price leaves a trail.</em></h1>
-      <p className="lede">Gerda is a yes or no prediction market. Pick a time, bet on the outcome, the market settles on its own, winners are paid their stake times the odds they bet at.</p>
+      <p className="lede">Gerda is a yes or no prediction market. Pick a time, bet on the outcome, Gerda settles the market when it closes, winners are paid their stake times the odds they bet at.</p>
 
       <div className="steps">
         <div className="step"><div className="num">01</div><div className="t">Pick a time</div><p>30 minutes, 1 hour, 4 hours or 1 day. The market is already there.</p></div>
@@ -582,9 +656,43 @@ export default function App() {
       {market !== null && (
         <section className="card">
           <h2>Settle and claim</h2>
-          <p>When the market closes, it settles on its own, then winners can claim their winnings.{noWinner ? ' No one bet on the winning side, so every bettor claims a full refund.' : ''}</p>
-          <button className="btn" disabled={!publicKey || !!busy || !canResolve} onClick={resolveMarket}>Settle</button>{' '}
+          <p>When the market closes, Gerda settles it, then winners can claim their winnings.{noWinner ? ' No one bet on the winning side, so every bettor claims a full refund.' : ''}</p>
+          <button className="btn" disabled={!publicKey || !!busy || !canResolve} onClick={() => resolveMarket()}>Settle</button>{' '}
           <button className="btn green" disabled={!publicKey || !!busy || market.status === 0 || !position || position.claimed} onClick={() => run('Claim', async () => { return new Transaction().add(await claimIx(publicKey!, market.address, market.mode)); })}>{noWinner ? 'Claim refund' : 'Claim winnings'}</button>
+        </section>
+      )}
+
+      {publicKey && prevBets.length > 0 && (
+        <section className="card" id="mybets">
+          <h2>My bets</h2>
+          <p>Your bets on earlier {series.label} markets. Claim your winnings here, even after the next market has started.</p>
+          {prevBets.map(({ market: prev, position: prevPos }) => {
+            const prevStake = Number(prevPos.amountYes + prevPos.amountNo) / 1000000;
+            const prevOdds = prevPos.lockedOddsMilli > 0 ? prevPos.lockedOddsMilli / 1000 : null;
+            const prevWon = prev.status === 1 && prev.winningSide === prevPos.side;
+            const prevNoWinner = prev.mode !== MODE_HOUSE && prev.status === 1 &&
+              ((prev.winningSide === SIDE_YES && prev.totalYes === 0n) ||
+                (prev.winningSide === SIDE_NO && prev.totalNo === 0n));
+            const prevPayout = prevWon && prevOdds !== null ? payoutFor(prevStake, prevOdds) : null;
+            const prevCanSettle = prev.status === 0 && nowSecs >= Number(prev.closeTs) &&
+              nowSecs <= Number(prev.closeTs) + RESOLVE_WINDOW;
+            const prevCanClaim = prev.status === 1 && !prevPos.claimed;
+            return (
+              <div key={prev.address.toBase58()} style={{ borderTop: '1px solid #333', paddingTop: 12, marginTop: 12 }}>
+                <h3 style={{ marginBottom: 4 }}>{prev.question}</h3>
+                <p>Closed: {new Date(Number(prev.closeTs) * 1000).toLocaleString()} · Threshold: {microUsdToUsd(prev.thresholdMicroUsd)}</p>
+                <p>Your bet: {prevPos.side === SIDE_YES ? 'Yes' : 'No'} {prevStake.toFixed(2)} USDC{prevOdds !== null ? ` at ${formatOdds(prevOdds)}` : ''}</p>
+                {prev.status === 1 && (
+                  <p>Result: {prev.winningSide === SIDE_YES ? 'Yes' : 'No'} won at {microUsdToUsd(prev.resolvedPriceMicroUsd)}. {prevNoWinner ? 'No one bet on the winning side, so you get a full refund.' : prevWon ? (prevPayout !== null ? `You won ${prevPayout.toFixed(2)} USDC.` : 'You won.') : 'You lost.'}{prevPos.claimed ? ' Claimed.' : ''}</p>
+                )}
+                {prev.status === 0 && (
+                  <p>Result: waiting to settle.</p>
+                )}
+                <button className="btn" disabled={!publicKey || !!busy || !prevCanSettle} onClick={() => resolveMarket(prev)}>Settle</button>{' '}
+                <button className="btn green" disabled={!publicKey || !!busy || !prevCanClaim} onClick={() => run('Claim', async () => { return new Transaction().add(await claimIx(publicKey!, prev.address, prev.mode)); })}>{prevNoWinner ? 'Claim refund' : 'Claim winnings'}</button>
+              </div>
+            );
+          })}
         </section>
       )}
 
