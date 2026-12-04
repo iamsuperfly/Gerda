@@ -1,0 +1,195 @@
+# Gerda, spec
+
+Yes/no USDC prediction market on **Solana devnet only**. No real funds.
+Resolution is automatic from the live Pyth SOL/USD oracle at close. No
+human resolver, nobody reports the result by hand.
+
+## Where this spec came from
+
+Arc Studio confirmed it cannot write Solana program source. It left only a
+written spec in its Arc Studio project
+(Appendix A), which was not retrievable from this machine. This document
+reconstructs the spec from the constants and rules in the task brief, and
+every constant below was verified against official docs or live on devnet
+on 4 Dec 2026. Anything not verified is marked as such.
+
+## Constants, verified
+
+| Item | Value | Verified how |
+|---|---|---|
+| Network | Solana devnet only | Task brief |
+| Devnet USDC mint | `4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU` (6 decimals) | Read live on devnet: mint exists, owner is the SPL Token program, decimals 6. Circle docs agree. |
+| Mainnet USDC mint | `EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v` | Listed only as a guard: the program refuses any mint that is not the devnet mint. |
+| Pyth receiver program (Pyth Core) | `rec5EKMGg6MxZYaMdyBfgwp4d5rB9T1VQH5pJv5LtFJ` | docs.pyth.network contract-addresses: same address on mainnet and devnet. |
+| SOL/USD feed id | `ef0d8b6fda2ceba41da15d4095d1da392a0d2f8ed0c6c7bc0f4cfac8c280b56d` | Pyth price-feed-ids page. |
+| SOL/USD sponsored push-feed account (devnet) | `7UVimffxr9ow1uXYxsr4LHAcV58mLzhmwaeKvJ1pjLiE` | Read live on devnet: owner is the Pyth receiver, discriminator matches PriceUpdateV2, feed id matches SOL/USD, Full verification, price $66.75567025, confidence $0.0316 (0.047%), published 2026-12-04 08:07:54 UTC. |
+| Pyth Pro program | `pytd2yyk641x7ak7mkaasSJVXh6YYZnC7wTmtgAyxPt` | Pyth contract-addresses page. Not used: Pro carries a signed price inside a transaction and stores nothing; this program reads the stored Core price. |
+| Pyth Core Compatible receiver | `rec2HH...2cRyHp` (full address not needed) | Pyth contract-addresses page. Not used. |
+
+## Market
+
+- First market: **"Will SOL close above $70 by Friday?"**
+- Threshold: 70 USD, in micro USD `70_000_000`. **Above means strictly
+  greater**: price > $70.00 wins Yes, price <= $70.00 wins No.
+- Collateral: devnet USDC only. Bets move USDC from the bettor's token
+  account into the market vault (a token account owned by the market PDA).
+- One position per bettor per market, one side only. A bettor cannot bet
+  both Yes and No in the same market.
+
+## Rules
+
+- **Settlement window: 10 minutes.** Resolve is only allowed after close,
+  and only with a Pyth price published inside `[close, close + 600s]`.
+  The push-feed account is updated continuously, so in practice someone
+  (the frontend, or anyone) must call resolve inside that window with a
+  fresh price. If nobody does, the market stays open until the grace
+  period ends.
+- **Grace period: 7 days.** After `close + 7 days`, if the market is still
+  unresolved, anyone may cancel it. Every bettor can then claim a full
+  refund of their stake.
+- **Oracle confidence limit: 1%.** Resolve refuses a price whose
+  confidence interval is more than 1% of the price (100 basis points).
+- **Freshness:** the price must also be no older than 600 seconds versus
+  the on-chain clock, and not from the future (more than 60s ahead).
+- **Verification:** only Fully verified Pyth updates are accepted.
+  Partial verification is rejected.
+- **Upgradeable:** the program is deployed upgradeable; the upgrade
+  authority stays with the deployer wallet (standard `solana program
+  deploy` behaviour).
+
+## Instructions (5)
+
+| # | Name | Who | What it does |
+|---|---|---|---|
+| 0 | CreateMarket | creator (signer) | Creates the market PDA and its USDC vault. Args: id (u64), question (max 160 bytes), threshold in micro USD, close unix time. Close must be in the future, threshold > 0. |
+| 1 | PlaceBet | bettor (signer) | Bets devnet USDC on Yes (1) or No (2). Creates the position PDA on first bet. Fails after close or if the market is not open. |
+| 2 | Resolve | anyone (signer) | Reads the Pyth price update account, checks owner/feed/verification/confidence/freshness/settlement window, sets the winning side from price vs threshold. |
+| 3 | CancelStale | anyone (signer) | After the 7-day grace period, cancels an unresolved market. Bettors claim refunds. |
+| 4 | Claim | bettor (signer) | Resolved: winners split the pot parimutuel, in proportion to stake; losers get 0. Cancelled: full stake refund. Marks the position claimed first, then pays. |
+
+### Account order
+
+- CreateMarket: creator (signer, writable), market PDA (writable), vault
+  token account PDA (writable), USDC mint, token program, system program,
+  rent sysvar.
+- PlaceBet: bettor (signer, writable), market (writable), position PDA
+  (writable), bettor token account (writable), vault (writable), token
+  program, system program, rent sysvar.
+- Resolve: resolver (signer), market (writable), price update account
+  (readonly, owned by the Pyth receiver).
+- CancelStale: caller (signer), market (writable).
+- Claim: bettor (signer, writable), market (writable), position (writable),
+  vault (writable), bettor token account (writable), token program.
+
+## Seeds (PDAs)
+
+- Market: `["market", creator_pubkey, market_id_le_u64]`
+- Vault (token account): `["vault", market_pubkey]`, owner is the market PDA.
+- Position: `["position", market_pubkey, bettor_pubkey]`
+
+## Account layouts
+
+### Market, 343 bytes (Borsh, fixed size, no padding)
+
+| Field | Type | Bytes | Offset |
+|---|---|---|---|
+| discriminator | [u8; 8] | 8 | 0 |
+| creator | Pubkey | 32 | 8 |
+| question | [u8; 160] | 160 | 40 |
+| threshold_micro_usd | u64 | 8 | 200 |
+| feed_id | [u8; 32] | 32 | 208 |
+| close_ts | i64 | 8 | 240 |
+| settle_deadline | i64 | 8 | 248 |
+| grace_deadline | i64 | 8 | 256 |
+| total_yes | u64 | 8 | 264 |
+| total_no | u64 | 8 | 272 |
+| total_claimed | u64 | 8 | 280 |
+| status | u8 | 1 | 288 |
+| winning_side | u8 | 1 | 289 |
+| resolved_price_micro | i64 | 8 | 290 |
+| resolved_at | i64 | 8 | 298 |
+| market_bump | u8 | 1 | 306 |
+| vault_bump | u8 | 1 | 307 |
+| reserved | [u8; 35] | 35 | 308 |
+
+Total: 343. The market id is stored in `reserved[0..8]` so the program
+can re-derive the market PDA seeds when it signs for the vault on claim.
+Status: 0 Open, 1 Resolved, 2 Cancelled. Side: 0 none, 1 Yes, 2 No.
+
+### Position, 90 bytes (Borsh)
+
+| Field | Type | Bytes | Offset |
+|---|---|---|---|
+| discriminator | [u8; 8] | 8 | 0 |
+| market | Pubkey | 32 | 8 |
+| bettor | Pubkey | 32 | 40 |
+| side | u8 | 1 | 72 |
+| claimed | u8 | 1 | 73 |
+| amount_yes | u64 | 8 | 74 |
+| amount_no | u64 | 8 | 82 |
+
+Total: 90. Only one of amount_yes / amount_no is non-zero.
+
+## Payout math
+
+Parimutuel: winner's share = `stake * pot / total_winning_side`,
+integer division. A few base units of dust can remain in the vault after
+everyone claims; that is by design, not a bug. Losers claim 0 (their
+position is still marked claimed so it cannot be replayed).
+
+## Error codes (21, codes 0-20)
+
+| Code | Name | Meaning |
+|---|---|---|
+| 0 | InvalidSide | Side is not Yes (1) or No (2), or bettor tries the other side on an existing position. |
+| 1 | InvalidAmount | Bet amount is zero. |
+| 2 | MarketNotOpen | Betting on a market that is resolved, cancelled, or past close; resolving a cancelled market. |
+| 3 | AlreadyResolved | Resolving or cancelling a market that is already resolved. |
+| 4 | NotResolved | Claiming before the market resolved or was cancelled. |
+| 5 | AlreadyClaimed | Position was already claimed. |
+| 6 | TooEarlyToResolve | Resolve before close, or cancel before the grace deadline. |
+| 7 | SettlementWindowPassed | Resolve with a price published after close + 600s. |
+| 8 | OraclePriceTooOld | Oracle price is stale vs the clock, from before close, or from the future. |
+| 9 | OracleConfidenceTooHigh | Oracle confidence is more than 1% of the price. |
+| 10 | OracleFeedMismatch | Price update is for a different feed, or its discriminator is wrong. |
+| 11 | OracleOwnerMismatch | Price update account is not owned by the Pyth receiver program. |
+| 12 | OracleNotFullyVerified | Price update is only Partially verified. |
+| 13 | OraclePriceNonPositive | Oracle price is zero or negative. |
+| 14 | OracleExponentOutOfRange | Oracle exponent outside [-18, 0]. |
+| 15 | Unauthorized | Wrong signer, wrong PDA, wrong bettor, or market already exists. |
+| 16 | InvalidThreshold | Threshold is zero. |
+| 17 | InvalidCloseTime | Close time is not in the future. |
+| 18 | QuestionTooLong | Question is empty or longer than 160 bytes. |
+| 19 | ArithmeticOverflow | Checked arithmetic overflowed. |
+| 20 | InvalidMint | Token mint is not the devnet USDC mint. |
+
+## Pyth PriceUpdateV2 layout (used by resolve)
+
+Verified against pyth-solana-receiver-sdk 2.0.0 and the live devnet
+account: discriminator 8 bytes (`22f123639d7ef4cd`), write_authority 32,
+verification discriminant 1 byte (0 Partial + 1 byte num_signatures,
+1 Full), then feed_id 32, price i64, conf u64, exponent i32,
+publish_time i64, prev_publish_time i64, ema_price i64, ema_conf u64,
+posted_slot u64. A Full update is 134 bytes.
+
+The program does not hard-require the sponsored push-feed account
+address: resolve takes any PriceUpdateV2 account and checks its owner,
+discriminator, feed id, verification level, price, confidence, exponent
+and publish time itself. The push-feed account is the convenient default
+because Pyth's crank keeps it updated on devnet with no API key.
+
+## Not verified / open items
+
+- The Arc Studio spec (Appendix A) itself was not retrievable locally;
+  the field layout above was reconstructed to the stated sizes (343 /
+  90 bytes) and the stated rules. If the Arc Studio document lists
+  different field names or a different error numbering, this document and
+  the code are the source of truth, not that document.
+- No live on-chain test has been run: the program has not been deployed
+  yet (Superfly deploys it himself). End-to-end flow on devnet is the
+  next step after deploy; see README.md.
+- Hermes (Pyth's price API) now requires an API key after the 26 Aug 2026
+  cutover, so the frontend reads the sponsored push-feed account directly
+  from the chain instead of calling Hermes. That works for the live price
+  display and for resolve, because the push-feed account is the same
+  account the program validates.

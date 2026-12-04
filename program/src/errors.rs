@@ -1,0 +1,71 @@
+//! Error codes for the Solana prediction market program.
+//!
+//! 21 numbered errors, codes 0-20. The Arc Studio spec (Appendix A) listed
+//! 21 numbered error codes; the names below are this implementation's
+//! numbering, kept stable so clients can match on them. The spec document
+//! itself was not retrievable from the Arc Studio project locally, so the
+//! numbering is defined here and documented in SPEC.md, not claimed to
+//! match an unseen document byte for byte.
+
+use solana_program::program_error::ProgramError;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u32)]
+pub enum PredictionMarketError {
+    /// Bet side is not Yes (1) or No (2).
+    InvalidSide = 0,
+    /// Bet amount is zero.
+    InvalidAmount = 1,
+    /// Market is not open for betting (already resolved, cancelled, or past close).
+    MarketNotOpen = 2,
+    /// Market is already resolved (resolve called twice, or cancel after resolve).
+    AlreadyResolved = 3,
+    /// Claim called before the market resolved or was cancelled.
+    NotResolved = 4,
+    /// Position was already claimed.
+    AlreadyClaimed = 5,
+    /// Resolve or cancel called too early.
+    TooEarlyToResolve = 6,
+    /// Resolve called after the 10-minute settlement window (close + 600s).
+    SettlementWindowPassed = 7,
+    /// Oracle price is stale relative to the clock, or from before the market close.
+    OraclePriceTooOld = 8,
+    /// Oracle confidence interval is more than 1% of the price.
+    OracleConfidenceTooHigh = 9,
+    /// Price update account is for a different feed than SOL/USD.
+    OracleFeedMismatch = 10,
+    /// Price update account is not owned by the Pyth receiver program.
+    OracleOwnerMismatch = 11,
+    /// Price update is not fully verified (Partial verification only).
+    OracleNotFullyVerified = 12,
+    /// Oracle price is zero or negative.
+    OraclePriceNonPositive = 13,
+    /// Oracle exponent is outside the supported range [-18, 0].
+    OracleExponentOutOfRange = 14,
+    /// Signer is not allowed to do this (wrong creator, wrong bettor, wrong side).
+    Unauthorized = 15,
+    /// Threshold is zero.
+    InvalidThreshold = 16,
+    /// Close time is not in the future.
+    InvalidCloseTime = 17,
+    /// Question is empty or longer than 160 bytes.
+    QuestionTooLong = 18,
+    /// Checked arithmetic overflowed.
+    ArithmeticOverflow = 19,
+    /// Token mint is not the devnet USDC mint.
+    InvalidMint = 20,
+}
+
+impl From<PredictionMarketError> for ProgramError {
+    fn from(e: PredictionMarketError) -> Self {
+        ProgramError::Custom(e as u32)
+    }
+}
+
+impl std::fmt::Display for PredictionMarketError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{:?} ({})", self, *self as u32)
+    }
+}
+
+impl std::error::Error for PredictionMarketError {}

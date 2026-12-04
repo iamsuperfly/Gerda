@@ -1,0 +1,8 @@
+node_modules/
+dist/
+.env
+data/
+**/keypair.json
+program/target/
+frontend/dist/
+frontend/node_modules/

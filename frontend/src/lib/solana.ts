@@ -1,0 +1,307 @@
+// Solana wiring for the prediction market program (devnet only).
+// Constants are verified against official docs; see SPEC.md in the repo root.
+// - devnet USDC mint: Circle, 4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU, 6 decimals
+// - Pyth Core receiver: rec5EKMGg6MxZYaMdyBfgwp4d5rB9T1VQH5pJv5LtFJ
+// - SOL/USD feed id: ef0d8b6fda2ceba41da15d4095d1da392a0d2f8ed0c6c7bc0f4cfac8c280b56d
+// - SOL/USD sponsored push-feed account (devnet):
+//   7UVimffxr9ow1uXYxsr4LHAcV58mLzhmwaeKvJ1pjLiE
+import {
+  Connection,
+  PublicKey,
+  SystemProgram,
+  SYSVAR_RENT_PUBKEY,
+  TransactionInstruction,
+} from '@solana/web3.js';
+import {
+  TOKEN_PROGRAM_ID,
+  getAssociatedTokenAddress,
+} from '@solana/spl-token';
+
+export const RPC_URL =
+  import.meta.env.VITE_RPC_URL ?? 'https://api.devnet.solana.com';
+export const PROGRAM_ID = new PublicKey(
+  import.meta.env.VITE_PROGRAM_ID ??
+    '13NXgDuZUdnjrRcmbDhQUhcoa6fGBcjr8dKh7HfvCpjv',
+);
+export const USDC_MINT_DEVNET = new PublicKey(
+  '4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU',
+);
+export const PYTH_RECEIVER_PROGRAM_ID = new PublicKey(
+  'rec5EKMGg6MxZYaMdyBfgwp4d5rB9T1VQH5pJv5LtFJ',
+);
+export const SOL_USD_PUSH_FEED_ACCOUNT = new PublicKey(
+  '7UVimffxr9ow1uXYxsr4LHAcV58mLzhmwaeKvJ1pjLiE',
+);
+export const SOL_USD_FEED_ID_HEX =
+  'ef0d8b6fda2ceba41da15d4095d1da392a0d2f8ed0c6c7bc0f4cfac8c280b56d';
+
+export const SIDE_YES = 1;
+export const SIDE_NO = 2;
+export const MARKET_LEN = 343;
+export const POSITION_LEN = 90;
+export const SETTLEMENT_WINDOW_SECS = 600;
+export const GRACE_PERIOD_SECS = 7 * 24 * 60 * 60;
+
+export const FIRST_MARKET_QUESTION = 'Will SOL close above $70 by Friday?';
+export const FIRST_MARKET_THRESHOLD_MICRO_USD = 70_000_000; // $70.00
+
+export function connection(): Connection {
+  return new Connection(RPC_URL, 'confirmed');
+}
+
+export function marketPda(creator: PublicKey, id: bigint): [PublicKey, number] {
+  const idBytes = new Uint8Array(8);
+  new DataView(idBytes.buffer).setBigUint64(0, id, true);
+  return PublicKey.findProgramAddressSync(
+    [Buffer.from('market'), creator.toBuffer(), idBytes],
+    PROGRAM_ID,
+  );
+}
+
+export function vaultPda(market: PublicKey): [PublicKey, number] {
+  return PublicKey.findProgramAddressSync(
+    [Buffer.from('vault'), market.toBuffer()],
+    PROGRAM_ID,
+  );
+}
+
+export function positionPda(
+  market: PublicKey,
+  bettor: PublicKey,
+): [PublicKey, number] {
+  return PublicKey.findProgramAddressSync(
+    [Buffer.from('position'), market.toBuffer(), bettor.toBuffer()],
+    PROGRAM_ID,
+  );
+}
+
+export interface MarketState {
+  address: PublicKey;
+  creator: PublicKey;
+  question: string;
+  thresholdMicroUsd: bigint;
+  closeTs: bigint;
+  settleDeadline: bigint;
+  graceDeadline: bigint;
+  totalYes: bigint;
+  totalNo: bigint;
+  status: number;
+  winningSide: number;
+  resolvedPriceMicroUsd: bigint;
+  resolvedAt: bigint;
+}
+
+function readU64(d: DataView, off: number): bigint {
+  return d.getBigUint64(off, true);
+}
+function readI64(d: DataView, off: number): bigint {
+  return d.getBigInt64(off, true);
+}
+function readPubkey(bytes: Uint8Array, off: number): PublicKey {
+  return new PublicKey(bytes.slice(off, off + 32));
+}
+function readString(bytes: Uint8Array, off: number, len: number): string {
+  const slice = bytes.slice(off, off + len);
+  const end = slice.indexOf(0);
+  return new TextDecoder().decode(slice.slice(0, end === -1 ? len : end));
+}
+
+/** Decode a Market account (343 bytes, Borsh, fixed layout). */
+export function decodeMarket(address: PublicKey, data: Uint8Array): MarketState {
+  const d = new DataView(data.buffer, data.byteOffset, data.byteLength);
+  return {
+    address,
+    creator: readPubkey(data, 8),
+    question: readString(data, 40, 160),
+    thresholdMicroUsd: readU64(d, 200),
+    closeTs: readI64(d, 240),
+    settleDeadline: readI64(d, 248),
+    graceDeadline: readI64(d, 256),
+    totalYes: readU64(d, 264),
+    totalNo: readU64(d, 272),
+    status: data[288],
+    winningSide: data[289],
+    resolvedPriceMicroUsd: readI64(d, 290),
+    resolvedAt: readI64(d, 298),
+  };
+}
+
+export interface PositionState {
+  market: PublicKey;
+  bettor: PublicKey;
+  side: number;
+  claimed: boolean;
+  amountYes: bigint;
+  amountNo: bigint;
+}
+
+export function decodePosition(data: Uint8Array): PositionState {
+  const d = new DataView(data.buffer, data.byteOffset, data.byteLength);
+  return {
+    market: readPubkey(data, 8),
+    bettor: readPubkey(data, 40),
+    side: data[72],
+    claimed: data[73] !== 0,
+    amountYes: readU64(d, 74),
+    amountNo: readU64(d, 82),
+  };
+}
+
+function borshString(s: string): Uint8Array {
+  const bytes = new TextEncoder().encode(s);
+  const out = new Uint8Array(4 + bytes.length);
+  new DataView(out.buffer).setUint32(0, bytes.length, true);
+  out.set(bytes, 4);
+  return out;
+}
+function borshU64(v: bigint): Uint8Array {
+  const out = new Uint8Array(8);
+  new DataView(out.buffer).setBigUint64(0, v, true);
+  return out;
+}
+function borshI64(v: bigint): Uint8Array {
+  const out = new Uint8Array(8);
+  new DataView(out.buffer).setBigInt64(0, v, true);
+  return out;
+}
+function concat(...parts: Uint8Array[]): Uint8Array {
+  const out = new Uint8Array(parts.reduce((n, p) => n + p.length, 0));
+  let off = 0;
+  for (const p of parts) {
+    out.set(p, off);
+    off += p.length;
+  }
+  return out;
+}
+function instructionData(discriminant: number, ...parts: Uint8Array[]): Buffer {
+  const disc = new Uint8Array(4);
+  new DataView(disc.buffer).setUint32(0, discriminant, true);
+  return Buffer.from(concat(disc, ...parts));
+}
+
+export function createMarketIx(
+  creator: PublicKey,
+  id: bigint,
+  question: string,
+  thresholdMicroUsd: bigint,
+  closeTs: bigint,
+): TransactionInstruction {
+  const [market] = marketPda(creator, id);
+  const [vault] = vaultPda(market);
+  return new TransactionInstruction({
+    programId: PROGRAM_ID,
+    keys: [
+      { pubkey: creator, isSigner: true, isWritable: true },
+      { pubkey: market, isSigner: false, isWritable: true },
+      { pubkey: vault, isSigner: false, isWritable: true },
+      { pubkey: USDC_MINT_DEVNET, isSigner: false, isWritable: false },
+      { pubkey: TOKEN_PROGRAM_ID, isSigner: false, isWritable: false },
+      { pubkey: SystemProgram.programId, isSigner: false, isWritable: false },
+      { pubkey: SYSVAR_RENT_PUBKEY, isSigner: false, isWritable: false },
+    ],
+    data: instructionData(
+      0,
+      borshU64(id),
+      borshString(question),
+      borshU64(thresholdMicroUsd),
+      borshI64(closeTs),
+    ),
+  });
+}
+
+export async function placeBetIx(
+  bettor: PublicKey,
+  market: PublicKey,
+  side: number,
+  amountUsdcBaseUnits: bigint,
+): Promise<TransactionInstruction> {
+  const [position] = positionPda(market, bettor);
+  const [vault] = vaultPda(market);
+  const bettorAta = await getAssociatedTokenAddress(USDC_MINT_DEVNET, bettor);
+  return new TransactionInstruction({
+    programId: PROGRAM_ID,
+    keys: [
+      { pubkey: bettor, isSigner: true, isWritable: true },
+      { pubkey: market, isSigner: false, isWritable: true },
+      { pubkey: position, isSigner: false, isWritable: true },
+      { pubkey: bettorAta, isSigner: false, isWritable: true },
+      { pubkey: vault, isSigner: false, isWritable: true },
+      { pubkey: TOKEN_PROGRAM_ID, isSigner: false, isWritable: false },
+      { pubkey: SystemProgram.programId, isSigner: false, isWritable: false },
+      { pubkey: SYSVAR_RENT_PUBKEY, isSigner: false, isWritable: false },
+    ],
+    data: instructionData(1, new Uint8Array([side]), borshU64(amountUsdcBaseUnits)),
+  });
+}
+
+export function resolveIx(
+  resolver: PublicKey,
+  market: PublicKey,
+): TransactionInstruction {
+  return new TransactionInstruction({
+    programId: PROGRAM_ID,
+    keys: [
+      { pubkey: resolver, isSigner: true, isWritable: true },
+      { pubkey: market, isSigner: false, isWritable: true },
+      {
+        pubkey: SOL_USD_PUSH_FEED_ACCOUNT,
+        isSigner: false,
+        isWritable: false,
+      },
+    ],
+    data: instructionData(2),
+  });
+}
+
+export function cancelStaleIx(
+  caller: PublicKey,
+  market: PublicKey,
+): TransactionInstruction {
+  return new TransactionInstruction({
+    programId: PROGRAM_ID,
+    keys: [
+      { pubkey: caller, isSigner: true, isWritable: true },
+      { pubkey: market, isSigner: false, isWritable: true },
+    ],
+    data: instructionData(3),
+  });
+}
+
+export async function claimIx(
+  bettor: PublicKey,
+  market: PublicKey,
+): Promise<TransactionInstruction> {
+  const [position] = positionPda(market, bettor);
+  const [vault] = vaultPda(market);
+  const bettorAta = await getAssociatedTokenAddress(USDC_MINT_DEVNET, bettor);
+  return new TransactionInstruction({
+    programId: PROGRAM_ID,
+    keys: [
+      { pubkey: bettor, isSigner: true, isWritable: true },
+      { pubkey: market, isSigner: false, isWritable: true },
+      { pubkey: position, isSigner: false, isWritable: true },
+      { pubkey: vault, isSigner: false, isWritable: true },
+      { pubkey: bettorAta, isSigner: false, isWritable: true },
+      { pubkey: TOKEN_PROGRAM_ID, isSigner: false, isWritable: false },
+    ],
+    data: instructionData(4),
+  });
+}
+
+export function usdcToBaseUnits(usdc: string): bigint {
+  const [whole, frac = ''] = usdc.split('.');
+  const fracPadded = (frac + '000000').slice(0, 6);
+  return BigInt(whole || '0') * 1_000_000n + BigInt(fracPadded);
+}
+
+export function baseUnitsToUsdc(v: bigint): string {
+  const whole = v / 1_000_000n;
+  const frac = (v % 1_000_000n).toString().padStart(6, '0').replace(/0+$/, '');
+  return frac ? `${whole}.${frac}` : `${whole}`;
+}
+
+export function microUsdToUsd(v: bigint): string {
+  const whole = v / 1_000_000n;
+  const frac = (v % 1_000_000n).toString().padStart(6, '0').slice(0, 2);
+  return `$${whole}.${frac}`;
+}

@@ -1,0 +1,66 @@
+body { margin: 0; font-family: "Arial Black", Arial, Helvetica, sans-serif; background: #050505; color: #f5f5f0; }
+* { box-sizing: border-box; }
+a { color: #ffd400; }
+button { cursor: pointer; font-family: inherit; }
+input, select { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+.page { max-width: 760px; margin: 0 auto; padding: 16px 16px 48px; }
+.topbar { display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap; }
+.logo { background: #ffd400; color: #000; border: 3px solid #000; box-shadow: 5px 5px 0 #ffd400; padding: 10px 14px; font-size: 20px; letter-spacing: 0.02em; }
+.logo small { display: block; font-family: ui-monospace, monospace; font-size: 11px; letter-spacing: 0.12em; }
+.walletbtn button { background: #fff !important; color: #000 !important; border: 3px solid #000 !important; box-shadow: 4px 4px 0 #ffd400 !important; border-radius: 0 !important; font-weight: 800 !important; }
+.evidence { margin-top: 16px; border: 3px solid #ffd400; background: #0d0d0d; padding: 12px; font-family: ui-monospace, monospace; font-size: 12px; line-height: 1.7; color: #bdbdbd; overflow-wrap: anywhere; }
+.evidence b, .evidence .hl { color: #ffd400; font-weight: 700; }
+.dot { display: inline-block; width: 9px; height: 9px; background: #22c55e; border-radius: 50%; margin-right: 6px; animation: pulse 1.6s infinite; }
+@keyframes pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.25; } }
+h1.hero { font-size: 44px; line-height: 0.95; margin: 24px 0 8px; letter-spacing: -0.02em; text-transform: uppercase; }
+h1.hero em { font-family: Georgia, serif; font-style: italic; text-transform: none; color: #ffd400; letter-spacing: 0; }
+.lede { font-family: Georgia, serif; font-size: 18px; line-height: 1.5; color: #d6d6d6; margin: 0 0 16px; }
+.steps { display: grid; grid-template-columns: 1fr; gap: 10px; margin: 16px 0; }
+.step { border: 3px solid #000; background: #fff; color: #000; padding: 12px; box-shadow: 5px 5px 0 #ffd400; }
+.step .num { font-family: ui-monospace, monospace; color: #666; font-size: 12px; }
+.step .t { font-size: 16px; margin-top: 4px; }
+.step p { font-family: Georgia, serif; font-size: 14px; margin: 4px 0 0; color: #333; }
+.tape { margin: 20px -16px; background: #ffd400; color: #000; border-top: 3px solid #000; border-bottom: 3px solid #000; overflow: hidden; white-space: nowrap; transform: rotate(-1deg); font-family: ui-monospace, monospace; font-size: 13px; font-weight: 700; padding: 8px 0; }
+.tape span { display: inline-block; padding-left: 24px; animation: scroll 22s linear infinite; }
+@keyframes scroll { from { transform: translateX(0); } to { transform: translateX(-50%); } }
+.counters { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin: 16px 0; }
+.counter { border: 3px solid #000; background: #141414; padding: 12px; box-shadow: 4px 4px 0 #fff; }
+.counter .big { font-size: 32px; color: #ffd400; line-height: 1; }
+.counter .lbl { font-family: ui-monospace, monospace; font-size: 11px; letter-spacing: 0.1em; color: #bdbdbd; text-transform: uppercase; margin-top: 6px; }
+.pricecard { border: 3px solid #000; background: #ffd400; color: #000; padding: 16px; box-shadow: 8px 8px 0 #fff; margin: 16px 0; }
+.pricecard .lbl { font-family: ui-monospace, monospace; font-size: 12px; letter-spacing: 0.12em; }
+.price { font-size: 56px; line-height: 1; margin: 8px 0 4px; letter-spacing: -0.03em; }
+.pricecard .meta { font-family: ui-monospace, monospace; font-size: 13px; }
+.card { border: 3px solid #000; background: #fff; color: #000; padding: 16px; box-shadow: 6px 6px 0 #ffd400; margin-bottom: 16px; }
+.card h2 { margin: 0 0 8px; font-size: 22px; text-transform: uppercase; }
+.card p { font-family: Georgia, serif; font-size: 15px; line-height: 1.5; }
+.card label { display: block; font-family: ui-monospace, monospace; font-size: 12px; margin: 10px 0 4px; text-transform: uppercase; letter-spacing: 0.08em; }
+.card input, .card select { width: 100%; border: 3px solid #000; padding: 10px; font-size: 14px; background: #fff; color: #000; border-radius: 0; }
+.btn { display: inline-block; border: 3px solid #000; background: #ffd400; color: #000; padding: 12px 16px; font-size: 16px; font-weight: 900; box-shadow: 4px 4px 0 #000; border-radius: 0; margin-top: 12px; }
+.btn:disabled { opacity: 0.45; cursor: not-allowed; }
+.btn.green { background: #22c55e; color: #000; }
+.btn.amber { background: #ffb300; color: #000; }
+.btn.dark { background: #000; color: #ffd400; box-shadow: 4px 4px 0 #ffd400; }
+.sidegrid { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin: 12px 0; }
+.side { border: 3px solid #000; padding: 14px; font-size: 20px; font-weight: 900; box-shadow: 4px 4px 0 #000; }
+.side.yes { background: #22c55e; color: #000; }
+.side.no { background: #ffb300; color: #000; }
+.side.off { background: #fff; color: #999; box-shadow: 2px 2px 0 #999; }
+.oddsbar { display: flex; height: 28px; border: 3px solid #000; margin: 10px 0; overflow: hidden; }
+.oddsbar .y { background: #22c55e; }
+.oddsbar .n { background: #ffb300; }
+.mono { font-family: ui-monospace, monospace; font-size: 12px; color: #555; overflow-wrap: anywhere; }
+.notice { border: 3px solid #000; background: #ffd400; color: #000; padding: 12px; font-family: ui-monospace, monospace; font-size: 13px; overflow-wrap: anywhere; margin-top: 12px; }
+.record { border: 3px solid #ffd400; background: #0d0d0d; padding: 16px; font-family: ui-monospace, monospace; font-size: 12px; line-height: 1.8; color: #bdbdbd; overflow-wrap: anywhere; }
+.record h2 { color: #ffd400; font-family: "Arial Black", Arial, sans-serif; font-size: 18px; margin: 0 0 8px; }
+.record b { color: #ffd400; }
+.footer { font-family: ui-monospace, monospace; font-size: 12px; color: #888; margin-top: 24px; line-height: 1.7; }
+@media (min-width: 720px) {
+  h1.hero { font-size: 68px; }
+  .steps { grid-template-columns: 1fr 1fr 1fr; }
+  .counters { grid-template-columns: repeat(4, 1fr); }
+  .price { font-size: 72px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .dot, .tape span { animation: none; }
+}
