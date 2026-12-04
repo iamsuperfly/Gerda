@@ -1,5 +1,7 @@
 import { Connection, PublicKey } from '@solana/web3.js';
-const HELIUS = 'https://devnet.helius-rpc.com/?api-key=32c759c1-d3d3-46ec-be71-2390f7d7c87e';
+const HELIUS = process.env.HELIUS_API_KEY
+  ? `https://devnet.helius-rpc.com/?api-key=${process.env.HELIUS_API_KEY}`
+  : 'https://api.devnet.solana.com';
 const PROGRAM_ID = new PublicKey('13NXgDuZUdnjrRcmbDhQUhcoa6fGBcjr8dKh7HfvCpjv');
 const CREATOR = new PublicKey('2L2rThbRv4vBgWQfMhTVoq5BgeEUjbC9gwdQ7BN49hDb');
 function pda(id) {

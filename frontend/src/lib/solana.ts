@@ -17,17 +17,34 @@ import {
   getAssociatedTokenAddress,
 } from '@solana/spl-token';
 
-export const RPC_URL = 'https://devnet.helius-rpc.com/?api-key=32c759c1-d3d3-46ec-be71-2390f7d7c87e';
+function isRealHost(): boolean {
+  if (typeof window === 'undefined') return false;
+  const host = window.location.hostname;
+  return host !== 'localhost' && host !== '127.0.0.1' && host !== '';
+}
+
+// RPC URL for the browser. On a real host the browser talks to the
+// same-site proxy /api/rpc, which adds the Helius key server side,
+// so the key never lands in the browser bundle and never sits in
+// this repo. On localhost there is no Vercel function to call, so
+// the browser goes straight to the public devnet RPC.
+export const RPC_URL =
+  isRealHost() && typeof window !== 'undefined'
+    ? `${window.location.origin}/api/rpc`
+    : 'https://api.devnet.solana.com';
 export const RPC_URL_FALLBACK = 'https://api.devnet.solana.com';
-// RPC fallback chain. Helius first, free plan, 1,000,000 credits a
-// month, project Spearpuzzle, created 4 Dec 2026 for Gerda. The
-// public devnet RPC is the fallback. It rate limits and fails in
-// browsers, which is why the MARKET panel used to sit on Loading
-// forever. Helius is a dedicated endpoint, so it should not.
-// The key is hardcoded here on purpose, like the program id: it ends
-// up in the browser build anyway, and it is a free devnet key, no
-// real money behind it. No Vercel env var is needed.
-export const RPC_ENDPOINTS = [RPC_URL, RPC_URL_FALLBACK];
+// RPC fallback chain. The proxy is first, free plan, 1,000,000
+// credits a month, project Spearpuzzle, created 4 Dec 2026 for
+// Gerda. The proxy reads the Vercel env var HELIUS_API_KEY server
+// side only, with no build-time prefix. The old route that exposed
+// the key through a build-time var was removed 4 Dec 2026 for that
+// reason: a build-time var is baked into the browser bundle. The public devnet RPC is the fallback. It rate limits
+// and fails in browsers, which is why the MARKET panel used to sit on
+// Loading forever. Helius is a dedicated endpoint, so it should not.
+export const RPC_ENDPOINTS =
+  RPC_URL === RPC_URL_FALLBACK
+    ? [RPC_URL_FALLBACK]
+    : [RPC_URL, RPC_URL_FALLBACK];
 export const PROGRAM_ID = new PublicKey(
   '13NXgDuZUdnjrRcmbDhQUhcoa6fGBcjr8dKh7HfvCpjv',
 );

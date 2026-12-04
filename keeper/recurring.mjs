@@ -32,7 +32,15 @@ import { TOKEN_PROGRAM_ID } from '@solana/spl-token';
 // account plus the vault token account, about 0.005 SOL per market,
 // paid from the deploy wallet. That is the recurring cost to watch.
 
-const RPC_URL = 'https://devnet.helius-rpc.com/?api-key=32c759c1-d3d3-46ec-be71-2390f7d7c87e';
+const HELIUS_API_KEY = process.env.HELIUS_API_KEY || (() => {
+  try {
+    const p = path.join(__dirname, '..', 'hidden_files', 'helius-rpc-url.txt');
+    return fs.readFileSync(p, 'utf8').trim();
+  } catch { return ''; }
+})();
+const RPC_URL = HELIUS_API_KEY
+  ? `https://devnet.helius-rpc.com/?api-key=${HELIUS_API_KEY}`
+  : 'https://api.devnet.solana.com';
 const RPC_URL_FALLBACK = 'https://api.devnet.solana.com';
 const PROGRAM_ID = new PublicKey('13NXgDuZUdnjrRcmbDhQUhcoa6fGBcjr8dKh7HfvCpjv');
 const USDC_MINT = new PublicKey('4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU');
