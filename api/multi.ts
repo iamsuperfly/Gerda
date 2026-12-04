@@ -381,6 +381,59 @@ async function insertMultiLegs(
   }
 }
 
+// Make sure the saved legs match the chain, details and
+// results. A slip saved with no legs gets them inserted. A slip
+// whose legs are already there gets any wrong detail fixed in
+// place, for example a series that was backfilled as empty
+// before the series mapping was fixed, and its result updated
+// when the caller knows it. The result is only ever written
+// when results are passed, so re-recording a slip never resets
+// a won leg back to pending.
+async function ensureLegDetails(
+  multiBetId: string,
+  legs: any[],
+  results?: string[],
+): Promise<void> {
+  if (typeof multiBetId !== 'string' || !multiBetId) {
+    throw new Error('Multi bet was not saved');
+  }
+  const saved = await sb(
+    `multi_legs?multi_bet_id=eq.${multiBetId}&order=leg_index.asc`,
+    'GET',
+  );
+  const existing: any[] = Array.isArray(saved) ? saved : [];
+  for (let i = 0; i < legs.length; i += 1) {
+    const leg = legs[i];
+    const detail: Record<string, unknown> = {
+      market_address: leg.market_address,
+      market_id: Number(leg.market_id),
+      series: typeof leg.series === 'string' ? leg.series : '',
+      side: Number(leg.side),
+      locked_odds_milli: leg.locked_odds_milli ?? null,
+      threshold_usd: Number(leg.threshold_usd),
+      close_ts: Number(leg.close_ts),
+    };
+    if (results?.[i] !== undefined) detail.result = results[i];
+    const row = existing[i];
+    if (!row) {
+      await sb(
+        'multi_legs?on_conflict=multi_bet_id,leg_index',
+        'POST',
+        { multi_bet_id: multiBetId, leg_index: i, ...detail, result: detail.result ?? 'pending' },
+        MULTI_UPSERT_PREFER,
+      );
+      continue;
+    }
+    const patch: Record<string, unknown> = {};
+    for (const [key, value] of Object.entries(detail)) {
+      if (row[key] !== value && Number(row[key]) !== Number(value)) patch[key] = value;
+    }
+    if (Object.keys(patch).length > 0) {
+      await sb(`multi_legs?id=eq.${row.id}`, 'PATCH', patch);
+    }
+  }
+}
+
 // Series label for a market id. Market ids are base + epoch
 // slot, with bases 1000000 to 4000000 for parimutuel 30m, 1h,
 // 4h, 1d, and 5000000 to 8000000 for the same four series in
@@ -566,20 +619,16 @@ async function recordMulti(wallet: string, bet: any, txSignature: unknown, posit
     'GET',
   );
   if (Array.isArray(existing) && existing.length > 0) {
-    let legs = await sb(
+    // A slip saved before the legs fix has no legs, or legs
+    // with a wrong detail. The slip is on chain with its legs,
+    // so fill them in here instead of returning an empty slip
+    // that can never be shared. Results are not passed, so a
+    // leg that already won is never reset to pending.
+    await ensureLegDetails(existing[0].id, onChain.legs);
+    const legs = await sb(
       `multi_legs?multi_bet_id=eq.${existing[0].id}&order=leg_index.asc`,
       'GET',
     );
-    // A slip saved before the legs fix has no legs. The slip
-    // is on chain with its legs, so backfill them here instead
-    // of returning an empty slip that can never be shared.
-    if (!Array.isArray(legs) || legs.length === 0) {
-      await insertMultiLegs(existing[0].id, onChain.legs);
-      legs = await sb(
-        `multi_legs?multi_bet_id=eq.${existing[0].id}&order=leg_index.asc`,
-        'GET',
-      );
-    }
     return { ...existing[0], legs: Array.isArray(legs) ? legs : [] };
   }
   const row = {
@@ -707,28 +756,11 @@ async function refreshMulti(wallet: string, multiAddress: string): Promise<any> 
   }
   const patch: Record<string, unknown> = { status, payout_usdc: payout, claimed };
   await sb(`multi_bets?id=eq.${saved.id}`, 'PATCH', patch);
-  let legs = await sb(
-    `multi_legs?multi_bet_id=eq.${saved.id}&order=leg_index.asc`,
-    'GET',
-  );
-  // Backfill a slip saved with no legs, from the chain. The
-  // insert is idempotent on (multi_bet_id, leg_index), so
-  // calling it for a slip that already has its legs is safe,
-  // it just rewrites the same rows with their results.
-  if (!Array.isArray(legs) || legs.length < legResults.length) {
-    await insertMultiLegs(saved.id, legMeta, legResults);
-    legs = await sb(
-      `multi_legs?multi_bet_id=eq.${saved.id}&order=leg_index.asc`,
-      'GET',
-    );
-  }
-  if (Array.isArray(legs)) {
-    for (let i = 0; i < legs.length && i < legResults.length; i += 1) {
-      if (legs[i].result !== legResults[i]) {
-        await sb(`multi_legs?id=eq.${legs[i].id}`, 'PATCH', { result: legResults[i] });
-      }
-    }
-  }
+  // Saved legs are made to match the chain, details and
+  // results: a slip saved with no legs gets them, and a slip
+  // whose legs were backfilled with a wrong detail, for
+  // example an empty series, gets it fixed in place.
+  await ensureLegDetails(saved.id, legMeta, legResults);
   try {
     await syncUserTotals(wallet);
   } catch {
@@ -793,35 +825,24 @@ async function cashOutMulti(
   };
   if (Array.isArray(existing) && existing.length > 0) {
     const row = existing[0];
+    // Legs are made to match the chain, details only, no
+    // result passed, so a leg that already won is never reset.
+    const onChain = await checkMultiOnChain(wallet, checked);
     if (row.status === 'cashed_out') {
-      let legs = await sb(
+      await ensureLegDetails(row.id, onChain.legs);
+      const legs = await sb(
         `multi_legs?multi_bet_id=eq.${row.id}&order=leg_index.asc`,
         'GET',
       );
-      if (!Array.isArray(legs) || legs.length === 0) {
-        const onChain = await checkMultiOnChain(wallet, checked);
-        await insertMultiLegs(row.id, onChain.legs);
-        legs = await sb(
-          `multi_legs?multi_bet_id=eq.${row.id}&order=leg_index.asc`,
-          'GET',
-        );
-      }
       return { ...row, legs: Array.isArray(legs) ? legs : [] };
     }
     const updated = await sb(`multi_bets?id=eq.${row.id}`, 'PATCH', patch);
     const savedRow = Array.isArray(updated) ? updated[0] ?? row : row;
-    let legs = await sb(
+    await ensureLegDetails(savedRow.id, onChain.legs);
+    const legs = await sb(
       `multi_legs?multi_bet_id=eq.${savedRow.id}&order=leg_index.asc`,
       'GET',
     );
-    if (!Array.isArray(legs) || legs.length === 0) {
-      const onChain = await checkMultiOnChain(wallet, checked);
-      await insertMultiLegs(savedRow.id, onChain.legs);
-      legs = await sb(
-        `multi_legs?multi_bet_id=eq.${savedRow.id}&order=leg_index.asc`,
-        'GET',
-      );
-    }
     try {
       await syncUserTotals(wallet);
     } catch {

@@ -106,7 +106,12 @@ globalThis.fetch = async (url, opts = {}) => {
     const rows = db.multi_bets.filter((r) => (!q.multi_address || r.multi_address === q.multi_address.replace('eq.', '')) && (!q.wallet_address || r.wallet_address === q.wallet_address.replace('eq.', '')));
     return text(200, rows);
   }
-  if (path.startsWith('multi_bets') && method === 'PATCH') return text(200, returnsRow ? [] : null);
+  if (path.startsWith('multi_bets') && method === 'PATCH') {
+    const id = q.id?.replace('eq.', '');
+    const row = db.multi_bets.find((r) => r.id === id);
+    if (row) Object.assign(row, body);
+    return text(200, returnsRow ? (row ? [row] : []) : null);
+  }
   if (path.startsWith('multi_legs') && method === 'POST') {
     const existing = db.multi_legs.find((r) => r.multi_bet_id === body.multi_bet_id && r.leg_index === body.leg_index);
     if (existing) Object.assign(existing, body);
@@ -118,7 +123,12 @@ globalThis.fetch = async (url, opts = {}) => {
     const rows = db.multi_legs.filter((r) => r.multi_bet_id === q['multi_bet_id']?.replace('eq.', '')).sort((a, b) => a.leg_index - b.leg_index);
     return text(200, rows);
   }
-  if (path.startsWith('multi_legs') && method === 'PATCH') return text(200, returnsRow ? [] : null);
+  if (path.startsWith('multi_legs') && method === 'PATCH') {
+    const id = q.id?.replace('eq.', '');
+    const row = db.multi_legs.find((r) => r.id === id);
+    if (row) Object.assign(row, body);
+    return text(200, returnsRow ? (row ? [row] : []) : null);
+  }
   return text(404, { code: '404', message: 'mock route not found: ' + path });
 };
 
@@ -181,6 +191,28 @@ check('re-record backfills 2 legs', r.body?.multi?.legs?.length === 2, r.body?.m
 r = res();
 await handler({ method: 'POST', body: { action: 'record', ...auth, bet, tx_signature: 'tx1' } }, r);
 check('no duplicate legs on third record', db.multi_legs.length === 2, db.multi_legs.length);
+
+// 5. A slip whose legs were backfilled with an empty series,
+// as the first live fix did before the series mapping was
+// fixed, must get the series corrected by a refresh, and the
+// won results must stay won.
+db.multi_legs.forEach((l) => { l.series = ''; });
+r = res();
+await handler({ method: 'POST', body: { action: 'refresh', ...auth, multi_address: MULTI } }, r);
+check('refresh with empty series returns 200', r.statusCode === 200, r.body);
+r = res();
+await handler({ method: 'POST', body: { action: 'list', ...auth } }, r);
+eq('refresh corrects empty series', r.body?.multis?.[0]?.legs?.map((l) => l.series), ['30m', '1h']);
+check('refresh keeps won results', r.body?.multis?.[0]?.legs?.every((l) => l.result === 'won'));
+
+// 6. Re-recording the same slip must also correct a wrong
+// series, without resetting a won leg back to pending.
+db.multi_legs.forEach((l) => { l.series = ''; });
+r = res();
+await handler({ method: 'POST', body: { action: 'record', ...auth, bet, tx_signature: 'tx1' } }, r);
+check('re-record returns 200', r.statusCode === 200, r.body);
+eq('re-record corrects empty series', r.body?.multi?.legs?.map((l) => l.series), ['30m', '1h']);
+check('re-record keeps won results', r.body?.multi?.legs?.every((l) => l.result === 'won'));
 
 console.log(failures === 0 ? 'ALL MOCK TESTS PASSED' : `${failures} MOCK TESTS FAILED`);
 process.exit(failures === 0 ? 0 : 1);
