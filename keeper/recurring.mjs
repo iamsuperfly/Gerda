@@ -11,6 +11,7 @@ import {
   TransactionInstruction,
 } from '@solana/web3.js';
 import { TOKEN_PROGRAM_ID } from '@solana/spl-token';
+import { ed25519 } from '@noble/curves/ed25519';
 
 // Gerda recurring market keeper, devnet only, no real money.
 // No program change was needed. The deployed program already takes
@@ -236,7 +237,13 @@ async function refreshSupabaseBets(keeper, marketAddress) {
   try {
     const timeSecs = Math.floor(Date.now() / 1000);
     const message = `Gerda sign in\nWallet: ${keeper.publicKey.toBase58()}\nTime: ${timeSecs}`;
-    const signature = keeper.sign(new TextEncoder().encode(message));
+    // Keypair has no .sign method in @solana/web3.js 1.99, and
+    // web3.js exports no nacl, so sign with @noble/curves, the
+    // ed25519 implementation web3.js itself depends on. The
+    // secret key is 64 bytes, seed plus public key, ed25519.sign
+    // takes the 32 byte seed. Same message /api/bets expects,
+    // ed25519, 10 minute expiry, checked server side.
+    const signature = ed25519.sign(new TextEncoder().encode(message), keeper.secretKey.slice(0, 32));
     const res = await fetch(`${SITE_URL}/api/bets`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
