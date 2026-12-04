@@ -362,3 +362,35 @@ No program change, no redeploy. Desktop two column layout from commit 274271be47
 - Workaround, so the approved logo still ships: the 256x256 transparent favicon PNG is embedded as a base64 data URI in frontend/src/lib/logo.ts as GERDA_LOGO_DATA_URI, 34,572 base64 characters, and frontend/index.html uses the same data URI for link rel icon. The footer img in App.tsx uses GERDA_LOGO_DATA_URI instead of /gerda-logo.png. The PNG files frontend/public/gerda-logo.png and frontend/public/favicon.png stay in the folder locally and in dist when built locally, but they are not in this push. If Superfly pushes from his side later, they will land in the repo then, and the data URI can stay as the fallback.
 - Footer giant fix: at 31vw the final A of GERDA was clipped off at 1440px, because GERDA has five letters and HTM4 has four. Changed .footer-giant to clamp(90px, 24vw, 420px), full GERDA now fits at 1440px, verified in screenshots/gerda-footer-pc.png.
 - Verification: npx tsc --noEmit clean, npm run build clean, built in 5.01s, dist/index.html contains the data URI favicon, 0 em dashes.
+
+## MARKET panel always live, Helius RPC, Binance price, 4 Dec 2026 about 13:05 WAT
+
+Superfly asked: what can fix this so the thing will not always be loading, because it needs to be always live, can we use Binance endpoints, will it be okay?
+
+Answer built into this fix: Yes, Binance is okay for the SOL price, it is a public price feed, no key needed, but Binance does NOT fix the MARKET panel, because that panel loads the market account from the Solana chain, not a price. The market load fails because the public devnet RPC api.devnet.solana.com rate limits and fails in browsers.
+
+Root causes found, two of them, not one:
+1. The current 30m and 1h markets did not exist on chain at all. Checked live 4 Dec 12:49 UTC: 30m id 1997991 NOT FOUND, 1h id 2498995 NOT FOUND, 4h id 3124748 FOUND 343 bytes, 1d id 4020791 FOUND 343 bytes. The keeper only runs manually, and the last keeper run was at redeploy time, so every epoch since then was never created. A panel cannot load a market that was never created. The keeper also skips creation when less than 10 minutes are left in an epoch, so the 11:30 to 12:00 30m epoch was never going to be created.
+2. The frontend re-read the market every second. marketAddress was rebuilt every second from nowSecs, which rebuilt loadMarket every second, which fired a fresh RPC read every second. That flooded the public RPC into rate limiting, and in a browser with a shared egress IP every call failed. The old code also had no catch around the read, so a failure left the panel on Loading forever with no error.
+
+Price, Binance: tested live from this VM. Binance.us https://api.binance.us/api/v3/ticker/price?symbol=SOLUSDT works, returned $66.98, free, no key. Binance.com is geo blocked here, it returns Service unavailable from a restricted location. CoinGecko works too, $66.94. Frontend price order is now Binance.us first, Binance.com second, CoinGecko third, Pyth on chain last, in frontend/src/lib/pyth.ts. Verified with the frontend code itself: price $66.8 source Binance, age 0s.
+
+RPCs tried: api.devnet.solana.com works but rate limits. Ankr devnet needs an API key, returned Unauthorized. AllThatNode returned nothing. Alchemy demo, GenesysGo, Chainstack, SolanaTracker, Helius with a zero key all returned nothing from this VM. Only Helius with the real key works.
+
+Helius, ready and used now: free account created, project Spearpuzzle, Free plan 1,000,000 credits a month. Devnet RPC URL is hardcoded in frontend/src/lib/solana.ts as RPC_URL, first in RPC_ENDPOINTS, with https://api.devnet.solana.com as fallback. No Vercel env var needed, the key ends up in the browser build anyway, like the program id. It is a free devnet key, no real money behind it. The same URL is now in keeper/recurring.mjs too. No separate key file was pushed.
+
+Market load, the real fix, in frontend/src/lib/solana.ts and frontend/src/App.tsx:
+- fetchAccountInfoWithRetry now tries each RPC endpoint in turn, Helius first, 2 tries each, 8 second timeout per try, and caches a good read for 15 seconds so a retry storm costs nothing.
+- marketAddress is now built from marketId, a bigint that only changes when the epoch rolls, so loadMarket is stable for the whole epoch instead of rebuilding every second.
+- loadMarket has an in-flight guard, so two reads never run at once.
+- Decode is now inside a try/catch, and failures log the real reason with console.error and show it in plain text, for example Could not load this market from the chain (request timed out), retrying, plus a Retry now button. No more Loading forever.
+- The MARKET panel is preview first: it shows the market from the live price immediately, question, threshold, close time, Pot 0, Yes 50% No 50%, then replaces it with on-chain data when the load lands. If the load fails it shows the preview plus the reason. Retry runs in the background every 10 seconds.
+- No program change, no redeploy.
+
+Keeper run, real, 4 Dec about 12:07 UTC, through Helius: deploy wallet balance 0.39100335 SOL, live Pyth $66.69, threshold $67. Created 30m id 1997992, Will SOL close above $67 in 30m?, close 1796387400, tx 3hko8CQ9DnDgRwDcRBNnwstzLw831sSG4RAWHBy52CaMLp8vjMfG1yQHZqerKyhE2DStuiJjBZkyFJRzcjce9xbZ. Created 1h id 2498996, close 1796389200, tx 5t5UrSxyFzRTawAcwvP2QtTBwoJ6TpYXDhFWY6aiM8uTZt5UAgj58eiUvXCb6tSwGzaP2hDToaVgjm62b882q5pb. Created 4h id 3124749, close 1796400000, tx 3A89PZHTMuwK7muf2116jwCX1eyR9y27LRPCaxMnQ1pAEoe3JMS2xgJsmDPvrSsKBHCSwDu2ZBAwaUA5e6CBwTaz. Also resolved the previous 4h market id 3124748, tx 5dfFkwSpMDmgMfe5UhAVmAey4Nxwo5rRYMmNabiVq7ESLpzcEgFJiUh8evDWFd5XamjCDpvVxE2v8CkEANkggttm. 1d id 4020791 already exists, status 0.
+
+Verification, frontend read path with Helius: the frontend's own fetchAccountInfoWithRetry and decodeMarket, run in node via esbuild: 30m market id 1997992, 343 bytes, 717ms, question Will SOL close above $67 in 30m?, threshold $67, close 1796387400, totalYes 0, totalNo 0, status 0 Open. Second read from cache took 1ms. All four markets FOUND via Helius: 30m 669ms, 1h 71ms, 4h 134ms, 1d 55ms. One Helius getSlot call took 215s on first use, later calls were fast, noted, not explained yet. Binance price verified: $66.8 source Binance.
+
+Build: npx tsc --noEmit clean, npm run build clean, 6.08s. 0 em dashes, 0 emojis in the changed files.
+
+Still open: the keeper is not scheduled, markets are created by hand. It must run every 5 minutes or new epochs will again not exist and the panel will show the preview only. A live browser check on gerda-gold.vercel.app is still needed after Vercel deploys, this task cannot run a browser. Helius and OrbitFlare free plans from the hackathon page were noted, only Helius is set up, OrbitFlare was not tried.

@@ -17,7 +17,17 @@ import {
   getAssociatedTokenAddress,
 } from '@solana/spl-token';
 
-export const RPC_URL = 'https://api.devnet.solana.com';
+export const RPC_URL = 'https://devnet.helius-rpc.com/?api-key=32c759c1-d3d3-46ec-be71-2390f7d7c87e';
+export const RPC_URL_FALLBACK = 'https://api.devnet.solana.com';
+// RPC fallback chain. Helius first, free plan, 1,000,000 credits a
+// month, project Spearpuzzle, created 4 Dec 2026 for Gerda. The
+// public devnet RPC is the fallback. It rate limits and fails in
+// browsers, which is why the MARKET panel used to sit on Loading
+// forever. Helius is a dedicated endpoint, so it should not.
+// The key is hardcoded here on purpose, like the program id: it ends
+// up in the browser build anyway, and it is a free devnet key, no
+// real money behind it. No Vercel env var is needed.
+export const RPC_ENDPOINTS = [RPC_URL, RPC_URL_FALLBACK];
 export const PROGRAM_ID = new PublicKey(
   '13NXgDuZUdnjrRcmbDhQUhcoa6fGBcjr8dKh7HfvCpjv',
 );
@@ -43,33 +53,64 @@ export const GRACE_PERIOD_SECS = 7 * 24 * 60 * 60;
 export const FIRST_MARKET_QUESTION = 'Will SOL close above $70 by Friday?';
 export const FIRST_MARKET_THRESHOLD_MICRO_USD = 70_000_000; // $70.00
 
-export function connection(): Connection {
-  return new Connection(RPC_URL, 'confirmed');
+export function connection(url: string = RPC_URL): Connection {
+  return new Connection(url, 'confirmed');
+}
+
+function connectionFor(url: string): Connection {
+  return new Connection(url, 'confirmed');
+}
+
+// Short lived cache of account reads, 15 seconds per address. The
+// frontend used to re-read the market every second, which flooded the
+// public RPC and got rate limited. The cache means a retry storm
+// costs nothing, and a fresh read still lands within 15 seconds.
+const accountCache = new Map<string, { data: Uint8Array; at: number }>();
+const ACCOUNT_CACHE_MS = 15_000;
+
+function cacheGet(address: PublicKey): { data: Uint8Array } | null {
+  const hit = accountCache.get(address.toBase58());
+  if (hit && Date.now() - hit.at < ACCOUNT_CACHE_MS) return { data: hit.data };
+  return null;
+}
+
+function cacheSet(address: PublicKey, data: Uint8Array): void {
+  accountCache.set(address.toBase58(), { data, at: Date.now() });
 }
 
 // Read an account over HTTPS with retries, never a websocket.
-// A single failed getAccountInfo used to leave the frontend stuck on
-// Loading forever, with no error shown. This retries 3 times, waits
-// 10 seconds per try, and only then gives up so the caller can show
-// a plain error and retry on the next tick.
+// Tries each RPC endpoint in turn, Helius first, public devnet RPC
+// as fallback. A single failed getAccountInfo used to leave the
+// frontend stuck on Loading forever, with no error shown. This
+// retries each endpoint, waits 8 seconds per try, and only then
+// gives up so the caller can show a plain error and retry on the
+// next tick.
 export async function fetchAccountInfoWithRetry(
   conn: Connection,
   address: PublicKey,
-  attempts = 3,
+  attempts = 2,
 ): Promise<{ data: Uint8Array } | null> {
+  const cached = cacheGet(address);
+  if (cached) return cached;
+  void conn;
   let lastError: unknown = null;
-  for (let i = 0; i < attempts; i++) {
-    try {
-      const info = await Promise.race([
-        conn.getAccountInfo(address),
-        new Promise<never>((_resolve, reject) =>
-          setTimeout(() => reject(new Error('request timed out')), 10_000),
-        ),
-      ]);
-      return info ? { data: info.data } : null;
-    } catch (e) {
-      lastError = e;
-      if (i < attempts - 1) await new Promise((r) => setTimeout(r, 2000));
+  for (const url of RPC_ENDPOINTS) {
+    const endpointConn = connectionFor(url);
+    for (let i = 0; i < attempts; i++) {
+      try {
+        const info = await Promise.race([
+          endpointConn.getAccountInfo(address),
+          new Promise<never>((_resolve, reject) =>
+            setTimeout(() => reject(new Error('request timed out')), 8_000),
+          ),
+        ]);
+        if (!info) return null;
+        cacheSet(address, info.data);
+        return { data: info.data };
+      } catch (e) {
+        lastError = e;
+        if (i < attempts - 1) await new Promise((r) => setTimeout(r, 1500));
+      }
     }
   }
   throw lastError instanceof Error ? lastError : new Error('account read failed');

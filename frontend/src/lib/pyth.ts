@@ -1,9 +1,13 @@
-// Live SOL/USD price, Pyth on chain first, public APIs as fallback.
-// Why a fallback exists: the Pyth push feed account reads fine from a
-// server, but in a browser the devnet RPC call can fail or rate limit,
-// and the old code then showed Loading forever with no error and no
-// retry path. That missing price also made the frontend fall back to
-// a hardcoded $70 preview threshold, which is what the live site showed.
+// Live SOL/USD price. Binance is the first source: its public
+// ticker endpoint is free, needs no key, and works in a browser.
+// Binance.com is geo blocked from here, Binance.us works, so try
+// .us first, then .com, then CoinGecko, then Pyth on chain last.
+// Pyth is the price that settles markets, but for display any of
+// these is fine, and the public APIs do not depend on the devnet RPC,
+// which is the thing that rate limits and fails in browsers.
+// Yes, Binance is okay for the SOL price. It does NOT fix the MARKET
+// panel: that panel loads the market account from the Solana chain,
+// not a price, so it needs the RPC fallback in solana.ts instead.
 import { Connection, PublicKey } from '@solana/web3.js';
 import {
   SOL_USD_FEED_ID_HEX,
@@ -70,10 +74,8 @@ async function fetchCoinGecko(): Promise<LivePrice | null> {
   };
 }
 
-async function fetchBinance(): Promise<LivePrice | null> {
-  const data = await fetchJson(
-    'https://api.binance.us/api/v3/ticker/price?symbol=SOLUSDT',
-  ) as { price?: string } | null;
+async function fetchBinance(url: string): Promise<LivePrice | null> {
+  const data = await fetchJson(url) as { price?: string } | null;
   const price = data?.price ? Number(data.price) : NaN;
   if (!Number.isFinite(price) || price <= 0) return null;
   return {
@@ -85,18 +87,28 @@ async function fetchBinance(): Promise<LivePrice | null> {
   };
 }
 
-export async function fetchLiveSolPrice(
-  connection: Connection,
-  account: PublicKey = SOL_USD_PUSH_FEED_ACCOUNT,
-): Promise<LivePrice | null> {
+async function fetchPyth(connection: Connection): Promise<LivePrice | null> {
   try {
-    const info = await connection.getAccountInfo(account);
+    const info = await connection.getAccountInfo(SOL_USD_PUSH_FEED_ACCOUNT);
     if (info?.data) {
       const parsed = parsePriceUpdateV2(Buffer.from(info.data));
       if (parsed && parsed.ageSeconds < 120) return parsed;
     }
   } catch {
-    // Fall through to the public APIs below.
+    // Fall through, Pyth needs the devnet RPC and it can fail.
   }
-  return (await fetchCoinGecko()) ?? (await fetchBinance());
+  return null;
+}
+
+export async function fetchLiveSolPrice(
+  connection: Connection,
+  account: PublicKey = SOL_USD_PUSH_FEED_ACCOUNT,
+): Promise<LivePrice | null> {
+  void account;
+  return (
+    (await fetchBinance('https://api.binance.us/api/v3/ticker/price?symbol=SOLUSDT')) ??
+    (await fetchBinance('https://api.binance.com/api/v3/ticker/price?symbol=SOLUSDT')) ??
+    (await fetchCoinGecko()) ??
+    (await fetchPyth(connection))
+  );
 }

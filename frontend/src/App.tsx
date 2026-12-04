@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Transaction } from '@solana/web3.js';
 import { useConnection, useWallet } from '@solana/wallet-adapter-react';
 import { WalletMultiButton } from '@solana/wallet-adapter-react-ui';
@@ -57,6 +57,7 @@ export default function App() {
   const [busy, setBusy] = useState('');
   const [notice, setNotice] = useState('');
   const [nowSecs, setNowSecs] = useState(Math.floor(Date.now() / 1000));
+  const loadInFlight = useRef(false);
 
   const series = SERIES[duration];
   const seriesClose = closeTsFor(series, nowSecs);
@@ -65,40 +66,64 @@ export default function App() {
     ? questionFor(series, previewThreshold)
     : `Will SOL close above the live price in ${series.label}?`;
 
+  // marketId is a bigint that only changes when the epoch
+  // rolls, so the market address below is stable for the whole epoch.
+  // Before this, the address was rebuilt every second from nowSecs,
+  // which rebuilt loadMarket every second, which fired a fresh RPC
+  // read every second and flooded the public RPC into rate limiting.
+  const marketId = marketIdFor(series, nowSecs);
   const marketAddress = useMemo(() => {
     try {
-      return marketPda(KEEPER_CREATOR, marketIdFor(series, nowSecs))[0];
+      return marketPda(KEEPER_CREATOR, marketId)[0];
     } catch {
       return null;
     }
-  }, [series, nowSecs]);
+  }, [marketId]);
 
   const loadMarket = useCallback(async () => {
     if (!marketAddress) return;
+    if (loadInFlight.current) return;
+    loadInFlight.current = true;
     const conn = makeConnection();
-    let info: { data: Uint8Array } | null;
     try {
-      info = await fetchAccountInfoWithRetry(conn, marketAddress);
-    } catch {
-      setMarket(null);
-      setMarketError('Could not load this market from the chain, retrying.');
-      return;
-    }
-    if (!info) {
-      setMarket(null);
-      setMarketError('This market is not open yet. It opens automatically, pick another time or wait a moment.');
-      return;
-    }
-    setMarketError('');
-    setMarket(decodeMarket(marketAddress, info.data));
-    if (publicKey) {
+      let info: { data: Uint8Array } | null;
       try {
-        const [pos] = positionPda(marketAddress, publicKey);
-        const posInfo = await fetchAccountInfoWithRetry(conn, pos, 1);
-        setPosition(posInfo ? decodePosition(posInfo.data) : null);
-      } catch {
-        setPosition(null);
+        info = await fetchAccountInfoWithRetry(conn, marketAddress);
+      } catch (e) {
+        const reason = e instanceof Error ? e.message : 'unknown error';
+        console.error('[Gerda] market load failed', marketAddress.toBase58(), reason);
+        setMarket(null);
+        setMarketError(`Could not load this market from the chain (${reason}), retrying.`);
+        return;
       }
+      if (!info) {
+        setMarket(null);
+        setMarketError('This market is not open yet. It opens automatically, pick another time or wait a moment.');
+        return;
+      }
+      let decoded: ReturnType<typeof decodeMarket>;
+      try {
+        decoded = decodeMarket(marketAddress, info.data);
+      } catch (e) {
+        const reason = e instanceof Error ? e.message : 'unknown error';
+        console.error('[Gerda] market decode failed', marketAddress.toBase58(), reason);
+        setMarket(null);
+        setMarketError(`Could not read this market from the chain (${reason}), retrying.`);
+        return;
+      }
+      setMarketError('');
+      setMarket(decoded);
+      if (publicKey) {
+        try {
+          const [pos] = positionPda(marketAddress, publicKey);
+          const posInfo = await fetchAccountInfoWithRetry(conn, pos, 1);
+          setPosition(posInfo ? decodePosition(posInfo.data) : null);
+        } catch {
+          setPosition(null);
+        }
+      }
+    } finally {
+      loadInFlight.current = false;
     }
   }, [marketAddress, publicKey]);
 
@@ -133,7 +158,7 @@ export default function App() {
 
   useEffect(() => {
     loadMarket();
-    const t = setInterval(loadMarket, 30_000);
+    const t = setInterval(loadMarket, 10_000);
     return () => clearInterval(t);
   }, [loadMarket]);
 
@@ -275,8 +300,18 @@ export default function App() {
       <div className="col-side">
       <section className="card" id="market">
         <h2>Market, {series.label}</h2>
-        {!market && marketError && <p>{marketError}</p>}
-        {!market && !marketError && <p>Loading this market from the chain.</p>}
+        {!market && (
+          <div>
+            <h3 style={{ marginBottom: 4 }}>{previewQuestion}</h3>
+            <p>Threshold: {previewThreshold !== null ? `$${previewThreshold}` : 'set from the live price when it loads'} · Closes: {new Date(seriesClose * 1000).toLocaleString()}</p>
+            <div className="oddsbar"><div className="y" style={{ width: '50%' }} /><div className="n" style={{ width: '50%' }} /></div>
+            <p>Pot: 0 USDC · Yes: 0 (50%) · No: 0 (50%)</p>
+            <p>{marketError || 'Showing the live preview. The market details from the chain will replace this as soon as they load.'}</p>
+            {marketError && (
+              <button className="btn" type="button" onClick={() => loadMarket()}>Retry now</button>
+            )}
+          </div>
+        )}
         {!publicKey && market && <p>Connect a wallet to bet on this market.</p>}
         {market && (
           <div>
