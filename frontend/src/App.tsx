@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Transaction } from '@solana/web3.js';
+import { PublicKey, Transaction } from '@solana/web3.js';
 import { useConnection, useWallet } from '@solana/wallet-adapter-react';
 import { WalletMultiButton } from '@solana/wallet-adapter-react-ui';
 import {
@@ -47,6 +47,15 @@ import {
   type SentimentSample,
 } from './lib/sentiment';
 import { GERDA_LOGO_DATA_URI } from './lib/logo';
+import {
+  fetchMyBets,
+  recordBet,
+  refreshMarket as refreshMarketInSupabase,
+  signAuth,
+  type BetAuth,
+  type BetInput,
+  type BetRow,
+} from './lib/mybets';
 
 const STATUS_LABEL = ['Open', 'Resolved', 'Cancelled'];
 const RESOLVE_WINDOW = 600;
@@ -62,7 +71,7 @@ function formatTimeLeft(secs: number): string {
 
 export default function App() {
   const { connection } = useConnection();
-  const { publicKey, sendTransaction } = useWallet();
+  const { publicKey, sendTransaction, signMessage } = useWallet();
   const [livePrice, setLivePrice] = useState<LivePrice | null>(null);
   const [priceError, setPriceError] = useState('');
   const [sentiment, setSentiment] = useState<Sentiment | null>(null);
@@ -74,15 +83,19 @@ export default function App() {
   const [market, setMarket] = useState<ReturnType<typeof decodeMarket> | null>(null);
   const [marketError, setMarketError] = useState('');
   const [position, setPosition] = useState<ReturnType<typeof decodePosition> | null>(null);
-  // Past bets on earlier markets in the selected series. The main
-  // view only ever loads the current market, so after the epoch
-  // rolls over a bet on the last market vanished from the page and
-  // its Claim button went dead. These entries keep the last few
-  // markets the wallet bet on, with working Settle and Claim buttons.
-  const [prevBets, setPrevBets] = useState<
-    { market: ReturnType<typeof decodeMarket>; position: ReturnType<typeof decodePosition> }[]
+  // My bets, from Supabase through /api/bets, full history, no
+  // row limit, newest first. The old stopgap only ever loaded the
+  // last 3 markets from the chain, so a bet vanished from the page
+  // once the epoch rolled over and its Claim button went dead.
+  // Each entry keeps its saved row plus the live market and
+  // position from the chain, so Settle and Claim still work per
+  // entry. When Supabase has no rows for a wallet yet, the page
+  // backfills the last 10 markets from the chain and saves them.
+  const [myBets, setMyBets] = useState<
+    { row: BetRow; market: ReturnType<typeof decodeMarket>; position: ReturnType<typeof decodePosition> }[]
   >([]);
-  const prevInFlight = useRef(false);
+  const myBetsInFlight = useRef(false);
+  const authRef = useRef<BetAuth | null>(null);
   const [cashOutConfirm, setCashOutConfirm] = useState(false);
   const [betSide, setBetSide] = useState<number>(SIDE_YES);
   const [betAmount, setBetAmount] = useState('5');
@@ -259,57 +272,216 @@ export default function App() {
     return () => clearInterval(t);
   }, []);
 
-  // Load the last few markets in this series that the connected
-  // wallet bet on. Previous epoch ids are the current id minus 1, 2.
-  // Only markets where the wallet has a bet are shown.
-  const loadPrevious = useCallback(async () => {
+  // Sign once per session, reuse the signature while it is fresh.
+  // The server only accepts a signature up to 10 minutes old.
+  const getAuth = useCallback(async (): Promise<BetAuth | null> => {
+    if (!publicKey) return null;
+    const nowSecs = Math.floor(Date.now() / 1000);
+    if (authRef.current) {
+      const signedAt = Number(authRef.current.message.split('\n')[2]?.replace('Time: ', ''));
+      if (Number.isFinite(signedAt) && nowSecs - signedAt < 540) return authRef.current;
+    }
+    const auth = await signAuth(publicKey, signMessage);
+    if (auth) authRef.current = auth;
+    return auth;
+  }, [publicKey, signMessage]);
+
+  // Load My bets from Supabase, then enrich each saved row with
+  // the live market and position from the chain, so the Settle and
+  // Claim buttons know the real status. Rows that are already
+  // settled and claimed need no chain read, the saved row is
+  // enough. If Supabase has nothing for this wallet, backfill the
+  // last 10 markets in this series from the chain and save the
+  // bets found there, so the first load is not empty.
+  const loadMyBets = useCallback(async () => {
     if (!publicKey) {
-      setPrevBets([]);
+      setMyBets([]);
       return;
     }
-    if (prevInFlight.current) return;
-    prevInFlight.current = true;
+    if (myBetsInFlight.current) return;
+    myBetsInFlight.current = true;
     const conn = makeConnection();
     try {
-      const found: { market: ReturnType<typeof decodeMarket>; position: ReturnType<typeof decodePosition> }[] = [];
-      for (let offset = 1; offset <= 3; offset += 1) {
-        const prevId = marketId - BigInt(offset);
-        let addr;
-        try {
-          [addr] = marketPda(KEEPER_CREATOR, prevId);
-        } catch {
-          continue;
+      const auth = await getAuth();
+      let rows: BetRow[] | null = auth ? await fetchMyBets(auth) : null;
+      if (rows !== null && rows.length === 0) {
+        // Backfill: last 10 markets in this series, save what we find.
+        for (let offset = 1; offset <= 10; offset += 1) {
+          const prevId = marketId - BigInt(offset);
+          let addr;
+          try {
+            [addr] = marketPda(KEEPER_CREATOR, prevId);
+          } catch {
+            continue;
+          }
+          let info;
+          try {
+            info = await fetchAccountInfoWithRetry(conn, addr, 1);
+          } catch {
+            continue;
+          }
+          if (!info) continue;
+          let decoded;
+          try {
+            decoded = decodeMarket(addr, info.data);
+          } catch {
+            continue;
+          }
+          let posInfo;
+          let posAddr;
+          try {
+            [posAddr] = positionPda(addr, publicKey);
+            posInfo = await fetchAccountInfoWithRetry(conn, posAddr, 1);
+          } catch {
+            continue;
+          }
+          if (!posInfo) continue;
+          const pos = decodePosition(posInfo.data);
+          if (pos.amountYes + pos.amountNo === 0n) continue;
+          if (auth) {
+            const bet: BetInput = {
+              market_address: addr.toBase58(),
+              market_id: Number(prevId),
+              series: series.label,
+              mode: decoded.mode,
+              side: pos.side,
+              stake_usdc: Number(pos.amountYes + pos.amountNo) / 1000000,
+              locked_odds_milli: pos.lockedOddsMilli > 0 ? pos.lockedOddsMilli : null,
+              threshold_usd: Number(decoded.thresholdMicroUsd) / 1000000,
+              close_ts: Number(decoded.closeTs),
+            };
+            await recordBet(auth, bet, undefined, posAddr.toBase58());
+          }
         }
-        let info;
-        try {
-          info = await fetchAccountInfoWithRetry(conn, addr, 1);
-        } catch {
-          continue;
-        }
-        if (!info) continue;
-        let decoded;
-        try {
-          decoded = decodeMarket(addr, info.data);
-        } catch {
-          continue;
-        }
-        let posInfo;
-        try {
-          const [pos] = positionPda(addr, publicKey);
-          posInfo = await fetchAccountInfoWithRetry(conn, pos, 1);
-        } catch {
-          continue;
-        }
-        if (!posInfo) continue;
-        const pos = decodePosition(posInfo.data);
-        if (pos.amountYes + pos.amountNo === 0n) continue;
-        found.push({ market: decoded, position: pos });
+        if (auth) rows = await fetchMyBets(auth);
       }
-      setPrevBets(found);
+      if (rows === null) {
+        // Supabase is not reachable, or this wallet cannot sign.
+        // Fall back to the chain, last 10 markets in this series.
+        const found: { row: BetRow; market: ReturnType<typeof decodeMarket>; position: ReturnType<typeof decodePosition> }[] = [];
+        for (let offset = 1; offset <= 10; offset += 1) {
+          const prevId = marketId - BigInt(offset);
+          let addr;
+          try {
+            [addr] = marketPda(KEEPER_CREATOR, prevId);
+          } catch {
+            continue;
+          }
+          let info;
+          try {
+            info = await fetchAccountInfoWithRetry(conn, addr, 1);
+          } catch {
+            continue;
+          }
+          if (!info) continue;
+          let decoded;
+          try {
+            decoded = decodeMarket(addr, info.data);
+          } catch {
+            continue;
+          }
+          let posInfo;
+          try {
+            const [pos] = positionPda(addr, publicKey);
+            posInfo = await fetchAccountInfoWithRetry(conn, pos, 1);
+          } catch {
+            continue;
+          }
+          if (!posInfo) continue;
+          const pos = decodePosition(posInfo.data);
+          if (pos.amountYes + pos.amountNo === 0n) continue;
+          const stake = Number(pos.amountYes + pos.amountNo) / 1000000;
+          found.push({
+            row: {
+              id: `chain-${addr.toBase58()}`,
+              wallet_address: publicKey.toBase58(),
+              market_address: addr.toBase58(),
+              market_id: Number(prevId),
+              series: series.label,
+              mode: decoded.mode,
+              side: pos.side,
+              stake_usdc: stake,
+              locked_odds_milli: pos.lockedOddsMilli > 0 ? pos.lockedOddsMilli : null,
+              threshold_usd: Number(decoded.thresholdMicroUsd) / 1000000,
+              close_ts: Number(decoded.closeTs),
+              status: decoded.status === 1
+                ? (decoded.winningSide === pos.side ? 'won' : 'lost')
+                : decoded.status === 2 ? 'cancelled' : 'open',
+              payout_usdc: null,
+              claimed: pos.claimed,
+              created_at: new Date(Number(decoded.closeTs) * 1000).toISOString(),
+              updated_at: new Date(Number(decoded.closeTs) * 1000).toISOString(),
+            },
+            market: decoded,
+            position: pos,
+          });
+        }
+        setMyBets(found);
+        return;
+      }
+      // Enrich every saved row with the live market and position.
+      // Settled and claimed rows need no chain read.
+      const enriched: { row: BetRow; market: ReturnType<typeof decodeMarket>; position: ReturnType<typeof decodePosition> }[] = [];
+      for (const row of rows) {
+        const addr = new PublicKey(row.market_address);
+        let decoded: ReturnType<typeof decodeMarket> | null = null;
+        let pos: ReturnType<typeof decodePosition> | null = null;
+        try {
+          const info = await fetchAccountInfoWithRetry(conn, addr, 1);
+          if (info) decoded = decodeMarket(addr, info.data);
+        } catch {
+          decoded = null;
+        }
+        try {
+          const [posAddr] = positionPda(addr, publicKey);
+          const posInfo = await fetchAccountInfoWithRetry(conn, posAddr, 1);
+          if (posInfo) pos = decodePosition(posInfo.data);
+        } catch {
+          pos = null;
+        }
+        if (!decoded || !pos) {
+          // The chain read failed for this bet. Show the saved
+          // row anyway, with the saved result, rather than
+          // dropping the bet from the list. Settle and Claim
+          // still work from the saved address and mode.
+          const stubMarket = {
+            address: addr,
+            creator: KEEPER_CREATOR,
+            question: `Will SOL close above $${row.threshold_usd.toFixed(2)} in ${row.series}?`,
+            thresholdMicroUsd: BigInt(Math.round(row.threshold_usd * 1000000)),
+            closeTs: BigInt(row.close_ts),
+            settleDeadline: BigInt(row.close_ts + 600),
+            graceDeadline: BigInt(row.close_ts + 7 * 24 * 3600),
+            totalYes: 0n,
+            totalNo: 0n,
+            status: row.status === 'open' ? 0 : row.status === 'cancelled' ? 2 : 1,
+            winningSide: row.status === 'won' ? row.side : row.side === SIDE_YES ? SIDE_NO : SIDE_YES,
+            resolvedPriceMicroUsd: BigInt(Math.round(row.threshold_usd * 1000000)),
+            resolvedAt: BigInt(row.close_ts),
+            mode: row.mode,
+            yesLiability: 0n,
+            noLiability: 0n,
+          };
+          const stakeBase = BigInt(Math.round(row.stake_usdc * 1000000));
+          const stubPosition = {
+            market: addr,
+            bettor: publicKey,
+            side: row.side,
+            claimed: row.claimed,
+            amountYes: row.side === SIDE_YES ? stakeBase : 0n,
+            amountNo: row.side === SIDE_NO ? stakeBase : 0n,
+            lockedOddsMilli: row.locked_odds_milli ?? 0,
+          };
+          enriched.push({ row, market: stubMarket, position: stubPosition });
+          continue;
+        }
+        enriched.push({ row, market: decoded, position: pos });
+      }
+      setMyBets(enriched);
     } finally {
-      prevInFlight.current = false;
+      myBetsInFlight.current = false;
     }
-  }, [marketId, publicKey]);
+  }, [getAuth, marketId, publicKey, series.label]);
 
   useEffect(() => {
     loadMarket();
@@ -318,12 +490,61 @@ export default function App() {
   }, [loadMarket]);
 
   useEffect(() => {
-    loadPrevious();
-    const t = setInterval(loadPrevious, 30_000);
+    loadMyBets();
+    const t = setInterval(loadMyBets, 30_000);
     return () => clearInterval(t);
-  }, [loadPrevious]);
+  }, [loadMyBets]);
 
-  async function run(label: string, build: () => Promise<Transaction>) {
+  // Save a bet that just landed, so My bets can show it from
+  // Supabase next time, with no chain scan. The odds are read
+  // back from the position the program wrote, not from the
+  // preview, so the saved odds are the locked odds.
+  async function recordJustPlacedBet(sig: string): Promise<void> {
+    if (!publicKey || !market) return;
+    const auth = await getAuth();
+    if (!auth) return;
+    try {
+      const conn = makeConnection();
+      const [posAddr] = positionPda(market.address, publicKey);
+      const posInfo = await fetchAccountInfoWithRetry(conn, posAddr, 1);
+      const pos = posInfo ? decodePosition(posInfo.data) : null;
+      const bet: BetInput = {
+        market_address: market.address.toBase58(),
+        market_id: Number(marketId),
+        series: series.label,
+        mode: market.mode,
+        side: betSide,
+        stake_usdc: betAmountNum,
+        locked_odds_milli: pos && pos.lockedOddsMilli > 0 ? pos.lockedOddsMilli : null,
+        threshold_usd: Number(market.thresholdMicroUsd) / 1000000,
+        close_ts: Number(market.closeTs),
+      };
+      await recordBet(auth, bet, sig, posAddr.toBase58());
+    } catch {
+      // Saving the bet is best effort. The bet is on chain, and
+      // the backfill will save it on the next load if this fails.
+    }
+  }
+
+  // After a claim lands, tell the server to read the market and
+  // the position from the chain and update the saved bet.
+  async function refreshSavedBet(targetMarket: ReturnType<typeof decodeMarket>): Promise<void> {
+    if (!publicKey) return;
+    const auth = await getAuth();
+    if (!auth) return;
+    try {
+      const [posAddr] = positionPda(targetMarket.address, publicKey);
+      await refreshMarketInSupabase(auth, targetMarket.address.toBase58(), posAddr.toBase58());
+    } catch {
+      // Best effort, the next load will refresh it anyway.
+    }
+  }
+
+  async function run(
+    label: string,
+    build: () => Promise<Transaction>,
+    targetMarket?: ReturnType<typeof decodeMarket>,
+  ) {
     if (!publicKey) {
       setNotice('Connect a wallet first.');
       return;
@@ -335,8 +556,11 @@ export default function App() {
       const sig = await sendTransaction(tx, connection);
       await confirmTransactionHttps(connection, sig);
       setNotice(`${label} confirmed.`);
+      if (label === 'Place bet') await recordJustPlacedBet(sig);
+      if (label === 'Claim' && targetMarket) await refreshSavedBet(targetMarket);
+      if (label === 'Claim' && !targetMarket && market) await refreshSavedBet(market);
       await loadMarket();
-      await loadPrevious();
+      await loadMyBets();
     } catch {
       setNotice(`${label} failed, try again.`);
     } finally {
@@ -375,8 +599,9 @@ export default function App() {
       const sig = await sendTransaction(tx, connection);
       await confirmTransactionHttps(connection, sig);
       setNotice('Settle confirmed.');
+      await refreshSavedBet(targetMarket);
       await loadMarket();
-      await loadPrevious();
+      await loadMyBets();
     } catch {
       setNotice('Settle failed, try again.');
     } finally {
@@ -658,22 +883,24 @@ export default function App() {
           <h2>Settle and claim</h2>
           <p>When the market closes, Gerda settles it, then winners can claim their winnings.{noWinner ? ' No one bet on the winning side, so every bettor claims a full refund.' : ''}</p>
           <button className="btn" disabled={!publicKey || !!busy || !canResolve} onClick={() => resolveMarket()}>Settle</button>{' '}
-          <button className="btn green" disabled={!publicKey || !!busy || market.status === 0 || !position || position.claimed} onClick={() => run('Claim', async () => { return new Transaction().add(await claimIx(publicKey!, market.address, market.mode)); })}>{noWinner ? 'Claim refund' : 'Claim winnings'}</button>
+          <button className="btn green" disabled={!publicKey || !!busy || market.status === 0 || !position || position.claimed} onClick={() => run('Claim', async () => { return new Transaction().add(await claimIx(publicKey!, market.address, market.mode)); }, market)}>{noWinner ? 'Claim refund' : 'Claim winnings'}</button>
         </section>
       )}
 
-      {publicKey && prevBets.length > 0 && (
+      {publicKey && myBets.length > 0 && (
         <section className="card" id="mybets">
           <h2>My bets</h2>
-          <p>Your bets on earlier {series.label} markets. Claim your winnings here, even after the next market has started.</p>
-          {prevBets.map(({ market: prev, position: prevPos }) => {
+          <p>All your bets, newest first. Claim your winnings here, even after the next market has started.</p>
+          {myBets.map(({ row, market: prev, position: prevPos }) => {
             const prevStake = Number(prevPos.amountYes + prevPos.amountNo) / 1000000;
             const prevOdds = prevPos.lockedOddsMilli > 0 ? prevPos.lockedOddsMilli / 1000 : null;
             const prevWon = prev.status === 1 && prev.winningSide === prevPos.side;
             const prevNoWinner = prev.mode !== MODE_HOUSE && prev.status === 1 &&
               ((prev.winningSide === SIDE_YES && prev.totalYes === 0n) ||
                 (prev.winningSide === SIDE_NO && prev.totalNo === 0n));
-            const prevPayout = prevWon && prevOdds !== null ? payoutFor(prevStake, prevOdds) : null;
+            const prevPayout = row.payout_usdc !== null
+              ? row.payout_usdc
+              : prevWon && prevOdds !== null ? payoutFor(prevStake, prevOdds) : null;
             const prevCanSettle = prev.status === 0 && nowSecs >= Number(prev.closeTs) &&
               nowSecs <= Number(prev.closeTs) + RESOLVE_WINDOW;
             const prevCanClaim = prev.status === 1 && !prevPos.claimed;
@@ -689,7 +916,7 @@ export default function App() {
                   <p>Result: waiting to settle.</p>
                 )}
                 <button className="btn" disabled={!publicKey || !!busy || !prevCanSettle} onClick={() => resolveMarket(prev)}>Settle</button>{' '}
-                <button className="btn green" disabled={!publicKey || !!busy || !prevCanClaim} onClick={() => run('Claim', async () => { return new Transaction().add(await claimIx(publicKey!, prev.address, prev.mode)); })}>{prevNoWinner ? 'Claim refund' : 'Claim winnings'}</button>
+                <button className="btn green" disabled={!publicKey || !!busy || !prevCanClaim} onClick={() => run('Claim', async () => { return new Transaction().add(await claimIx(publicKey!, prev.address, prev.mode)); }, prev)}>{prevNoWinner ? 'Claim refund' : 'Claim winnings'}</button>
               </div>
             );
           })}

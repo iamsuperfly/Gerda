@@ -50,6 +50,7 @@ const USDC_MINT = new PublicKey('4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU');
 const PYTH_FEED_ACCOUNT = new PublicKey('7UVimffxr9ow1uXYxsr4LHAcV58mLzhmwaeKvJ1pjLiE');
 const PYTH_FEED_ID_HEX = 'ef0d8b6fda2ceba41da15d4095d1da392a0d2f8ed0c6c7bc0f4cfac8c280b56d';
 const SETTLE_WINDOW_SECS = 600;
+const SITE_URL = process.env.GERDA_SITE_URL || 'https://gerda-gold.vercel.app';
 
 const SERIES = [
   { label: '30m', seconds: 1800, baseId: 1000000, mode: 0 },
@@ -223,6 +224,37 @@ async function waitForFreshPythPrice(connection, closeTs) {
   return false;
 }
 
+async function refreshSupabaseBets(keeper, marketAddress) {
+  // After the keeper settles a market, tell the server to read
+  // the market from the chain and update the saved bets. The
+  // keeper signs the same short message a wallet signs, with its
+  // own key, and the server checks the signature. The result
+  // comes from the chain, never from the keeper, so a bad call
+  // cannot lie about who won. This never touches Supabase
+  // directly, and no Supabase key is in this file. Best effort:
+  // a failed refresh is logged, it never fails the keeper pass.
+  try {
+    const timeSecs = Math.floor(Date.now() / 1000);
+    const message = `Gerda sign in\nWallet: ${keeper.publicKey.toBase58()}\nTime: ${timeSecs}`;
+    const signature = keeper.sign(new TextEncoder().encode(message));
+    const res = await fetch(`${SITE_URL}/api/bets`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        action: 'refresh',
+        wallet: keeper.publicKey.toBase58(),
+        message,
+        signature: Buffer.from(signature).toString('base64'),
+        market_address: marketAddress.toBase58(),
+      }),
+    });
+    const data = await res.json().catch(() => null);
+    log({ action: 'supabase refresh', market: marketAddress.toBase58(), status: res.status, result: data });
+  } catch (e) {
+    log({ action: 'supabase refresh failed', market: marketAddress.toBase58(), error: String(e && e.message ? e.message : e) });
+  }
+}
+
 async function main() {
   const dryRun = process.argv.includes('--dry-run');
   const now = Math.floor(Date.now() / 1000);
@@ -298,6 +330,7 @@ async function main() {
       const tx = new Transaction().add(resolveIx(keeper.publicKey, prevMarket));
       const sig = await sendAndConfirmHttps(connection, tx, [keeper], 'Resolve');
       log({ series: series.label, id: prevId, action: 'resolved', signature: sig });
+      await refreshSupabaseBets(keeper, prevMarket);
     } catch (e) {
       log({ series: series.label, id: prevId, action: 'resolve failed', error: String(e && e.message ? e.message : e) });
     }
