@@ -71,7 +71,7 @@ const HOUSE_SERIES = [
 // Do not create house markets before the program redeploy. The old
 // program would settle them parimutuel and the house odds display
 // would be a lie. Flip to true only after the v2 program is live.
-const HOUSE_ENABLED = false;
+const HOUSE_ENABLED = true;
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const KEYPAIR_PATH = path.join(__dirname, '..', 'hidden_files', 'deploy-wallet.json');

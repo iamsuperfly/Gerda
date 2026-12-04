@@ -542,7 +542,7 @@ export default function App() {
             </div>
           )}
           {isHouse && (
-            <p>Losing stakes stay in the house pool and fund future payouts. Max bet {HOUSE_MAX_BET_USDC} USDC, {HOUSE_MAX_BET_LAST_MIN_USDC} USDC in the last {HOUSE_LAST_MIN_SECS} seconds before close. A {HOUSE_MAX_BET_USDC} USDC bet at 50.00x pays 500 USDC gross, so the {HOUSE_MAX_NET_LIABILITY_USDC} USDC liability cap per market is what limits big payouts, not the odds cap. The house pool target is {HOUSE_POOL_TARGET_USDC} USDC.</p>
+            <p>Losing stakes stay in the house pool and fund future payouts. Max bet {HOUSE_MAX_BET_USDC} USDC, {HOUSE_MAX_BET_LAST_MIN_USDC} USDC in the last {HOUSE_LAST_MIN_SECS} seconds before close. A {HOUSE_MAX_BET_USDC} USDC bet at 50.00x pays 250 USDC gross, so the {HOUSE_MAX_NET_LIABILITY_USDC} USDC liability cap per market is what limits big payouts, not the odds cap. The house pool target is {HOUSE_POOL_TARGET_USDC} USDC.</p>
           )}
           <label>Amount (USDC)</label>
           <input value={betAmount} onChange={(e) => setBetAmount(e.target.value)} />

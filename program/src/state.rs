@@ -93,10 +93,10 @@ pub const STATUS_CANCELLED: u8 = 2;
 pub const MODE_PARIMUTUEL: u8 = 0;
 pub const MODE_HOUSE: u8 = 1;
 
-/// House odds limits, revised 4 Dec 2026 for max bet 10 USDC.
-/// Pool 100 USDC. A 10 USDC bet at 50.00x pays 500 USDC gross, so
+/// House odds limits, revised 4 Dec 2026 for max bet 5 USDC.
+/// Pool 100 USDC. A 5 USDC bet at 50.00x pays 250 USDC gross, so
 /// the liability cap, not the odds cap, is what binds.
-pub const HOUSE_MAX_BET_BASE: u64 = 10_000_000; // 10 USDC
+pub const HOUSE_MAX_BET_BASE: u64 = 5_000_000; // 5 USDC
 pub const HOUSE_MAX_BET_LAST_MIN_BASE: u64 = 1_000_000; // 1 USDC, last 60s
 pub const HOUSE_LAST_MIN_SECS: i64 = 60;
 pub const HOUSE_MAX_NET_LIABILITY_BASE: u64 = 20_000_000; // 20 USDC per market

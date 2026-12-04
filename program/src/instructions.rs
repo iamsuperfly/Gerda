@@ -413,8 +413,8 @@ fn place_bet(
         )?;
         locked_odds_milli = odds;
         // Liability cap: worst case net loss if this side wins must
-        // stay under 20 USDC. With max bet 10 USDC, a 10 USDC bet at
-        // 50.00x pays 500 USDC gross, so this cap, not the odds cap,
+        // stay under 20 USDC. With max bet 5 USDC, a 5 USDC bet at
+        // 50.00x pays 250 USDC gross, so this cap, not the odds cap,
         // is what binds, and high odds bets are rejected unless the
         // stake is small enough to fit the cap.
         if market.net_loss_if_wins(side, amount, odds) > HOUSE_MAX_NET_LIABILITY_BASE {

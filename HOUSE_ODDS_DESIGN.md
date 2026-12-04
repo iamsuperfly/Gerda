@@ -1,7 +1,7 @@
 # Gerda house odds, v2 design
 
 Status: built, 4 Dec 2026, program implemented and tested, NOT deployed,
-NOT pushed, no funds moved. Max bet is now 10 USDC, revised 4 Dec 2026
+NOT pushed, no funds moved. Max bet is now 5 USDC, revised 4 Dec 2026, down from 10 USDC at Superfly's say so
 at Superfly's say so, because we are on devnet and the liquidity pool
 is small. Settlement on the live site today is still parimutuel,
 winners split the pot, until the program is redeployed and the keeper
@@ -239,8 +239,8 @@ one, and the doc must not claim otherwise.
 - Min odds 1.01, max odds 50.00, both hard caps in the program, not
   just the frontend. A bettor can never be offered less than 1.01 or
   more than 50.00.
-- Max bet, 10 USDC, see section 4. A 50.00 winner on a 10 USDC
-  bet pays 500 USDC gross, which is why the liability cap below matters
+- Max bet, 5 USDC, see section 4. A 50.00 winner on a 5 USDC
+  bet pays 250 USDC gross, which is why the liability cap below matters
   more than the odds cap.
 - Odds are computed at bet time and locked into the position. Later
   odds moves do not change a bet already placed. That is the whole
@@ -316,8 +316,8 @@ losing stakes stay in the HousePool. They are not sent anywhere,
 not burned, not paid to the creator, not paid to the deploy wallet.
 They sit in the pool and fund future winner payouts and house profit.
 
-- You bet 10 USDC on Yes, Yes loses: your 10 USDC stays in the pool.
-  The No winners are paid out of the pool, your 10 is part of what
+- You bet 5 USDC on Yes, Yes loses: your 5 USDC stays in the pool.
+  The No winners are paid out of the pool, your 5 is part of what
   pays them. Whatever is left after the winners are paid is house
   profit, still in the pool, and it funds the next market.
 - Nobody bet the winning side and that side wins: the house pays
@@ -329,7 +329,7 @@ They sit in the pool and fund future winner payouts and house profit.
 - Market cancelled: full stake refund from the pool, losers and
   winners alike, nobody loses on a cancelled market.
 
-## 4. Risk limits, revised 4 Dec 2026, max bet 10 USDC
+## 4. Risk limits, revised 4 Dec 2026, max bet 5 USDC
 
 These numbers are proposed, not set. Superfly must approve them
 before the program is written, because they are the difference
@@ -338,11 +338,11 @@ between a fun demo and a drained pool.
 | Limit | Proposed value | Why |
 |---|---|---|
 | House pool, initial | 100 USDC | 5 faucet claims of 20 USDC |
-| Max bet, per bet | 10 USDC | Revised 4 Dec 2026, devnet, pool is small. A 10 USDC bet at 50.00x pays 500 USDC gross, so the liability cap below is what actually binds |
+| Max bet, per bet | 5 USDC | Revised 4 Dec 2026, devnet, pool is small, down from 10 USDC at Superfly's say so. A 5 USDC bet at 50.00x pays 250 USDC gross, so the liability cap below is what actually binds |
 | Max liability, per market, worst case net loss | 20 USDC | One bad market costs at most 20 percent of the pool. Unchanged, even though max bet doubled, because the cap is on net loss, not on stake |
 | Max total stakes, per market | 100 USDC | Raised from 50, to match the 100 USDC pool. Stops a market growing past the liability cap |
 | Max open markets | 4, one per series | 4 x 20 USDC worst case = 80 USDC, still under the 100 USDC pool |
-| Max odds | 50.00 | A 10 USDC bet at 50.00 pays 500 USDC gross, so the liability cap, not the odds cap, is what actually binds |
+| Max odds | 50.00 | A 5 USDC bet at 50.00 pays 250 USDC gross, so the liability cap, not the odds cap, is what actually binds |
 | Min odds | 1.01 | No book offers less |
 | Overround | 5 percent | Target, effective overround is lower when floored or capped |
 | Bets in the last 60 seconds | Allowed, max bet 1 USDC | Odds are extreme late, so shrink the stake, do not ban the bet. A 1 USDC bet at 50.00x still pays 50 USDC gross, so the liability cap still binds and will reject it unless the market already has enough stakes on the other side to cover it |
@@ -357,9 +357,9 @@ side, which reduces the worst case loss, is always allowed, up to
 the max bet.
 
 Attack to design against: a bettor who knows the close price early,
-or a whale who bets 10 USDC at 50.00 on the nearly dead side in the
-last minute. If that side wins, the house pays 500 USDC gross on
-10 USDC staked. The liability cap stops this, because that single
+or a whale who bets 5 USDC at 50.00 on the nearly dead side in the
+last minute. If that side wins, the house pays 250 USDC gross on
+5 USDC staked. The liability cap stops this, because that single
 bet already creates a worst case loss far over 20 USDC, so the
 program rejects it, or accepts it only for a tiny stake. Worked out:
 a bet at 50.00x fits the 20 USDC net loss cap only if the stake is
@@ -368,16 +368,18 @@ net about 19.60 after the stake. In practice the cap means juicy
 50.00 odds are mostly display only, unless the pool is large. That
 is honest, and it must be said on the site: high odds, small max stake.
 
-Revised liability maths, max bet 10 USDC, pool 100 USDC:
-- One bet, empty pot, Yes at 2.81x, 10 USDC: gross payout 28.10,
-  net loss if Yes wins 28.10 - 10 = 18.10 USDC, under the 20 cap, allowed.
-- One bet, empty pot, Yes at 3.00x, 10 USDC: gross 30.00, net 20.00,
+Revised liability maths, max bet 5 USDC, pool 100 USDC:
+- One bet, empty pot, Yes at 2.81x, 5 USDC: gross payout 14.05,
+  net loss if Yes wins 14.05 - 5 = 9.05 USDC, under the 20 cap, allowed.
+- One bet, empty pot, Yes at 3.00x, 5 USDC: gross 15.00, net 10.00,
+  under the cap, allowed.
+- One bet, empty pot, Yes at 5.00x, 5 USDC: gross 25.00, net 20.00,
   exactly at the cap, allowed.
-- One bet, empty pot, Yes at 3.10x, 10 USDC: gross 31.00, net 21.00,
-  over the cap, rejected. The bettor must stake less, about 9.40 USDC
-  or less at 3.10x, to fit.
-- One bet, empty pot, Yes at 50.00x, 10 USDC: gross 500.00, net
-  490.00, rejected. At 50.00x the biggest stake that fits is about
+- One bet, empty pot, Yes at 5.10x, 5 USDC: gross 25.50, net 20.50,
+  over the cap, rejected. The bettor must stake less, about 4.90 USDC
+  or less at 5.10x, to fit.
+- One bet, empty pot, Yes at 50.00x, 5 USDC: gross 250.00, net
+  245.00, rejected. At 50.00x the biggest stake that fits is about
   0.40 USDC.
 - Four open markets, each at the 20 USDC worst case, total worst
   case 80 USDC, still under the 100 USDC pool, so the house can pay
@@ -467,14 +469,14 @@ cashout = stake x locked_odds / current_odds x 0.95
 capped at stake x locked_odds, floor 0
 ```
 
-Worked examples, 10 USDC bet at 2.81x locked:
+Worked examples, 5 USDC bet at 2.81x locked:
 - Price moves your way, current Yes odds 1.44x: cash out
-  10 x 2.81 / 1.44 x 0.95 = 18.54 USDC. You lock in a profit
+  5 x 2.81 / 1.44 x 0.95 = 9.27 USDC. You lock in a profit
   before close, the house keeps the rest of the upside.
 - Price moves against you, current Yes odds 5.00x: cash out
-  10 x 2.81 / 5.00 x 0.95 = 5.34 USDC. You cut your loss, you get
-  back about half your stake instead of risking all 10.
-- Current odds equal locked odds: cash out 10 x 0.95 = 9.50 USDC,
+  5 x 2.81 / 5.00 x 0.95 = 2.67 USDC. You cut your loss, you get
+  back about half your stake instead of risking all 5.
+- Current odds equal locked odds: cash out 5 x 0.95 = 4.75 USDC,
   the 5 percent cut is the price of exiting early.
 
 Cash out marks the position claimed, so it cannot be claimed again
@@ -670,7 +672,7 @@ bettors will see one odd and be charged another.
    20 USDC to 2L2rThbRv4vBgWQfMhTVoq5BgeEUjbC9gwdQ7BN49hDb.
    Superfly must approve the amount and do, or approve, the faucet
    claims. No funds have been moved.
-2. Limits in section 4, max bet 10 USDC, max liability 20 USDC per
+2. Limits in section 4, max bet 5 USDC, max liability 20 USDC per
    market, max stakes 100 USDC per market, last minute max bet
    1 USDC. Revised 4 Dec 2026 at Superfly's say so.
 3. Volatility constant, sigma_hour 0.015, and flow weight 0.15.

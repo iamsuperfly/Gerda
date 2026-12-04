@@ -70,10 +70,10 @@ export const POSITION_LEN_V1 = 90;
 export const SETTLEMENT_WINDOW_SECS = 600;
 export const GRACE_PERIOD_SECS = 7 * 24 * 60 * 60;
 
-// House odds limits, revised 4 Dec 2026 for max bet 10 USDC.
-// Pool 100 USDC. A 10 USDC bet at 50.00x pays 500 USDC gross, so
+// House odds limits, revised 4 Dec 2026 for max bet 5 USDC.
+// Pool 100 USDC. A 5 USDC bet at 50.00x pays 250 USDC gross, so
 // the liability cap, not the odds cap, is what binds.
-export const HOUSE_MAX_BET_USDC = 10;
+export const HOUSE_MAX_BET_USDC = 5;
 export const HOUSE_MAX_BET_LAST_MIN_USDC = 1;
 export const HOUSE_LAST_MIN_SECS = 60;
 export const HOUSE_MAX_NET_LIABILITY_USDC = 20;
