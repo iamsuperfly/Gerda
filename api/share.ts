@@ -274,6 +274,37 @@ function decodePosition(dataB64: string): any {
   };
 }
 
+// MultiBet account layout, 290 bytes. Owner at 8, stake at 40,
+// combined odds x 1000 at 48, capped payout at 52, leg count at
+// 60, status at 61, legs from 62, 38 bytes each: market 32, side
+// 1, locked odds x 1000 4, result 1.
+function decodeMultiBet(dataB64: string): any {
+  const bytes = base64Decode(dataB64);
+  if (bytes.length < 290) throw new Error('Bad multi bet account');
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const u64 = (off: number): bigint => view.getBigUint64(off, true);
+  const legCount = bytes[60];
+  const legs: any[] = [];
+  for (let i = 0; i < legCount; i += 1) {
+    const off = 62 + i * 38;
+    legs.push({
+      market: bytes.slice(off, off + 32),
+      side: bytes[off + 32],
+      lockedOddsMilli: view.getUint32(off + 33, true),
+      result: bytes[off + 37],
+    });
+  }
+  return {
+    owner: bytes.slice(8, 40),
+    stake: u64(40),
+    combinedOddsMilli: view.getUint32(48, true),
+    cappedPayout: u64(52),
+    legCount,
+    status: bytes[61],
+    legs,
+  };
+}
+
 function bytesToBase58(bytes: Uint8Array): string {
   let n = 0n;
   for (const b of bytes) n = (n << 8n) + BigInt(b);
@@ -323,6 +354,14 @@ function publicShare(row: any): any {
     expires_at: row.expires_at,
     copied_count: row.copied_count,
     link: shareLink(row.code),
+    // Multi bet share: one code for a whole slip. The single bet
+    // columns above hold the first leg as a summary, the full
+    // slip is in legs, and multi_address is the on chain slip.
+    is_multi: row.is_multi === true,
+    multi_address: row.multi_address ?? null,
+    combined_odds_milli: row.combined_odds_milli ?? null,
+    capped_payout_usdc: row.capped_payout_usdc ?? null,
+    legs: Array.isArray(row.legs) ? row.legs : null,
   };
 }
 
@@ -379,7 +418,108 @@ async function checkBetOnChain(
   return lockedOddsMilli;
 }
 
-async function createShare(wallet: string, bet: any, txSignature: unknown, positionAddress: unknown): Promise<any> {
+async function createShare(wallet: string, bet: any, txSignature: unknown, positionAddress: unknown, betKind?: unknown): Promise<any> {
+  // Multi bet share: one code for a whole slip. The slip must
+  // have landed on chain, checked through Helius, same as a
+  // single bet. One code per wallet and slip, making one twice
+  // returns the first code. The code expires when the last leg
+  // closes. The single bet columns hold the first leg as a
+  // summary, the full slip is in legs, the multi account is in
+  // multi_address. No referral recording here: a share code only
+  // copies a bet, referred_by is given at sign-up, and there is
+  // no incentive on either code for now.
+  if (betKind === 'multi') {
+    if (!bet || typeof bet !== 'object') throw new Error('Missing bet');
+    const multiAddress = bet.multi_address;
+    const stake = Number(bet.stake_usdc);
+    const legs = Array.isArray(bet.legs) ? bet.legs : [];
+    if (typeof multiAddress !== 'string' || !multiAddress) throw new Error('Missing multi bet');
+    if (!Number.isFinite(stake) || stake <= 0) throw new Error('Bad bet');
+    if (legs.length < 2 || legs.length > 6) throw new Error('Bad bet');
+    for (const leg of legs) {
+      if (typeof leg.market_address !== 'string' || !leg.market_address) throw new Error('Bad bet');
+      if (Number(leg.side) !== 1 && Number(leg.side) !== 2) throw new Error('Bad bet');
+      if (!Number.isFinite(Number(leg.threshold_usd)) || !Number.isFinite(Number(leg.close_ts))) {
+        throw new Error('Bad bet');
+      }
+    }
+    const seen = new Set(legs.map((l: any) => l.market_address));
+    if (seen.size !== legs.length) throw new Error('Bad bet');
+    // Chain truth first: the slip must have landed on chain.
+    let lockedByMarket: Record<string, number> = {};
+    let combinedOddsMilli: number | null = null;
+    let cappedPayoutUsdc: number | null = null;
+    if (typeof txSignature === 'string' && txSignature) {
+      const tx = await helius('getTransaction', [txSignature, { encoding: 'jsonParsed', maxSupportedTransactionVersion: 0 }]);
+      if (!tx || tx.meta?.err) throw new Error('Bet transaction did not land');
+      const keys: string[] = (tx.transaction?.message?.accountKeys ?? []).map((k: any) => (typeof k === 'string' ? k : k.pubkey));
+      if (!keys.includes(wallet) || !keys.includes(multiAddress)) {
+        throw new Error('Bet transaction is not for this slip');
+      }
+    } else if (typeof positionAddress !== 'string' || !positionAddress) {
+      throw new Error('Missing transaction or multi bet proof');
+    }
+    const info = await helius('getAccountInfo', [multiAddress, { encoding: 'base64' }]);
+    if (!info?.value?.data?.[0]) throw new Error('Multi bet not found on chain');
+    const multi = decodeMultiBet(info.value.data[0]);
+    if (bytesToBase58(multi.owner) !== wallet) throw new Error('Multi bet is not yours');
+    const onChainStake = Number(multi.stake) / 1000000;
+    if (Math.abs(onChainStake - stake) > 0.000001) throw new Error('Multi bet stake does not match');
+    if (multi.legCount !== legs.length) throw new Error('Multi bet legs do not match');
+    for (let i = 0; i < legs.length; i += 1) {
+      const onChain = multi.legs[i];
+      if (!onChain) throw new Error('Multi bet legs do not match');
+      if (bytesToBase58(onChain.market) !== legs[i].market_address) throw new Error('Multi bet legs do not match');
+      if (onChain.side !== Number(legs[i].side)) throw new Error('Multi bet legs do not match');
+      if (onChain.lockedOddsMilli > 0) lockedByMarket[legs[i].market_address] = onChain.lockedOddsMilli;
+    }
+    combinedOddsMilli = multi.combinedOddsMilli;
+    cappedPayoutUsdc = Number(multi.cappedPayout) / 1000000;
+    const legsWithOdds = legs.map((leg: any) => ({
+      market_address: leg.market_address,
+      market_id: Number(leg.market_id),
+      series: typeof leg.series === 'string' ? leg.series : '',
+      side: Number(leg.side),
+      locked_odds_milli: lockedByMarket[leg.market_address] ?? leg.locked_odds_milli ?? null,
+      threshold_usd: Number(leg.threshold_usd),
+      close_ts: Number(leg.close_ts),
+    }));
+    // Users row first, the share_codes table references it.
+    await sb('users?on_conflict=wallet_address', 'POST', { wallet_address: wallet }, 'resolution=merge-duplicates');
+    const existingMulti = await sb(
+      `share_codes?wallet_address=eq.${encodeURIComponent(wallet)}&multi_address=eq.${encodeURIComponent(multiAddress)}&limit=1`,
+      'GET',
+    );
+    if (Array.isArray(existingMulti) && existingMulti.length > 0) return publicShare(existingMulti[0]);
+    const first = legsWithOdds[0];
+    const lastClose = Math.max(...legsWithOdds.map((l: any) => l.close_ts));
+    for (let attempt = 0; attempt < 5; attempt += 1) {
+      const code = makeCode();
+      if (await findByCode(code)) continue;
+      const row = {
+        code,
+        wallet_address: wallet,
+        market_address: first.market_address,
+        market_id: first.market_id,
+        side: first.side,
+        stake_usdc: stake,
+        locked_odds_milli: first.locked_odds_milli,
+        threshold_usd: first.threshold_usd,
+        close_ts: first.close_ts,
+        expires_at: new Date(lastClose * 1000).toISOString(),
+        copied_count: 0,
+        is_multi: true,
+        multi_address: multiAddress,
+        combined_odds_milli: combinedOddsMilli,
+        capped_payout_usdc: cappedPayoutUsdc,
+        legs: legsWithOdds,
+      };
+      const saved = await sb('share_codes', 'POST', row);
+      const savedRow = Array.isArray(saved) ? saved[0] ?? row : row;
+      return publicShare(savedRow);
+    }
+    throw new Error('Could not make a share code, try again');
+  }
   if (!bet || typeof bet !== 'object') throw new Error('Missing bet');
   const marketAddress = bet.market_address;
   const marketId = Number(bet.market_id);
@@ -398,8 +538,11 @@ async function createShare(wallet: string, bet: any, txSignature: unknown, posit
   // One code per wallet and market: a wallet has one position per
   // market on chain, so one shared bet per wallet and market.
   // Making a code twice returns the first code, it never makes a second.
+  // Only single bet rows count here: a multi share holds its first
+  // leg in market_address as a summary, and it must never be
+  // returned as the code for a single bet on that market.
   const existing = await sb(
-    `share_codes?wallet_address=eq.${encodeURIComponent(wallet)}&market_address=eq.${encodeURIComponent(marketAddress)}&limit=1`,
+    `share_codes?wallet_address=eq.${encodeURIComponent(wallet)}&market_address=eq.${encodeURIComponent(marketAddress)}&is_multi=eq.false&limit=1`,
     'GET',
   );
   if (Array.isArray(existing) && existing.length > 0) return publicShare(existing[0]);
@@ -435,7 +578,11 @@ async function resolveShare(codeRaw: unknown): Promise<any> {
   if (!row) throw new Error('Share code not found');
   const out = publicShare(row);
   const nowSecs = Math.floor(Date.now() / 1000);
-  out.expired = nowSecs >= Number(row.close_ts);
+  // A multi code expires when the last leg closes, which is
+  // what expires_at holds. A single code expires at market close.
+  out.expired = row.is_multi === true && row.expires_at
+    ? nowSecs >= Math.floor(new Date(row.expires_at).getTime() / 1000)
+    : nowSecs >= Number(row.close_ts);
   out.market_status = null;
   out.winning_side = null;
   out.resolved_price_usd = null;
@@ -530,6 +677,7 @@ export default async function handler(req: any, res: any): Promise<void> {
         (body as Record<string, unknown>).bet,
         (body as Record<string, unknown>).tx_signature,
         (body as Record<string, unknown>).position_address,
+        (body as Record<string, unknown>).bet_kind,
       );
       json(res, 200, { share: shared });
       return;

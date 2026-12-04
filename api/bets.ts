@@ -41,6 +41,13 @@
 //            at a time, until none are left, so no row limit: a
 //            market with 2500 bettors updates all 2500, not just
 //            the first 1000.
+//   cashout: { action, wallet, token, bet, cashout_usdc,
+//            tx_signature?, position_address } or the same with a
+//            signature. Records a cash out: the market must still
+//            be open and the position claimed on chain, which is
+//            what the cash out does. Sets the saved bet to
+//            cashed_out with the cash out amount, so a later
+//            refresh never rewrites it as a win or a loss.
 //
 // No new dependencies. Global fetch only, plus the global WebCrypto
 // for ed25519 signature checks. No import of the Helius key or the
@@ -494,6 +501,129 @@ async function syncUserTotals(wallet: string): Promise<void> {
   });
 }
 
+// Record a cash out. A cash out is a house mode bet sold back
+// to the house before the market closes. The program marks the
+// position claimed and pays the cash out value from the pool.
+// The saved row must say so, with the amount, or the profile
+// mis-records it later: when the market resolves, refresh would
+// otherwise write a full win, stake times locked odds, or a loss,
+// even though the bettor already took the smaller cash out.
+// The market must still be open here, and the position must be
+// claimed on chain. A claim also marks the position claimed, but
+// a claim can only happen after the market resolves, so claimed
+// plus open can only be a cash out. The amount, when the caller
+// knows it, must be more than 0 and no more than the most the
+// bet could ever pay, stake times locked odds. When the caller
+// does not know it, for example a bet found by the backfill long
+// after it was cashed out, the amount stays null and only the
+// status is recorded. Idempotent: a row already cashed out is
+// returned as it is.
+async function cashOutBet(
+  wallet: string,
+  bet: any,
+  cashoutUsdc: unknown,
+  txSignature: unknown,
+  positionAddress: unknown,
+): Promise<any> {
+  if (!bet || typeof bet !== 'object') throw new Error('Missing bet');
+  const marketAddress = bet.market_address;
+  const marketId = Number(bet.market_id);
+  const side = Number(bet.side);
+  const mode = Number(bet.mode);
+  const stake = Number(bet.stake_usdc);
+  const threshold = Number(bet.threshold_usd);
+  const closeTs = Number(bet.close_ts);
+  if (typeof marketAddress !== 'string' || !marketAddress) throw new Error('Missing market');
+  if (!Number.isFinite(marketId) || (side !== 1 && side !== 2) || mode !== 1) {
+    throw new Error('Bad bet');
+  }
+  if (!Number.isFinite(stake) || stake <= 0 || !Number.isFinite(threshold) || !Number.isFinite(closeTs)) {
+    throw new Error('Bad bet');
+  }
+  let lockedOddsMilli: number | null = bet.locked_odds_milli === undefined ? null : Number(bet.locked_odds_milli);
+  // Chain truth first: the market must still be open, and the
+  // position must be claimed, which is what the cash out does.
+  const marketInfo = await helius('getAccountInfo', [marketAddress, { encoding: 'base64' }]);
+  if (!marketInfo?.value?.data?.[0]) throw new Error('Market not found on chain');
+  const market = decodeMarket(marketInfo.value.data[0]);
+  if (market.status !== 0) throw new Error('Market is no longer open');
+  if (typeof positionAddress !== 'string' || !positionAddress) {
+    throw new Error('Missing position proof');
+  }
+  const posInfo = await helius('getAccountInfo', [positionAddress, { encoding: 'base64' }]);
+  if (!posInfo?.value?.data?.[0]) throw new Error('Position not found on chain');
+  const pos = decodePosition(posInfo.value.data[0]);
+  if (bytesToBase58(pos.bettor) !== wallet) throw new Error('Position is not yours');
+  if (bytesToBase58(pos.market) !== marketAddress) throw new Error('Position is not for this market');
+  if (!pos.claimed) throw new Error('Position was not cashed out');
+  if (pos.side !== side) throw new Error('Position side does not match');
+  const onChainStake = Number(pos.amountYes + pos.amountNo) / 1000000;
+  if (Math.abs(onChainStake - stake) > 0.000001) throw new Error('Position stake does not match');
+  if (pos.lockedOddsMilli > 0) lockedOddsMilli = pos.lockedOddsMilli;
+  if (typeof txSignature === 'string' && txSignature) {
+    const tx = await helius('getTransaction', [txSignature, { encoding: 'jsonParsed', maxSupportedTransactionVersion: 0 }]);
+    if (!tx || tx.meta?.err) throw new Error('Cash out transaction did not land');
+    const keys: string[] = (tx.transaction?.message?.accountKeys ?? []).map((k: any) => (typeof k === 'string' ? k : k.pubkey));
+    if (!keys.includes(wallet) || !keys.includes(marketAddress)) {
+      throw new Error('Cash out transaction is not for this market');
+    }
+  }
+  let amount: number | null = null;
+  if (cashoutUsdc !== null && cashoutUsdc !== undefined) {
+    amount = Number(cashoutUsdc);
+    if (!Number.isFinite(amount) || amount <= 0) throw new Error('Bad cash out amount');
+    const maxPay = lockedOddsMilli ? (stake * lockedOddsMilli) / 1000 : stake;
+    if (amount > maxPay + 0.000001) throw new Error('Cash out amount is more than the bet could pay');
+  }
+  await sb('users?on_conflict=wallet_address', 'POST', { wallet_address: wallet }, 'resolution=merge-duplicates');
+  const existing = await sb(
+    `bets?wallet_address=eq.${encodeURIComponent(wallet)}&market_address=eq.${encodeURIComponent(marketAddress)}&limit=1`,
+    'GET',
+  );
+  const patch: Record<string, unknown> = {
+    status: 'cashed_out',
+    payout_usdc: amount,
+    cashout_usdc: amount,
+    claimed: true,
+  };
+  if (Array.isArray(existing) && existing.length > 0) {
+    const row = existing[0];
+    if (row.status === 'cashed_out') return row;
+    const updated = await sb(`bets?id=eq.${row.id}`, 'PATCH', patch);
+    const savedBet = Array.isArray(updated) ? updated[0] ?? row : row;
+    try {
+      await syncUserTotals(wallet);
+    } catch {
+      // Best effort, the profile read counts the same totals again.
+    }
+    return savedBet;
+  }
+  const row = {
+    wallet_address: wallet,
+    market_address: marketAddress,
+    market_id: marketId,
+    series: typeof bet.series === 'string' ? bet.series : '',
+    mode,
+    side,
+    stake_usdc: stake,
+    locked_odds_milli: lockedOddsMilli,
+    threshold_usd: threshold,
+    close_ts: closeTs,
+    status: 'cashed_out',
+    payout_usdc: amount,
+    cashout_usdc: amount,
+    claimed: true,
+  };
+  const saved = await sb('bets?on_conflict=wallet_address,market_address', 'POST', row, 'resolution=merge-duplicates');
+  const savedBet = Array.isArray(saved) ? saved[0] ?? row : row;
+  try {
+    await syncUserTotals(wallet);
+  } catch {
+    // Best effort, the profile read counts the same totals again.
+  }
+  return savedBet;
+}
+
 async function refreshMarket(wallet: string, marketAddress: string, positionAddress: unknown): Promise<any> {
   if (typeof marketAddress !== 'string' || !marketAddress) throw new Error('Missing market');
   const info = await helius('getAccountInfo', [marketAddress, { encoding: 'base64' }]);
@@ -516,6 +646,16 @@ async function refreshMarket(wallet: string, marketAddress: string, positionAddr
   }
   if (market.status !== 1) return { market_address: marketAddress, status: 'open' };
   // Resolved: the result comes from the chain, not the caller.
+  // Claimed is only set here when the caller passes their own
+  // position address, which the bettor does after a claim. The
+  // keeper never sends one, it settles markets for everyone, so
+  // a keeper refresh leaves a claimed win as won. That is the
+  // choice, not a bug: won is the final saved status for a
+  // keeper refresh, the totals count won and claimed the same,
+  // and the page reads claimed live from the chain position
+  // anyway, so My bets still shows Claimed. Reading every
+  // bettor's position account server side would need the
+  // program PDA derivation, which this file does not have.
   const rows = await fetchAllBetsForMarket(marketAddress);
   let claimedForCaller: boolean | null = null;
   if (typeof positionAddress === 'string' && positionAddress) {
@@ -528,6 +668,10 @@ async function refreshMarket(wallet: string, marketAddress: string, positionAddr
     }
   }
   for (const row of rows ?? []) {
+    // A cashed out bet is never overwritten. Its payout is the
+    // cash out amount, not a full win or a loss, and the market
+    // resolving later must not change it.
+    if (row.status === 'cashed_out') continue;
     const result = payoutForBet(row, market);
     const patch: Record<string, unknown> = { status: result.status, payout_usdc: result.payoutUsdc };
     if (result.status === 'won' && row.wallet_address === wallet && claimedForCaller === true) {
@@ -572,7 +716,7 @@ export default async function handler(req: any, res: any): Promise<void> {
     return;
   }
   const { action } = body as Record<string, unknown>;
-  if (typeof action !== 'string' || !['list', 'record', 'refresh'].includes(action)) {
+  if (typeof action !== 'string' || !['list', 'record', 'refresh', 'cashout'].includes(action)) {
     json(res, 400, { error: 'Unknown action' });
     return;
   }
@@ -587,6 +731,17 @@ export default async function handler(req: any, res: any): Promise<void> {
       const saved = await recordBet(
         authedWallet,
         (body as Record<string, unknown>).bet,
+        (body as Record<string, unknown>).tx_signature,
+        (body as Record<string, unknown>).position_address,
+      );
+      json(res, 200, { bet: saved });
+      return;
+    }
+    if (action === 'cashout') {
+      const saved = await cashOutBet(
+        authedWallet,
+        (body as Record<string, unknown>).bet,
+        (body as Record<string, unknown>).cashout_usdc,
         (body as Record<string, unknown>).tx_signature,
         (body as Record<string, unknown>).position_address,
       );

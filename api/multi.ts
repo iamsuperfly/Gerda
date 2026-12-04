@@ -1,0 +1,814 @@
+// Vercel serverless function for Gerda multi bets, backed by Supabase.
+// One row per slip in multi_bets, one row per leg in multi_legs.
+// The browser never talks to Supabase directly. It calls /api/multi
+// on the same site, and this function talks to Supabase with the
+// service role key, server side only, using the Vercel env vars
+// SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY (no VITE_ prefix, so
+// they never land in the browser bundle). The keys are never
+// returned, never logged, and never appear in any response.
+//
+// Row Level Security is closed by default: multi_bets and
+// multi_legs have no policies at all, so only this function, with
+// the service role key, can read or write them. A caller proves
+// they own a wallet by sending a session token, issued at
+// sign-in and valid 30 days, or by signing a short message with
+// it, and this function checks the token or the ed25519
+// signature server side before returning or saving anything for
+// that wallet. A caller can only ever see or save their own slips.
+//
+// Actions, all POST with a JSON body:
+//   list:    { action, wallet, token } or { action, wallet,
+//            message, signature } returns every multi bet for
+//            that wallet, newest first, no row limit, each with
+//            its legs. Supabase reads 1000 rows at a time, so
+//            this pages through, 1000 at a time, until no more.
+//   record:  { action, wallet, token, bet, tx_signature } or
+//            { action, wallet, message, signature, bet, ... }.
+//            Saves one slip after it lands on chain. The server
+//            checks the multi account on chain first, through
+//            the Helius RPC, so a slip that never landed cannot
+//            be saved. A slip already saved is not overwritten
+//            once it has a result.
+//   refresh: { action, wallet, token, multi_address } or the
+//            same with a signature. Reads the multi account and
+//            every leg market from the chain and updates the
+//            saved slip to open, won, lost, claimed, refunded or
+//            cashed out, with the payout and each leg result.
+//            The result comes from the chain, never from the
+//            caller. A slip is only claimable when every leg has
+//            won, and only the program pays, this only records it.
+//   cashout: { action, wallet, token, bet, cashout_usdc,
+//            tx_signature?, position_address } or the same with
+//            a signature. Records a cash out: the multi account
+//            must be cashed out on chain. Sets the saved slip to
+//            cashed_out with the cash out amount, so a later
+//            refresh never rewrites it as a win or a loss.
+//
+// No referral recording here and no referral payout: referred_by
+// is a per-user code given at sign-up, in the user registration
+// step, not from a bet or a share, and there is no incentive on
+// it for now.
+//
+// No new dependencies. Global fetch only, plus the global WebCrypto
+// for ed25519 signature checks. No import of the Helius key or the
+// Supabase keys anywhere in the browser, and no key value is ever
+// written to a log or a response.
+const SUPABASE_URL = process.env.SUPABASE_URL;
+const SERVICE_KEY = process.env.SUPABASE_SERVICE_ROLE_KEY;
+const HELIUS_KEY = process.env.HELIUS_API_KEY;
+const HELIUS_RPC = 'https://devnet.helius-rpc.com/?api-key=';
+
+const PAGE_SIZE = 1000;
+const AUTH_WINDOW_SECS = 600;
+
+function json(res: any, status: number, body: unknown): void {
+  res.setHeader('content-type', 'application/json');
+  res.status(status).json(body);
+}
+
+// Base58 decode, no dependency. Solana addresses are base58.
+const B58_ALPHABET = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz';
+function base58Decode(s: string): Uint8Array {
+  const bytes: number[] = [0];
+  for (const ch of s) {
+    const v = B58_ALPHABET.indexOf(ch);
+    if (v < 0) throw new Error('bad address');
+    let carry = v;
+    for (let i = 0; i < bytes.length; i++) {
+      carry += bytes[i] * 58;
+      bytes[i] = carry & 0xff;
+      carry >>= 8;
+    }
+    while (carry > 0) {
+      bytes.push(carry & 0xff);
+      carry >>= 8;
+    }
+  }
+  let leading = 0;
+  for (const ch of s) {
+    if (ch !== '1') break;
+    leading += 1;
+  }
+  const out = new Uint8Array(leading + bytes.length);
+  for (let i = 0; i < bytes.length; i++) out[leading + i] = bytes[bytes.length - 1 - i];
+  return out;
+}
+
+function base64Decode(s: string): Uint8Array {
+  return Uint8Array.from(Buffer.from(s, 'base64'));
+}
+
+// The message a wallet signs. The server rebuilds it from the
+// wallet and the time, so a signature for one wallet or one time
+// cannot be replayed for another.
+export function authMessage(wallet: string, timeSecs: number): string {
+  return `Gerda sign in\nWallet: ${wallet}\nTime: ${timeSecs}`;
+}
+
+async function verifyAuth(
+  wallet: unknown,
+  message: unknown,
+  signature: unknown,
+): Promise<string> {
+  if (typeof wallet !== 'string' || typeof message !== 'string' || typeof signature !== 'string') {
+    throw new Error('Missing wallet, message or signature');
+  }
+  const pubBytes = base58Decode(wallet);
+  if (pubBytes.length !== 32) throw new Error('Bad wallet address');
+  const parts = message.split('\n');
+  if (parts.length !== 3 || parts[0] !== 'Gerda sign in' || parts[1] !== `Wallet: ${wallet}`) {
+    throw new Error('Bad sign in message');
+  }
+  const timeSecs = Number(parts[2].replace('Time: ', ''));
+  if (!Number.isFinite(timeSecs)) throw new Error('Bad sign in time');
+  const nowSecs = Math.floor(Date.now() / 1000);
+  if (Math.abs(nowSecs - timeSecs) > AUTH_WINDOW_SECS) throw new Error('Sign in expired');
+  if (message !== authMessage(wallet, timeSecs)) throw new Error('Bad sign in message');
+  const sigBytes = base64Decode(signature);
+  if (sigBytes.length !== 64) throw new Error('Bad signature');
+  const key = await crypto.subtle.importKey('raw', pubBytes, { name: 'Ed25519' }, false, ['verify']);
+  const ok = await crypto.subtle.verify(
+    'Ed25519',
+    key,
+    sigBytes,
+    new TextEncoder().encode(message),
+  );
+  if (!ok) throw new Error('Signature does not match this wallet');
+  return wallet;
+}
+
+// Long session: a token, not the signature.
+// The signed message is only the proof at sign-in, and the
+// server only accepts it for 10 minutes. After that check, the
+// server issues a session token, random, 30 days, revocable.
+// The token itself is never stored: only its SHA-256 hash is
+// stored in the sessions table, so a stolen database row cannot
+// be used as a token. The token is tied to one wallet, it is
+// checked on every call, and signing out revokes it. After 30
+// days the token expires and the wallet signs once again for a
+// new one. No 9 minute re-sign, no per tab re-sign.
+const SESSION_DAYS = 30;
+const SESSION_SECS = SESSION_DAYS * 24 * 60 * 60;
+
+async function tokenHash(token: string): Promise<string> {
+  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(token));
+  return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+async function verifyToken(
+  wallet: unknown,
+  token: unknown,
+): Promise<{ wallet: string; expires_at: string }> {
+  if (typeof wallet !== 'string' || typeof token !== 'string' || token.length < 32) {
+    throw new Error('Session expired, sign in again');
+  }
+  const hash = await tokenHash(token);
+  const rows = await sb(
+    `sessions?token_hash=eq.${encodeURIComponent(hash)}&wallet_address=eq.${encodeURIComponent(wallet)}&limit=1`,
+    'GET',
+  );
+  const row = Array.isArray(rows) ? rows[0] : null;
+  if (!row || row.revoked_at) throw new Error('Session expired, sign in again');
+  if (new Date(row.expires_at).getTime() <= Date.now()) throw new Error('Session expired, sign in again');
+  await sb(`sessions?token_hash=eq.${encodeURIComponent(hash)}`, 'PATCH', {
+    last_used_at: new Date().toISOString(),
+  });
+  return { wallet, expires_at: row.expires_at };
+}
+
+// Accept a session token first, a fresh signature second. The
+// token is what the browser sends after sign-in, the signature
+// is what the keeper sends, and what an old client still sends.
+// Either one proves the wallet, and either one only ever gives
+// that wallet's own rows.
+async function authenticate(
+  body: Record<string, unknown>,
+): Promise<{ wallet: string; session: { token: string; expires_at: string } | null }> {
+  if (typeof body.token === 'string' && body.token) {
+    const checked = await verifyToken(body.wallet, body.token);
+    return { wallet: checked.wallet, session: { token: body.token, expires_at: checked.expires_at } };
+  }
+  const wallet = await verifyAuth(body.wallet, body.message, body.signature);
+  return { wallet, session: null };
+}
+
+// function calls it, the browser never does.
+async function sb(path: string, method: string, body?: unknown, prefer?: string): Promise<any> {
+  if (!SUPABASE_URL || !SERVICE_KEY) throw new Error('Supabase not configured');
+  const headers: Record<string, string> = {
+    apikey: SERVICE_KEY,
+    Authorization: `Bearer ${SERVICE_KEY}`,
+    'content-type': 'application/json',
+  };
+  if (prefer) headers.Prefer = prefer;
+  const res = await fetch(`${SUPABASE_URL}/rest/v1/${path}`, {
+    method,
+    headers,
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  const text = await res.text();
+  if (!res.ok) {
+    let detail = '';
+    try {
+      const parsed = JSON.parse(text);
+      const code = typeof parsed.code === 'string' ? parsed.code : '';
+      const msg = typeof parsed.message === 'string' ? parsed.message : '';
+      detail = [code, msg].filter(Boolean).join(' ');
+    } catch {
+      detail = '';
+    }
+    throw new Error(`Supabase request failed (${res.status})${detail ? `: ${detail}` : ''}`);
+  }
+  if (!text) return null;
+  return JSON.parse(text);
+}
+
+// Helius devnet RPC, server side, with the key from the env var.
+// Used only to check chain truth: a transaction landed, a market
+// account, a multi account. The key never leaves the server.
+async function helius(method: string, params: unknown[]): Promise<any> {
+  if (!HELIUS_KEY) throw new Error('Helius key not configured');
+  const res = await fetch(HELIUS_RPC + HELIUS_KEY, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }),
+  });
+  const data = await res.json();
+  if (data.error) throw new Error('Chain read failed');
+  return data.result ?? null;
+}
+
+// Market account layout, 343 bytes. Status at 288, winning side at
+// 289, totals at 264 and 272, resolved price at 290, mode at 316.
+function decodeMarket(dataB64: string): any {
+  const bytes = base64Decode(dataB64);
+  if (bytes.length < 333) throw new Error('Bad market account');
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const u64 = (off: number): bigint => view.getBigUint64(off, true);
+  const i64 = (off: number): bigint => view.getBigInt64(off, true);
+  return {
+    totalYes: u64(264),
+    totalNo: u64(272),
+    status: bytes[288],
+    winningSide: bytes[289],
+    resolvedPriceMicroUsd: i64(290),
+    mode: bytes[316],
+    thresholdMicroUsd: u64(200),
+    closeTs: i64(240),
+  };
+}
+
+// MultiBet account layout, 290 bytes. Owner at 8, stake at 40,
+// combined odds x 1000 at 48, capped payout at 52, leg count at
+// 60, status at 61, legs from 62, 38 bytes each: market 32, side
+// 1, locked odds x 1000 4, result 1. Status: 0 open, 1 lost,
+// 2 claimed, 3 cashed out, 4 refunded. Leg result: 0 pending,
+// 1 won, 2 lost, 3 void.
+function decodeMultiBet(dataB64: string): any {
+  const bytes = base64Decode(dataB64);
+  if (bytes.length < 290) throw new Error('Bad multi bet account');
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const u64 = (off: number): bigint => view.getBigUint64(off, true);
+  const legCount = bytes[60];
+  const legs: any[] = [];
+  for (let i = 0; i < legCount; i += 1) {
+    const off = 62 + i * 38;
+    legs.push({
+      market: bytes.slice(off, off + 32),
+      side: bytes[off + 32],
+      lockedOddsMilli: view.getUint32(off + 33, true),
+      result: bytes[off + 37],
+    });
+  }
+  return {
+    owner: bytes.slice(8, 40),
+    stake: u64(40),
+    combinedOddsMilli: view.getUint32(48, true),
+    cappedPayout: u64(52),
+    legCount,
+    status: bytes[61],
+    legs,
+  };
+}
+
+function bytesToBase58(bytes: Uint8Array): string {
+  let n = 0n;
+  for (const b of bytes) n = (n << 8n) + BigInt(b);
+  let out = '';
+  while (n > 0n) {
+    out = B58_ALPHABET[Number(n % 58n)] + out;
+    n /= 58n;
+  }
+  let leading = 0;
+  for (const b of bytes) {
+    if (b !== 0) break;
+    leading += 1;
+  }
+  return '1'.repeat(leading) + (out || '');
+}
+
+function num(v: unknown): number {
+  const n = typeof v === 'string' ? Number(v) : (v as number);
+  return Number.isFinite(n) ? n : 0;
+}
+
+// Payout for a multi bet, from the leg odds on chain: stake x
+// combined odds of the legs that won, capped at 100 USDC. A void
+// leg is removed from the maths. All legs void means a refund.
+function multiPayoutUsdc(stakeUsdc: number, wonOddsMilli: number[]): number {
+  if (wonOddsMilli.length === 0) return stakeUsdc;
+  const combined = wonOddsMilli.reduce((acc, o) => acc * (o / 1000), 1);
+  return Math.min(stakeUsdc * combined, 100);
+}
+
+async function listMultis(wallet: string): Promise<any[]> {
+  // Page through, 1000 rows at a time, until there are no more.
+  // No row limit: a wallet with 1500 slips gets all 1500.
+  const all: any[] = [];
+  let offset = 0;
+  for (;;) {
+    const rows = await sb(
+      `multi_bets?wallet_address=eq.${encodeURIComponent(wallet)}&order=created_at.desc&limit=${PAGE_SIZE}&offset=${offset}`,
+      'GET',
+    );
+    if (!Array.isArray(rows) || rows.length === 0) break;
+    for (const row of rows) {
+      const legs = await sb(
+        `multi_legs?multi_bet_id=eq.${row.id}&order=leg_index.asc`,
+        'GET',
+      );
+      all.push({ ...row, legs: Array.isArray(legs) ? legs : [] });
+    }
+    if (rows.length < PAGE_SIZE) break;
+    offset += PAGE_SIZE;
+  }
+  return all;
+}
+
+// Count a wallet's totals fresh from the bets and multi_bets
+// tables, and write them back to its users row, so the profile
+// always matches the bets. Totals are counted, never added up
+// step by step, so a slip can never be counted twice. Best
+// effort from the caller: if this fails, the profile read counts
+// the same totals again.
+async function syncUserTotals(wallet: string): Promise<void> {
+  let totalBets = 0;
+  let totalVolume = 0;
+  let totalWins = 0;
+  let totalLosses = 0;
+  for (const table of ['bets', 'multi_bets']) {
+    let offset = 0;
+    for (;;) {
+      const rows = await sb(
+        `${table}?wallet_address=eq.${encodeURIComponent(wallet)}&select=status,stake_usdc&order=id.asc&limit=${PAGE_SIZE}&offset=${offset}`,
+        'GET',
+      );
+      if (!Array.isArray(rows) || rows.length === 0) break;
+      for (const row of rows) {
+        totalBets += 1;
+        totalVolume += Number(row.stake_usdc ?? 0);
+        if (row.status === 'won' || row.status === 'claimed') totalWins += 1;
+        if (row.status === 'lost') totalLosses += 1;
+      }
+      if (rows.length < PAGE_SIZE) break;
+      offset += PAGE_SIZE;
+    }
+  }
+  await sb(`users?wallet_address=eq.${encodeURIComponent(wallet)}`, 'PATCH', {
+    total_bets: totalBets,
+    total_volume_usdc: totalVolume,
+    total_wins: totalWins,
+    total_losses: totalLosses,
+    last_seen: new Date().toISOString(),
+  });
+}
+
+function validateMultiBet(bet: any): {
+  multiAddress: string;
+  multiId: number;
+  stake: number;
+  combinedOddsMilli: number | null;
+  cappedPayoutUsdc: number | null;
+  legs: any[];
+} {
+  if (!bet || typeof bet !== 'object') throw new Error('Missing multi bet');
+  const multiAddress = bet.multi_address;
+  const multiId = Number(bet.multi_id);
+  const stake = Number(bet.stake_usdc);
+  const legs = Array.isArray(bet.legs) ? bet.legs : [];
+  if (typeof multiAddress !== 'string' || !multiAddress) throw new Error('Missing multi bet');
+  if (!Number.isFinite(multiId)) throw new Error('Bad multi bet');
+  if (!Number.isFinite(stake) || stake < 1 || stake > 50) throw new Error('Bad multi bet stake');
+  if (legs.length < 2 || legs.length > 6) throw new Error('Bad multi bet legs');
+  for (const leg of legs) {
+    if (typeof leg.market_address !== 'string' || !leg.market_address) throw new Error('Bad multi bet leg');
+    if (Number(leg.side) !== 1 && Number(leg.side) !== 2) throw new Error('Bad multi bet leg');
+    if (!Number.isFinite(Number(leg.threshold_usd)) || !Number.isFinite(Number(leg.close_ts))) {
+      throw new Error('Bad multi bet leg');
+    }
+  }
+  const seen = new Set(legs.map((l: any) => l.market_address));
+  if (seen.size !== legs.length) throw new Error('Bad multi bet legs');
+  return {
+    multiAddress,
+    multiId,
+    stake,
+    combinedOddsMilli: bet.combined_odds_milli === undefined || bet.combined_odds_milli === null
+      ? null
+      : Number(bet.combined_odds_milli),
+    cappedPayoutUsdc: bet.capped_payout_usdc === undefined || bet.capped_payout_usdc === null
+      ? null
+      : Number(bet.capped_payout_usdc),
+    legs,
+  };
+}
+
+// Chain truth first: the slip must have landed on chain. The
+// multi account proves the owner, the stake, the leg count and
+// every leg market and side. Locked odds are read back from the
+// chain, not taken from the caller.
+async function checkMultiOnChain(
+  wallet: string,
+  checked: ReturnType<typeof validateMultiBet>,
+): Promise<{ combinedOddsMilli: number; cappedPayoutUsdc: number; legs: any[] }> {
+  const info = await helius('getAccountInfo', [checked.multiAddress, { encoding: 'base64' }]);
+  if (!info?.value?.data?.[0]) throw new Error('Multi bet not found on chain');
+  const multi = decodeMultiBet(info.value.data[0]);
+  if (bytesToBase58(multi.owner) !== wallet) throw new Error('Multi bet is not yours');
+  const onChainStake = Number(multi.stake) / 1000000;
+  if (Math.abs(onChainStake - checked.stake) > 0.000001) throw new Error('Multi bet stake does not match');
+  if (multi.legCount !== checked.legs.length) throw new Error('Multi bet legs do not match');
+  const legs = checked.legs.map((leg: any, i: number) => {
+    const onChain = multi.legs[i];
+    if (!onChain) throw new Error('Multi bet legs do not match');
+    if (bytesToBase58(onChain.market) !== leg.market_address) throw new Error('Multi bet legs do not match');
+    if (onChain.side !== Number(leg.side)) throw new Error('Multi bet legs do not match');
+    return {
+      ...leg,
+      locked_odds_milli: onChain.lockedOddsMilli > 0 ? onChain.lockedOddsMilli : leg.locked_odds_milli,
+    };
+  });
+  return {
+    combinedOddsMilli: multi.combinedOddsMilli,
+    cappedPayoutUsdc: Number(multi.cappedPayout) / 1000000,
+    legs,
+  };
+}
+
+async function recordMulti(wallet: string, bet: any, txSignature: unknown, positionAddress: unknown): Promise<any> {
+  const checked = validateMultiBet(bet);
+  // Chain truth first: the slip must have landed on chain.
+  let onChain: { combinedOddsMilli: number; cappedPayoutUsdc: number; legs: any[] } | null = null;
+  if (typeof txSignature === 'string' && txSignature) {
+    const tx = await helius('getTransaction', [txSignature, { encoding: 'jsonParsed', maxSupportedTransactionVersion: 0 }]);
+    if (!tx || tx.meta?.err) throw new Error('Multi bet transaction did not land');
+    const keys: string[] = (tx.transaction?.message?.accountKeys ?? []).map((k: any) => (typeof k === 'string' ? k : k.pubkey));
+    if (!keys.includes(wallet) || !keys.includes(checked.multiAddress)) {
+      throw new Error('Multi bet transaction is not for this slip');
+    }
+    onChain = await checkMultiOnChain(wallet, checked);
+  } else if (typeof positionAddress === 'string' && positionAddress) {
+    if (positionAddress !== checked.multiAddress) throw new Error('Multi bet address does not match');
+    onChain = await checkMultiOnChain(wallet, checked);
+  } else {
+    throw new Error('Missing transaction or multi bet proof');
+  }
+  // Users row first, the multi_bets table references it.
+  await sb('users?on_conflict=wallet_address', 'POST', { wallet_address: wallet }, 'resolution=merge-duplicates');
+  // Do not overwrite a slip that already has a result.
+  const existing = await sb(
+    `multi_bets?wallet_address=eq.${encodeURIComponent(wallet)}&multi_address=eq.${encodeURIComponent(checked.multiAddress)}&limit=1`,
+    'GET',
+  );
+  if (Array.isArray(existing) && existing.length > 0) {
+    const legs = await sb(
+      `multi_legs?multi_bet_id=eq.${existing[0].id}&order=leg_index.asc`,
+      'GET',
+    );
+    return { ...existing[0], legs: Array.isArray(legs) ? legs : [] };
+  }
+  const row = {
+    wallet_address: wallet,
+    multi_address: checked.multiAddress,
+    multi_id: checked.multiId,
+    stake_usdc: checked.stake,
+    combined_odds_milli: onChain.combinedOddsMilli,
+    capped_payout_usdc: onChain.cappedPayoutUsdc,
+    status: 'open',
+    payout_usdc: null,
+    claimed: false,
+  };
+  const saved = await sb('multi_bets?on_conflict=wallet_address,multi_address', 'POST', row, 'resolution=merge-duplicates');
+  const savedRow = Array.isArray(saved) ? saved[0] ?? row : row;
+  for (let i = 0; i < onChain.legs.length; i += 1) {
+    const leg = onChain.legs[i];
+    await sb('multi_legs', 'POST', {
+      multi_bet_id: savedRow.id,
+      leg_index: i,
+      market_address: leg.market_address,
+      market_id: Number(leg.market_id),
+      series: typeof leg.series === 'string' ? leg.series : '',
+      side: Number(leg.side),
+      locked_odds_milli: leg.locked_odds_milli ?? null,
+      threshold_usd: Number(leg.threshold_usd),
+      close_ts: Number(leg.close_ts),
+      result: 'pending',
+    });
+  }
+  const legs = await sb(
+    `multi_legs?multi_bet_id=eq.${savedRow.id}&order=leg_index.asc`,
+    'GET',
+  );
+  try {
+    await syncUserTotals(wallet);
+  } catch {
+    // Best effort, the profile read counts the same totals again.
+  }
+  return { ...savedRow, legs: Array.isArray(legs) ? legs : [] };
+}
+
+async function refreshMulti(wallet: string, multiAddress: string): Promise<any> {
+  if (typeof multiAddress !== 'string' || !multiAddress) throw new Error('Missing multi bet');
+  const info = await helius('getAccountInfo', [multiAddress, { encoding: 'base64' }]);
+  if (!info?.value?.data?.[0]) throw new Error('Multi bet not found on chain');
+  const multi = decodeMultiBet(info.value.data[0]);
+  // The saved slip must belong to the caller.
+  const rows = await sb(
+    `multi_bets?multi_address=eq.${encodeURIComponent(multiAddress)}&limit=1`,
+    'GET',
+  );
+  const saved = Array.isArray(rows) ? rows[0] : null;
+  if (!saved || saved.wallet_address !== wallet) throw new Error('Multi bet is not yours');
+  // Read every leg market from the chain. A leg is won or lost
+  // from its market result, void when its market was cancelled,
+  // pending while its market is still open. The slip is only
+  // claimable when the last leg closes and every leg has won.
+  const legResults: string[] = [];
+  const wonOdds: number[] = [];
+  let anyLost = false;
+  let anyPending = false;
+  for (const leg of multi.legs) {
+    const marketAddress = bytesToBase58(leg.market);
+    const marketInfo = await helius('getAccountInfo', [marketAddress, { encoding: 'base64' }]);
+    if (!marketInfo?.value?.data?.[0]) throw new Error('Leg market not found on chain');
+    const market = decodeMarket(marketInfo.value.data[0]);
+    if (market.status === 2) {
+      legResults.push('void');
+    } else if (market.status === 1) {
+      if (Number(market.winningSide) === leg.side) {
+        legResults.push('won');
+        wonOdds.push(leg.lockedOddsMilli);
+      } else {
+        legResults.push('lost');
+        anyLost = true;
+      }
+    } else {
+      legResults.push('pending');
+      anyPending = true;
+    }
+  }
+  // The chain status is the authority for claimed, cashed out
+  // and refunded. Otherwise the leg results decide: one loss
+  // ends the slip, all legs won means claimable, anything still
+  // running means open.
+  let status: string = saved.status;
+  let payout: number | null = saved.payout_usdc;
+  let claimed = false;
+  if (multi.status === 2) {
+    status = 'claimed';
+    claimed = true;
+    payout = multiPayoutUsdc(num(saved.stake_usdc), wonOdds);
+  } else if (multi.status === 3) {
+    status = 'cashed_out';
+    claimed = true;
+  } else if (multi.status === 4) {
+    status = 'refunded';
+    claimed = true;
+    payout = num(saved.stake_usdc);
+  } else if (anyLost) {
+    status = 'lost';
+    payout = 0;
+  } else if (!anyPending) {
+    // Every leg settled and none lost. No winning legs left
+    // means every leg was void, so the stake comes back.
+    if (wonOdds.length === 0) {
+      status = 'refunded';
+      payout = num(saved.stake_usdc);
+    } else {
+      status = 'won';
+      payout = multiPayoutUsdc(num(saved.stake_usdc), wonOdds);
+    }
+  } else {
+    status = 'open';
+  }
+  // A cashed out slip is never overwritten. Its payout is the
+  // cash out amount, not a full win or a loss.
+  if (saved.status === 'cashed_out') {
+    status = 'cashed_out';
+    payout = saved.payout_usdc;
+    claimed = true;
+  }
+  const patch: Record<string, unknown> = { status, payout_usdc: payout, claimed };
+  await sb(`multi_bets?id=eq.${saved.id}`, 'PATCH', patch);
+  const legs = await sb(
+    `multi_legs?multi_bet_id=eq.${saved.id}&order=leg_index.asc`,
+    'GET',
+  );
+  if (Array.isArray(legs)) {
+    for (let i = 0; i < legs.length && i < legResults.length; i += 1) {
+      if (legs[i].result !== legResults[i]) {
+        await sb(`multi_legs?id=eq.${legs[i].id}`, 'PATCH', { result: legResults[i] });
+      }
+    }
+  }
+  try {
+    await syncUserTotals(wallet);
+  } catch {
+    // Best effort, the profile read counts the same totals again.
+  }
+  return { multi_address: multiAddress, status };
+}
+
+// Record a cash out. A cash out is a multi bet sold back to the
+// house before any leg closes. The program marks the slip cashed
+// out and pays the cash out value from the pool. The saved row
+// must say so, with the amount, or the profile mis-records it
+// later. The multi account must be cashed out on chain. The
+// amount, when the caller knows it, must be more than 0 and no
+// more than the capped payout. When the caller does not know it,
+// the amount stays null and only the status is recorded.
+// Idempotent: a row already cashed out is returned as it is.
+async function cashOutMulti(
+  wallet: string,
+  bet: any,
+  cashoutUsdc: unknown,
+  txSignature: unknown,
+  positionAddress: unknown,
+): Promise<any> {
+  const checked = validateMultiBet(bet);
+  if (typeof positionAddress !== 'string' || !positionAddress) {
+    throw new Error('Missing multi bet proof');
+  }
+  if (positionAddress !== checked.multiAddress) throw new Error('Multi bet address does not match');
+  const info = await helius('getAccountInfo', [checked.multiAddress, { encoding: 'base64' }]);
+  if (!info?.value?.data?.[0]) throw new Error('Multi bet not found on chain');
+  const multi = decodeMultiBet(info.value.data[0]);
+  if (bytesToBase58(multi.owner) !== wallet) throw new Error('Multi bet is not yours');
+  if (multi.status !== 3) throw new Error('Multi bet was not cashed out');
+  const onChainStake = Number(multi.stake) / 1000000;
+  if (Math.abs(onChainStake - checked.stake) > 0.000001) throw new Error('Multi bet stake does not match');
+  if (typeof txSignature === 'string' && txSignature) {
+    const tx = await helius('getTransaction', [txSignature, { encoding: 'jsonParsed', maxSupportedTransactionVersion: 0 }]);
+    if (!tx || tx.meta?.err) throw new Error('Cash out transaction did not land');
+    const keys: string[] = (tx.transaction?.message?.accountKeys ?? []).map((k: any) => (typeof k === 'string' ? k : k.pubkey));
+    if (!keys.includes(wallet) || !keys.includes(checked.multiAddress)) {
+      throw new Error('Cash out transaction is not for this slip');
+    }
+  }
+  let amount: number | null = null;
+  if (cashoutUsdc !== null && cashoutUsdc !== undefined) {
+    amount = Number(cashoutUsdc);
+    if (!Number.isFinite(amount) || amount <= 0) throw new Error('Bad cash out amount');
+    const maxPay = Number(multi.cappedPayout) / 1000000;
+    if (amount > maxPay + 0.000001) throw new Error('Cash out amount is more than the slip could pay');
+  }
+  await sb('users?on_conflict=wallet_address', 'POST', { wallet_address: wallet }, 'resolution=merge-duplicates');
+  const existing = await sb(
+    `multi_bets?wallet_address=eq.${encodeURIComponent(wallet)}&multi_address=eq.${encodeURIComponent(checked.multiAddress)}&limit=1`,
+    'GET',
+  );
+  const patch: Record<string, unknown> = {
+    status: 'cashed_out',
+    payout_usdc: amount,
+    cashout_usdc: amount,
+    claimed: true,
+  };
+  if (Array.isArray(existing) && existing.length > 0) {
+    const row = existing[0];
+    if (row.status === 'cashed_out') {
+      const legs = await sb(
+        `multi_legs?multi_bet_id=eq.${row.id}&order=leg_index.asc`,
+        'GET',
+      );
+      return { ...row, legs: Array.isArray(legs) ? legs : [] };
+    }
+    const updated = await sb(`multi_bets?id=eq.${row.id}`, 'PATCH', patch);
+    const savedRow = Array.isArray(updated) ? updated[0] ?? row : row;
+    const legs = await sb(
+      `multi_legs?multi_bet_id=eq.${savedRow.id}&order=leg_index.asc`,
+      'GET',
+    );
+    try {
+      await syncUserTotals(wallet);
+    } catch {
+      // Best effort, the profile read counts the same totals again.
+    }
+    return { ...savedRow, legs: Array.isArray(legs) ? legs : [] };
+  }
+  const onChain = await checkMultiOnChain(wallet, checked);
+  const row = {
+    wallet_address: wallet,
+    multi_address: checked.multiAddress,
+    multi_id: checked.multiId,
+    stake_usdc: checked.stake,
+    combined_odds_milli: onChain.combinedOddsMilli,
+    capped_payout_usdc: onChain.cappedPayoutUsdc,
+    status: 'cashed_out',
+    payout_usdc: amount,
+    cashout_usdc: amount,
+    claimed: true,
+  };
+  const saved = await sb('multi_bets?on_conflict=wallet_address,multi_address', 'POST', row, 'resolution=merge-duplicates');
+  const savedRow = Array.isArray(saved) ? saved[0] ?? row : row;
+  for (let i = 0; i < onChain.legs.length; i += 1) {
+    const leg = onChain.legs[i];
+    await sb('multi_legs', 'POST', {
+      multi_bet_id: savedRow.id,
+      leg_index: i,
+      market_address: leg.market_address,
+      market_id: Number(leg.market_id),
+      series: typeof leg.series === 'string' ? leg.series : '',
+      side: Number(leg.side),
+      locked_odds_milli: leg.locked_odds_milli ?? null,
+      threshold_usd: Number(leg.threshold_usd),
+      close_ts: Number(leg.close_ts),
+      result: 'pending',
+    });
+  }
+  const legs = await sb(
+    `multi_legs?multi_bet_id=eq.${savedRow.id}&order=leg_index.asc`,
+    'GET',
+  );
+  try {
+    await syncUserTotals(wallet);
+  } catch {
+    // Best effort, the profile read counts the same totals again.
+  }
+  return { ...savedRow, legs: Array.isArray(legs) ? legs : [] };
+}
+
+export default async function handler(req: any, res: any): Promise<void> {
+  if (req.method !== 'POST') {
+    res.setHeader('Allow', 'POST');
+    json(res, 405, { error: 'POST only' });
+    return;
+  }
+  let body: unknown = req.body;
+  if (typeof body === 'string') {
+    try {
+      body = JSON.parse(body);
+    } catch {
+      json(res, 400, { error: 'Invalid JSON body' });
+      return;
+    }
+  }
+  if (!body || typeof body !== 'object' || Array.isArray(body)) {
+    json(res, 400, { error: 'Expected a single JSON object' });
+    return;
+  }
+  const { action } = body as Record<string, unknown>;
+  if (typeof action !== 'string' || !['list', 'record', 'refresh', 'cashout'].includes(action)) {
+    json(res, 400, { error: 'Unknown action' });
+    return;
+  }
+  try {
+    const { wallet: authedWallet } = await authenticate(body as Record<string, unknown>);
+    if (action === 'list') {
+      const multis = await listMultis(authedWallet);
+      json(res, 200, { multis });
+      return;
+    }
+    if (action === 'record') {
+      const saved = await recordMulti(
+        authedWallet,
+        (body as Record<string, unknown>).bet,
+        (body as Record<string, unknown>).tx_signature,
+        (body as Record<string, unknown>).position_address,
+      );
+      json(res, 200, { multi: saved });
+      return;
+    }
+    if (action === 'cashout') {
+      const saved = await cashOutMulti(
+        authedWallet,
+        (body as Record<string, unknown>).bet,
+        (body as Record<string, unknown>).cashout_usdc,
+        (body as Record<string, unknown>).tx_signature,
+        (body as Record<string, unknown>).position_address,
+      );
+      json(res, 200, { multi: saved });
+      return;
+    }
+    const done = await refreshMulti(
+      authedWallet,
+      (body as Record<string, unknown>).multi_address as string,
+    );
+    json(res, 200, done);
+  } catch (e) {
+    const reason = e instanceof Error ? e.message : 'Request failed';
+    // Never leak a key or a stack trace. The message is the plain
+    // reason, for example "Sign in expired" or "Supabase not
+    // configured".
+    json(res, 400, { error: reason });
+  }
+}

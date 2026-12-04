@@ -11,15 +11,20 @@ import {
   MODE_HOUSE,
   baseUnitsToUsdc,
   cashOutIx,
+  cashOutMultiIx,
   claimIx,
+  claimMultiIx,
   confirmTransactionHttps,
   connection as makeConnection,
   decodeMarket,
+  decodeMultiBet,
   decodePosition,
   fetchAccountInfoWithRetry,
   marketPda,
   microUsdToUsd,
+  multiPda,
   placeBetIx,
+  placeMultiBetIx,
   positionPda,
   resolveIx,
   usdcToBaseUnits,
@@ -36,6 +41,23 @@ import {
 import { fetchLiveSolPrice, type LivePrice } from './lib/pyth';
 import { cashOutFor, formatOdds, houseOdds, payoutFor } from './lib/houseOdds';
 import {
+  MULTI_MAX_LEGS,
+  MULTI_MAX_PAYOUT_USDC,
+  MULTI_MAX_STAKE_USDC,
+  MULTI_MIN_LEGS,
+  MULTI_MIN_STAKE_USDC,
+  cappedPayoutUsdc,
+  combinedOdds,
+  effectiveOdds,
+  isCapped,
+  legResult,
+  maxStakeForCap,
+  multiCashOutFor,
+  multiProgress,
+  progressText,
+  type SlipLeg,
+} from './lib/multi';
+import {
   fetchFearGreedCached,
   fetchGlobalMetricsCached,
   fetchTrendingCached,
@@ -49,16 +71,24 @@ import {
 import { GERDA_LOGO_DATA_URI } from './lib/logo';
 import {
   fetchMyBets,
+  fetchMyMultiBets,
   recordBet,
+  recordCashOut,
+  recordMultiBet,
+  recordMultiCashOut,
   refreshMarket as refreshMarketInSupabase,
+  refreshMultiBet,
   signAuth,
   type BetAuth,
   type BetInput,
   type BetRow,
+  type MultiBetInput,
+  type MultiBetRow,
   type ServerAuth,
 } from './lib/mybets';
 import {
   copyShare,
+  createMultiShare,
   createShare,
   extractShareCode,
   listMyShares,
@@ -84,6 +114,112 @@ function seriesIndexForMarketId(marketId: number): number {
   const base = Math.floor(marketId / 1000000) * 1000000;
   const idx = base >= 5000000 ? (base - 5000000) / 1000000 : (base - 1000000) / 1000000;
   return Math.min(3, Math.max(0, idx));
+}
+
+// All eight series the keeper creates, house and parimutuel,
+// 30m, 1h, 4h, 1d. The picker only shows the four house series,
+// but a wallet can have bets in any of the eight, so the repair
+// scan below walks all of them.
+const ALL_SERIES: { label: string; seconds: number; baseId: number }[] = [
+  { label: '30m', seconds: 1800, baseId: 1000000 },
+  { label: '1h', seconds: 3600, baseId: 2000000 },
+  { label: '4h', seconds: 14400, baseId: 3000000 },
+  { label: '1d', seconds: 86400, baseId: 4000000 },
+  { label: '30m', seconds: 1800, baseId: 5000000 },
+  { label: '1h', seconds: 3600, baseId: 6000000 },
+  { label: '4h', seconds: 14400, baseId: 7000000 },
+  { label: '1d', seconds: 86400, baseId: 8000000 },
+];
+
+type FoundBet = {
+  marketId: number;
+  address: ReturnType<typeof marketPda>[0];
+  market: ReturnType<typeof decodeMarket>;
+  position: ReturnType<typeof decodePosition>;
+  positionAddress: ReturnType<typeof positionPda>[0];
+};
+
+// Scan the last few markets in one series from the chain and
+// return the bets this wallet placed there. Market and position
+// reads run six at a time, so a full scan does not take a minute.
+async function scanSeriesBets(
+  conn: ReturnType<typeof makeConnection>,
+  wallet: import('@solana/web3.js').PublicKey,
+  def: { label: string; seconds: number; baseId: number },
+  count: number,
+): Promise<FoundBet[]> {
+  const nowSecs = Math.floor(Date.now() / 1000);
+  const epoch = Math.floor(nowSecs / def.seconds);
+  const ids: bigint[] = [];
+  for (let offset = 1; offset <= count; offset += 1) {
+    ids.push(BigInt(def.baseId + epoch - offset));
+  }
+  const found: FoundBet[] = [];
+  for (let start = 0; start < ids.length; start += 6) {
+    const batch = await Promise.all(
+      ids.slice(start, start + 6).map(async (id) => {
+        let addr;
+        try {
+          [addr] = marketPda(KEEPER_CREATOR, id);
+        } catch {
+          return null;
+        }
+        let info;
+        try {
+          info = await fetchAccountInfoWithRetry(conn, addr, 1);
+        } catch {
+          return null;
+        }
+        if (!info) return null;
+        let decoded;
+        try {
+          decoded = decodeMarket(addr, info.data);
+        } catch {
+          return null;
+        }
+        let posAddr;
+        let posInfo;
+        try {
+          [posAddr] = positionPda(addr, wallet);
+          posInfo = await fetchAccountInfoWithRetry(conn, posAddr, 1);
+        } catch {
+          return null;
+        }
+        if (!posInfo) return null;
+        const pos = decodePosition(posInfo.data);
+        if (pos.amountYes + pos.amountNo === 0n) return null;
+        return {
+          marketId: Number(id),
+          address: addr,
+          market: decoded,
+          position: pos,
+          positionAddress: posAddr,
+        };
+      }),
+    );
+    for (const item of batch) if (item) found.push(item);
+  }
+  return found;
+}
+
+function labelForMarketId(marketId: number): string {
+  const base = Math.floor(marketId / 1000000) * 1000000;
+  const idx = base >= 5000000 ? (base - 5000000) / 1000000 : (base - 1000000) / 1000000;
+  return ['30m', '1h', '4h', '1d'][Math.min(3, Math.max(0, idx))];
+}
+
+function betInputFor(found: FoundBet): BetInput {
+  return {
+    market_address: found.address.toBase58(),
+    market_id: found.marketId,
+    series: labelForMarketId(found.marketId),
+    mode: found.market.mode,
+    side: found.position.side,
+    stake_usdc: Number(found.position.amountYes + found.position.amountNo) / 1000000,
+    locked_odds_milli: found.position.lockedOddsMilli > 0 ? found.position.lockedOddsMilli : null,
+    threshold_usd: Number(found.market.thresholdMicroUsd) / 1000000,
+    close_ts: Number(found.market.closeTs),
+  };
 }
 
 const STATUS_LABEL = ['Open', 'Resolved', 'Cancelled'];
@@ -124,6 +260,13 @@ export default function App() {
     { row: BetRow; market: ReturnType<typeof decodeMarket>; position: ReturnType<typeof decodePosition> }[]
   >([]);
   const myBetsInFlight = useRef(false);
+  // The full repair scan runs once per wallet per page session,
+  // not on every 30 second reload, because it reads all eight
+  // series. The selected series diff below runs every load.
+  const fullBackfillWallet = useRef<string | null>(null);
+  // The profile is refreshed once when a stored sign-in is
+  // restored, so the card is never stale on load.
+  const profileRefreshedFor = useRef<string | null>(null);
   const authRef = useRef<BetAuth | null>(null);
   // The long session token, issued at sign-in, valid 30 days.
   // It is the first proof getAuth tries, so a signed-in wallet
@@ -151,6 +294,34 @@ export default function App() {
   const [shareForCurrent, setShareForCurrent] = useState<ShareRow | null>(null);
   const [shareByMarket, setShareByMarket] = useState<Record<string, ShareRow>>({});
   const [shareBusy, setShareBusy] = useState(false);
+  // Multi bet slip. One slip, several picks, one stake, combined
+  // odds multiply, max payout 100 USDC. Tapping Add to slip on a
+  // market adds that pick at the live house odds shown at the
+  // time. Tapping the same pick again removes it, tapping the
+  // opposite side swaps it. The slip stays while the page switches
+  // between times, so picks from different markets collect in it.
+  // Odds lock on chain when the slip is placed, not when a pick
+  // is added, and the saved slip reads the locked odds back from
+  // the chain. A pick whose market closed while the slip was
+  // being built is dropped from the slip, with a plain note.
+  const [slipLegs, setSlipLegs] = useState<SlipLeg[]>([]);
+  const [multiStake, setMultiStake] = useState('5');
+  const [multiConfirm, setMultiConfirm] = useState(false);
+  // The slip id of the multi bet just placed, so the save after
+  // the transaction lands reads back the same slip account.
+  const placedMultiId = useRef<bigint | null>(null);
+  // My multi bets, from Supabase through /api/multi, each with
+  // its legs and the live leg markets from the chain, so the
+  // slip shows each leg Won or Lost and Claim only when every
+  // leg has won. There is no chain backfill for multi bets: a
+  // multi account is found by its slip id, which only the
+  // bettor knows, so the save after placement is the record.
+  const [myMultis, setMyMultis] = useState<
+    { row: MultiBetRow; legs: { leg: MultiBetRow['legs'][number]; market: ReturnType<typeof decodeMarket> | null }[] }[]
+  >([]);
+  const myMultisInFlight = useRef(false);
+  const [multiShareByAddress, setMultiShareByAddress] = useState<Record<string, ShareRow>>({});
+  const [multiCashOutConfirm, setMultiCashOutConfirm] = useState<string | null>(null);
   // Registration. Connecting a wallet is temporary, signing in
   // registers the wallet: the wallet signs "Sign in to Gerda",
   // no password, no email, no gas. The profile holds the wallet's
@@ -363,7 +534,10 @@ export default function App() {
 
   // Restore a sign-in from localStorage, while the token is
   // still valid, up to 30 days. A stored sign-in for another
-  // wallet is ignored.
+  // wallet is ignored. The profile is refreshed once on restore,
+  // with the token, so the totals are never stale on load: before
+  // this the stored profile was shown until the next bet or a
+  // manual Refresh tap.
   useEffect(() => {
     if (!publicKey) {
       setSignedIn(null);
@@ -374,6 +548,10 @@ export default function App() {
     if (stored) {
       setSignedIn(stored);
       sessionRef.current = stored.session;
+      if (profileRefreshedFor.current !== publicKey.toBase58()) {
+        profileRefreshedFor.current = publicKey.toBase58();
+        void refreshProfile();
+      }
     } else {
       setSignedIn(null);
       sessionRef.current = null;
@@ -448,9 +626,12 @@ export default function App() {
   // the live market and position from the chain, so the Settle and
   // Claim buttons know the real status. Rows that are already
   // settled and claimed need no chain read, the saved row is
-  // enough. If Supabase has nothing for this wallet, backfill the
-  // last 10 markets in this series from the chain and save the
-  // bets found there, so the first load is not empty.
+  // enough. The backfill diffs the chain against the saved rows
+  // on every load, all eight series once per page session and the
+  // selected series every load, and records any bet it finds
+  // missing, so a bet placed before Supabase could record it, or
+  // a save that failed, is repaired on the next load instead of
+  // staying missing from the profile forever.
   const loadMyBets = useCallback(async () => {
     if (!publicKey) {
       setMyBets([]);
@@ -462,118 +643,119 @@ export default function App() {
     try {
       const auth = await getAuth();
       let rows: BetRow[] | null = auth ? await fetchMyBets(auth) : null;
-      if (rows !== null && rows.length === 0) {
-        // Backfill: last 10 markets in this series, save what we find.
-        for (let offset = 1; offset <= 10; offset += 1) {
-          const prevId = marketId - BigInt(offset);
-          let addr;
-          try {
-            [addr] = marketPda(KEEPER_CREATOR, prevId);
-          } catch {
-            continue;
+      // Backfill, every load, not only when Supabase has zero rows.
+      // Before this, the backfill only ran when rows.length was 0,
+      // so once any one bet was saved the older bets were never
+      // repaired, and a bet placed before Supabase could record it
+      // stayed missing from the profile forever. Now the page diffs
+      // the chain against the saved rows on every load and records
+      // any bet it finds missing, so a failed save is retried on
+      // the next load instead of being lost silently.
+      // The full repair runs once per wallet per page session: all
+      // eight series, house and parimutuel, last 10 markets each.
+      // Every load after that diffs only the selected series, last
+      // 10 markets, which is cheap because the reads are cached.
+      // A bet found on chain but missing from Supabase is recorded
+      // with its position as proof, exactly like a bet that just
+      // landed, so the server still checks chain truth first.
+      if (auth) {
+        const savedAddrs = new Set((rows ?? []).map((r) => r.market_address));
+        const savedByAddr = new Map((rows ?? []).map((r) => [r.market_address, r]));
+        let scanned: FoundBet[] = [];
+        if (fullBackfillWallet.current !== publicKey.toBase58()) {
+          fullBackfillWallet.current = publicKey.toBase58();
+          for (const def of ALL_SERIES) {
+            const found = await scanSeriesBets(conn, publicKey, def, 10);
+            scanned.push(...found);
           }
-          let info;
-          try {
-            info = await fetchAccountInfoWithRetry(conn, addr, 1);
-          } catch {
-            continue;
+        } else {
+          scanned = await scanSeriesBets(conn, publicKey, { label: series.label, seconds: series.seconds, baseId: series.baseId }, 10);
+        }
+        let added = false;
+        for (const found of scanned) {
+          const addr = found.address.toBase58();
+          if (!savedAddrs.has(addr)) {
+            const savedRow = await recordBet(auth, betInputFor(found), undefined, found.positionAddress.toBase58());
+            if (savedRow) {
+              savedAddrs.add(addr);
+              savedByAddr.set(addr, savedRow);
+              added = true;
+            } else {
+              // A failed save is not silent any more. It stays
+              // missing, so the diff on the next load retries it.
+              console.error('[Gerda] backfill record failed', addr);
+            }
           }
-          if (!info) continue;
-          let decoded;
-          try {
-            decoded = decodeMarket(addr, info.data);
-          } catch {
-            continue;
-          }
-          let posInfo;
-          let posAddr;
-          try {
-            [posAddr] = positionPda(addr, publicKey);
-            posInfo = await fetchAccountInfoWithRetry(conn, posAddr, 1);
-          } catch {
-            continue;
-          }
-          if (!posInfo) continue;
-          const pos = decodePosition(posInfo.data);
-          if (pos.amountYes + pos.amountNo === 0n) continue;
-          if (auth) {
-            const bet: BetInput = {
-              market_address: addr.toBase58(),
-              market_id: Number(prevId),
-              series: series.label,
-              mode: decoded.mode,
-              side: pos.side,
-              stake_usdc: Number(pos.amountYes + pos.amountNo) / 1000000,
-              locked_odds_milli: pos.lockedOddsMilli > 0 ? pos.lockedOddsMilli : null,
-              threshold_usd: Number(decoded.thresholdMicroUsd) / 1000000,
-              close_ts: Number(decoded.closeTs),
-            };
-            await recordBet(auth, bet, undefined, posAddr.toBase58());
+          // A bet already claimed on an open market was cashed
+          // out. The cash out amount is not on chain, only the
+          // fact of it, so only the status is recorded here, with
+          // no amount. A cash out recorded live keeps its amount.
+          const savedRow = savedByAddr.get(addr);
+          if (
+            found.market.status === 0 &&
+            found.position.claimed &&
+            savedRow &&
+            savedRow.status !== 'cashed_out'
+          ) {
+            const done = await recordCashOut(auth, betInputFor(found), null, undefined, found.positionAddress.toBase58());
+            if (done) {
+              savedByAddr.set(addr, done);
+              added = true;
+            } else {
+              console.error('[Gerda] backfill cash out record failed', addr);
+            }
           }
         }
-        if (auth) rows = await fetchMyBets(auth);
+        if (added) rows = await fetchMyBets(auth);
       }
       if (rows === null) {
         // Supabase is not reachable, or this wallet cannot sign.
-        // Fall back to the chain, last 10 markets in this series.
-        const found: { row: BetRow; market: ReturnType<typeof decodeMarket>; position: ReturnType<typeof decodePosition> }[] = [];
-        for (let offset = 1; offset <= 10; offset += 1) {
-          const prevId = marketId - BigInt(offset);
-          let addr;
-          try {
-            [addr] = marketPda(KEEPER_CREATOR, prevId);
-          } catch {
-            continue;
+        // Fall back to the chain, last 10 markets in this series,
+        // and save what is found, not just display it: before this
+        // the fallback never called recordBet, so a bet shown here
+        // was never saved, and the next load showed it missing
+        // again. A save that fails here is retried by the diff on
+        // the next load, once Supabase answers again.
+        const scanned = await scanSeriesBets(conn, publicKey, { label: series.label, seconds: series.seconds, baseId: series.baseId }, 10);
+        if (auth) {
+          for (const item of scanned) {
+            const savedRow = await recordBet(auth, betInputFor(item), undefined, item.positionAddress.toBase58());
+            if (!savedRow) console.error('[Gerda] fallback record failed', item.address.toBase58());
+            if (item.market.status === 0 && item.position.claimed) {
+              await recordCashOut(auth, betInputFor(item), null, undefined, item.positionAddress.toBase58());
+            }
           }
-          let info;
-          try {
-            info = await fetchAccountInfoWithRetry(conn, addr, 1);
-          } catch {
-            continue;
-          }
-          if (!info) continue;
-          let decoded;
-          try {
-            decoded = decodeMarket(addr, info.data);
-          } catch {
-            continue;
-          }
-          let posInfo;
-          try {
-            const [pos] = positionPda(addr, publicKey);
-            posInfo = await fetchAccountInfoWithRetry(conn, pos, 1);
-          } catch {
-            continue;
-          }
-          if (!posInfo) continue;
-          const pos = decodePosition(posInfo.data);
-          if (pos.amountYes + pos.amountNo === 0n) continue;
-          const stake = Number(pos.amountYes + pos.amountNo) / 1000000;
-          found.push({
-            row: {
-              id: `chain-${addr.toBase58()}`,
-              wallet_address: publicKey.toBase58(),
-              market_address: addr.toBase58(),
-              market_id: Number(prevId),
-              series: series.label,
-              mode: decoded.mode,
-              side: pos.side,
-              stake_usdc: stake,
-              locked_odds_milli: pos.lockedOddsMilli > 0 ? pos.lockedOddsMilli : null,
-              threshold_usd: Number(decoded.thresholdMicroUsd) / 1000000,
-              close_ts: Number(decoded.closeTs),
-              status: decoded.status === 1
-                ? (decoded.winningSide === pos.side ? 'won' : 'lost')
-                : decoded.status === 2 ? 'cancelled' : 'open',
-              payout_usdc: null,
-              claimed: pos.claimed,
-              created_at: new Date(Number(decoded.closeTs) * 1000).toISOString(),
-              updated_at: new Date(Number(decoded.closeTs) * 1000).toISOString(),
-            },
-            market: decoded,
-            position: pos,
-          });
         }
+        const found: { row: BetRow; market: ReturnType<typeof decodeMarket>; position: ReturnType<typeof decodePosition> }[] = scanned.map((item) => {
+          const stake = Number(item.position.amountYes + item.position.amountNo) / 1000000;
+          return {
+            row: {
+              id: `chain-${item.address.toBase58()}`,
+              wallet_address: publicKey.toBase58(),
+              market_address: item.address.toBase58(),
+              market_id: item.marketId,
+              series: series.label,
+              mode: item.market.mode,
+              side: item.position.side,
+              stake_usdc: stake,
+              locked_odds_milli: item.position.lockedOddsMilli > 0 ? item.position.lockedOddsMilli : null,
+              threshold_usd: Number(item.market.thresholdMicroUsd) / 1000000,
+              close_ts: Number(item.market.closeTs),
+              status: item.market.status === 0 && item.position.claimed
+                ? 'cashed_out'
+                : item.market.status === 1
+                  ? (item.market.winningSide === item.position.side ? 'won' : 'lost')
+                  : item.market.status === 2 ? 'cancelled' : 'open',
+              payout_usdc: null,
+              cashout_usdc: null,
+              claimed: item.position.claimed,
+              created_at: new Date(Number(item.market.closeTs) * 1000).toISOString(),
+              updated_at: new Date(Number(item.market.closeTs) * 1000).toISOString(),
+            },
+            market: item.market,
+            position: item.position,
+          };
+        });
         setMyBets(found);
         return;
       }
@@ -612,7 +794,7 @@ export default function App() {
             graceDeadline: BigInt(row.close_ts + 7 * 24 * 3600),
             totalYes: 0n,
             totalNo: 0n,
-            status: row.status === 'open' ? 0 : row.status === 'cancelled' ? 2 : 1,
+            status: row.status === 'open' || row.status === 'cashed_out' ? 0 : row.status === 'cancelled' ? 2 : 1,
             winningSide: row.status === 'won' ? row.side : row.side === SIDE_YES ? SIDE_NO : SIDE_YES,
             resolvedPriceMicroUsd: BigInt(Math.round(row.threshold_usd * 1000000)),
             resolvedAt: BigInt(row.close_ts),
@@ -652,6 +834,54 @@ export default function App() {
     const t = setInterval(loadMyBets, 30_000);
     return () => clearInterval(t);
   }, [loadMyBets]);
+
+  // Load My multi bets from Supabase, then enrich each leg with
+  // its live market from the chain, so the slip shows each leg
+  // Won or Lost and Claim only when every leg has won. A slip
+  // whose legs are all settled still reads its leg markets, so
+  // the per leg result shows even after the slip is claimed.
+  const loadMyMultis = useCallback(async () => {
+    if (!publicKey) {
+      setMyMultis([]);
+      return;
+    }
+    if (myMultisInFlight.current) return;
+    myMultisInFlight.current = true;
+    const conn = makeConnection();
+    try {
+      const auth = await getAuth();
+      const rows = auth ? await fetchMyMultiBets(auth) : null;
+      if (!rows) {
+        setMyMultis([]);
+        return;
+      }
+      const enriched: { row: MultiBetRow; legs: { leg: MultiBetRow['legs'][number]; market: ReturnType<typeof decodeMarket> | null }[] }[] = [];
+      for (const row of rows) {
+        const legs: { leg: MultiBetRow['legs'][number]; market: ReturnType<typeof decodeMarket> | null }[] = [];
+        for (const leg of row.legs) {
+          let decoded: ReturnType<typeof decodeMarket> | null = null;
+          try {
+            const addr = new PublicKey(leg.market_address);
+            const info = await fetchAccountInfoWithRetry(conn, addr, 1);
+            if (info) decoded = decodeMarket(addr, info.data);
+          } catch {
+            decoded = null;
+          }
+          legs.push({ leg, market: decoded });
+        }
+        enriched.push({ row, legs });
+      }
+      setMyMultis(enriched);
+    } finally {
+      myMultisInFlight.current = false;
+    }
+  }, [getAuth, publicKey]);
+
+  useEffect(() => {
+    loadMyMultis();
+    const t = setInterval(loadMyMultis, 30_000);
+    return () => clearInterval(t);
+  }, [loadMyMultis]);
 
   // Load a shared bet from the link, /bet/<code>. No sign in is
   // needed to open one. The saved bet is shown even if the
@@ -728,9 +958,12 @@ export default function App() {
         close_ts: Number(market.closeTs),
       };
       await recordBet(auth, bet, sig, posAddr.toBase58());
-    } catch {
-      // Saving the bet is best effort. The bet is on chain, and
-      // the backfill will save it on the next load if this fails.
+    } catch (e) {
+      // Saving the bet is best effort here, but it is not silent
+      // any more. The bet is on chain, and the backfill diff in
+      // loadMyBets runs on every load and records any bet it
+      // finds missing, so this save is retried on the next load.
+      console.error('[Gerda] record just placed bet failed', e instanceof Error ? e.message : 'unknown error');
     }
   }
 
@@ -779,7 +1012,7 @@ export default function App() {
     setShareBusy(true);
     try {
       const existing = await listMyShares(auth);
-      const found = existing?.find((s) => s.market_address === row.market_address);
+      const found = existing?.find((s) => s.market_address === row.market_address && !s.is_multi);
       if (found) {
         setShareByMarket((prev) => ({ ...prev, [row.market_address]: found }));
         return;
@@ -819,6 +1052,75 @@ export default function App() {
     document.getElementById('bet')?.scrollIntoView({ behavior: 'smooth' });
   }
 
+  // Copy a shared multi bet slip into the slip: every leg whose
+  // market is still open, at the odds the slip was shared at.
+  // The odds lock again when the slip is placed, at the current
+  // odds, and the slip says so. Legs whose markets already
+  // closed are skipped, with a plain note. The copy is counted
+  // on the server.
+  async function copySharedMulti(): Promise<void> {
+    if (!sharedBet || !sharedBet.is_multi || !sharedBet.legs) return;
+    await copyShare(sharedBet.code);
+    setCopiedShared(true);
+    const openLegs = sharedBet.legs.filter((l) => l.close_ts > nowSecs);
+    const legs: SlipLeg[] = openLegs.map((l) => ({
+      marketAddress: l.market_address,
+      marketId: l.market_id,
+      series: l.series,
+      side: l.side,
+      odds: l.locked_odds_milli !== null && l.locked_odds_milli !== undefined
+        ? l.locked_odds_milli / 1000
+        : 1.9,
+      thresholdUsd: l.threshold_usd,
+      closeTs: l.close_ts,
+      question: `Will SOL close above $${l.threshold_usd.toFixed(2)} in ${l.series}?`,
+    }));
+    setSlipLegs(legs);
+    setMultiStake(String(sharedBet.stake_usdc));
+    setMultiConfirm(false);
+    if (openLegs.length < sharedBet.legs.length) {
+      setNotice('Some picks in this slip had already closed, so only the open ones were copied.');
+    }
+    document.getElementById('slip')?.scrollIntoView({ behavior: 'smooth' });
+  }
+
+  // Add the current market to the slip, at the live house odds
+  // shown now. Tapping the same pick again removes it, tapping
+  // the opposite side swaps it. One pick per market, at most 6
+  // picks per slip. Multi bets are house mode only, so the
+  // buttons only show on a house market.
+  function addToSlip(side: number): void {
+    if (!market || !house) return;
+    const odds = side === SIDE_YES ? house.yesOdds : house.noOdds;
+    const leg: SlipLeg = {
+      marketAddress: market.address.toBase58(),
+      marketId: Number(marketId),
+      series: series.label,
+      side,
+      odds,
+      thresholdUsd: Number(market.thresholdMicroUsd) / 1000000,
+      closeTs: Number(market.closeTs),
+      question: market.question,
+    };
+    setSlipLegs((prev) => {
+      const existing = prev.find((l) => l.marketAddress === leg.marketAddress);
+      if (existing && existing.side === side) {
+        return prev.filter((l) => l.marketAddress !== leg.marketAddress);
+      }
+      if (existing) {
+        return prev.map((l) => (l.marketAddress === leg.marketAddress ? leg : l));
+      }
+      if (prev.length >= MULTI_MAX_LEGS) return prev;
+      return [...prev, leg];
+    });
+    setMultiConfirm(false);
+  }
+
+  function removeSlipLeg(marketAddress: string): void {
+    setSlipLegs((prev) => prev.filter((l) => l.marketAddress !== marketAddress));
+    setMultiConfirm(false);
+  }
+
   async function copyLink(link: string): Promise<void> {
     try {
       await navigator.clipboard.writeText(link);
@@ -851,10 +1153,155 @@ export default function App() {
     }
   }
 
+  // After a cash out lands, tell the server to record it, with
+  // the amount the page showed when the cash out was confirmed.
+  // Without this the saved bet stays open, and when the market
+  // later resolves the refresh writes it as a full win or a loss.
+  async function recordCashOutNow(amountUsdc: number | null): Promise<void> {
+    if (!publicKey || !market || !position) return;
+    const auth = await getAuth();
+    if (!auth) return;
+    try {
+      const [posAddr] = positionPda(market.address, publicKey);
+      const bet: BetInput = {
+        market_address: market.address.toBase58(),
+        market_id: Number(marketId),
+        series: series.label,
+        mode: market.mode,
+        side: position.side,
+        stake_usdc: positionStakeUsdc,
+        locked_odds_milli: position.lockedOddsMilli > 0 ? position.lockedOddsMilli : null,
+        threshold_usd: Number(market.thresholdMicroUsd) / 1000000,
+        close_ts: Number(market.closeTs),
+      };
+      const saved = await recordCashOut(auth, bet, amountUsdc, undefined, posAddr.toBase58());
+      if (!saved) console.error('[Gerda] record cash out failed', market.address.toBase58());
+    } catch (e) {
+      console.error('[Gerda] record cash out failed', e instanceof Error ? e.message : 'unknown error');
+    }
+  }
+
+  // Save a multi bet slip that just landed, so My bets can show
+  // it from Supabase next time. The legs and the odds are read
+  // back from the multi account the program wrote, not from the
+  // slip preview, so the saved odds are the locked odds.
+  async function recordJustPlacedMulti(sig: string): Promise<void> {
+    if (!publicKey || placedMultiId.current === null) return;
+    const auth = await getAuth();
+    if (!auth) return;
+    try {
+      const conn = makeConnection();
+      const [multiAddr] = multiPda(publicKey, placedMultiId.current);
+      const info = await fetchAccountInfoWithRetry(conn, multiAddr, 1);
+      if (!info) {
+        console.error('[Gerda] record just placed multi failed, no multi account', multiAddr.toBase58());
+        return;
+      }
+      const multi = decodeMultiBet(multiAddr, info.data);
+      const bet: MultiBetInput = {
+        multi_address: multiAddr.toBase58(),
+        multi_id: Number(placedMultiId.current),
+        stake_usdc: Number(multi.stake) / 1000000,
+        combined_odds_milli: multi.combinedOddsMilli > 0 ? multi.combinedOddsMilli : null,
+        capped_payout_usdc: Number(multi.cappedPayout) / 1000000,
+        legs: multi.legs.map((l) => {
+          const slip = slipLegs.find((s) => s.marketAddress === l.market.toBase58());
+          return {
+            market_address: l.market.toBase58(),
+            market_id: slip ? slip.marketId : 0,
+            series: slip ? slip.series : '',
+            side: l.side,
+            locked_odds_milli: l.lockedOddsMilli > 0 ? l.lockedOddsMilli : null,
+            threshold_usd: slip ? slip.thresholdUsd : 0,
+            close_ts: slip ? slip.closeTs : 0,
+          };
+        }),
+      };
+      const saved = await recordMultiBet(auth, bet, sig);
+      if (!saved) console.error('[Gerda] record just placed multi failed', multiAddr.toBase58());
+    } catch (e) {
+      // Saving the slip is best effort here. The slip is on
+      // chain, and the next load reads it from Supabase only
+      // when it was saved, so a failed save here stays missing
+      // until the slip is placed again. It is logged, not silent.
+      console.error('[Gerda] record just placed multi failed', e instanceof Error ? e.message : 'unknown error');
+    }
+  }
+
+  // After a multi cash out lands, tell the server to record it,
+  // with the amount the page showed when the cash out was
+  // confirmed. Without this the saved slip stays open, and when
+  // the legs later resolve the refresh writes it as a full win
+  // or a loss.
+  async function recordMultiCashOutNow(
+    row: MultiBetRow,
+    amountUsdc: number | null,
+  ): Promise<void> {
+    if (!publicKey) return;
+    const auth = await getAuth();
+    if (!auth) return;
+    try {
+      const bet: MultiBetInput = {
+        multi_address: row.multi_address,
+        multi_id: row.multi_id,
+        stake_usdc: row.stake_usdc,
+        combined_odds_milli: row.combined_odds_milli,
+        capped_payout_usdc: row.capped_payout_usdc,
+        legs: row.legs.map((l) => ({
+          market_address: l.market_address,
+          market_id: l.market_id,
+          series: l.series,
+          side: l.side,
+          locked_odds_milli: l.locked_odds_milli,
+          threshold_usd: l.threshold_usd,
+          close_ts: l.close_ts,
+        })),
+      };
+      const saved = await recordMultiCashOut(auth, bet, amountUsdc, undefined);
+      if (!saved) console.error('[Gerda] record multi cash out failed', row.multi_address);
+    } catch (e) {
+      console.error('[Gerda] record multi cash out failed', e instanceof Error ? e.message : 'unknown error');
+    }
+  }
+
+  // Make a share code for one of My multi bets. An existing code
+  // for that slip is reused, so the same slip never gets two codes.
+  async function shareMyMulti(row: MultiBetRow): Promise<void> {
+    if (!publicKey) return;
+    const auth = await getAuth();
+    if (!auth) return;
+    setShareBusy(true);
+    try {
+      const bet: MultiBetInput = {
+        multi_address: row.multi_address,
+        multi_id: row.multi_id,
+        stake_usdc: row.stake_usdc,
+        combined_odds_milli: row.combined_odds_milli,
+        capped_payout_usdc: row.capped_payout_usdc,
+        legs: row.legs.map((l) => ({
+          market_address: l.market_address,
+          market_id: l.market_id,
+          series: l.series,
+          side: l.side,
+          locked_odds_milli: l.locked_odds_milli,
+          threshold_usd: l.threshold_usd,
+          close_ts: l.close_ts,
+        })),
+      };
+      const shared = await createMultiShare(auth, bet, undefined);
+      if (shared) setMultiShareByAddress((prev) => ({ ...prev, [row.multi_address]: shared }));
+      else setNotice('Could not make a share link, try again.');
+    } finally {
+      setShareBusy(false);
+    }
+  }
+
   async function run(
     label: string,
     build: () => Promise<Transaction>,
     targetMarket?: ReturnType<typeof decodeMarket>,
+    targetMultiAddress?: string,
+    multiCashOutValue?: number | null,
   ) {
     if (!publicKey) {
       setNotice('Connect a wallet first.');
@@ -868,10 +1315,26 @@ export default function App() {
       await confirmTransactionHttps(connection, sig);
       setNotice(`${label} confirmed.`);
       if (label === 'Place bet') await recordJustPlacedBet(sig);
+      if (label === 'Place multi bet') {
+        await recordJustPlacedMulti(sig);
+        setSlipLegs([]);
+        setMultiConfirm(false);
+      }
+      if (label === 'Cash out' && market) await recordCashOutNow(cashOutValue);
+      if (label === 'Cash out multi' && targetMultiAddress) {
+        const row = myMultis.find((m) => m.row.multi_address === targetMultiAddress)?.row;
+        if (row) await recordMultiCashOutNow(row, multiCashOutValue ?? null);
+        setMultiCashOutConfirm(null);
+      }
       if (label === 'Claim' && targetMarket) await refreshSavedBet(targetMarket);
       if (label === 'Claim' && !targetMarket && market) await refreshSavedBet(market);
+      if (label === 'Claim multi' && targetMultiAddress) {
+        const auth = await getAuth();
+        if (auth) await refreshMultiBet(auth, targetMultiAddress);
+      }
       await loadMarket();
       await loadMyBets();
+      await loadMyMultis();
       await refreshProfile();
     } catch {
       setNotice(`${label} failed, try again.`);
@@ -1011,6 +1474,34 @@ export default function App() {
   const canClaim =
     market !== null && market.status === 1 && position !== null &&
     !position.claimed && (wonCurrent || noWinner);
+  // Bet slip, multi bet. Picks whose markets closed while the
+  // slip was being built are dropped, with a plain note. A leg on
+  // the market shown now uses the live house odds, other legs
+  // keep the odds they were added at, and all odds lock again
+  // on chain when the slip is placed.
+  const prunedSlipCount = slipLegs.filter((l) => l.closeTs <= nowSecs).length;
+  const liveSlipLegs = slipLegs.filter((l) => l.closeTs > nowSecs);
+  const displaySlipLegs = liveSlipLegs.map((l) => {
+    if (market && l.marketAddress === market.address.toBase58() && house) {
+      return { ...l, odds: l.side === SIDE_YES ? house.yesOdds : house.noOdds };
+    }
+    return l;
+  });
+  const slipOdds = displaySlipLegs.map((l) => l.odds);
+  const slipCombined = combinedOdds(slipOdds);
+  const multiStakeNum = Number.parseFloat(multiStake) || 0;
+  const slipPayout = cappedPayoutUsdc(multiStakeNum, slipOdds);
+  const slipCapped = isCapped(multiStakeNum, slipOdds);
+  const slipEffective = effectiveOdds(multiStakeNum, slipOdds);
+  const slipMaxStake = maxStakeForCap(slipOdds);
+  const slipStakeOk =
+    multiStakeNum >= MULTI_MIN_STAKE_USDC && multiStakeNum <= MULTI_MAX_STAKE_USDC;
+  const canPlaceMulti =
+    publicKey !== null &&
+    liveSlipLegs.length >= MULTI_MIN_LEGS &&
+    liveSlipLegs.length <= MULTI_MAX_LEGS &&
+    slipStakeOk &&
+    !busy;
   const tapeText = livePrice
     ? `SOL $${livePrice.priceUsd.toFixed(2)}${pctText ? ` (${pctText})` : ''}  |  YES ${yesOdds}%  |  NO ${noOdds}%  |  THRESHOLD $${threshold !== null ? threshold.toFixed(2) : '?'}  |  CLOSES IN ${formatTimeLeft(timeLeft)}  |  `
     : `${priceError || 'LOADING LIVE SOL PRICE'}  |  `;
@@ -1062,6 +1553,36 @@ export default function App() {
           : null;
         const sharedOddsMoved = sharedBet.locked_odds_milli !== null && sharedBet.locked_odds_milli !== undefined &&
           sharedCurrentOdds !== null && Math.abs(sharedCurrentOdds - sharedBet.locked_odds_milli / 1000) >= 0.01;
+        if (sharedBet.is_multi && sharedBet.legs) {
+          const lastClose = Math.max(...sharedBet.legs.map((l) => l.close_ts));
+          const sharedMultiExpired = sharedBet.expired ?? nowSecs >= lastClose;
+          return (
+            <section className="card" id="shared">
+              <h2>Shared multi bet</h2>
+              <p>{sharedBet.legs.length} picks · Total odds {sharedBet.combined_odds_milli ? formatOdds(sharedBet.combined_odds_milli / 1000) : ''} · Stake {sharedBet.stake_usdc.toFixed(2)} USDC{sharedBet.capped_payout_usdc !== null && sharedBet.capped_payout_usdc !== undefined ? ` · You could win ${sharedBet.capped_payout_usdc.toFixed(2)} USDC` : ''} if all picks win.</p>
+              {sharedBet.legs.map((l) => (
+                <p key={l.market_address}>Will SOL close above ${l.threshold_usd.toFixed(2)} in {l.series}? {l.side === SIDE_YES ? 'Yes' : 'No'} {l.locked_odds_milli !== null && l.locked_odds_milli !== undefined ? formatOdds(l.locked_odds_milli / 1000) : ''} · Closes {new Date(l.close_ts * 1000).toLocaleString()}</p>
+              ))}
+              {!sharedMultiExpired && (
+                <div>
+                  <button className="btn green" disabled={!!busy} onClick={copySharedMulti}>
+                    Copy this slip
+                  </button>
+                  <p>Copy this slip fills in the same picks and stake, {sharedBet.stake_usdc.toFixed(2)} USDC, at the current odds. All picks must win.</p>
+                  {copiedShared && (
+                    <p>Copied. Your bet slip is filled in with the same picks and stake, at the current odds.</p>
+                  )}
+                  {!publicKey && (
+                    <p>Connect a wallet to place this slip.</p>
+                  )}
+                </div>
+              )}
+              {sharedMultiExpired && (
+                <p>This slip has closed. The result will show under My multi bets once it settles.</p>
+              )}
+            </section>
+          );
+        }
         return (
           <section className="card" id="shared">
             <h2>Shared bet</h2>
@@ -1204,6 +1725,17 @@ export default function App() {
             <button type="button" className={`side yes ${betSide === SIDE_YES ? '' : 'off'}`} onClick={() => setBetSide(SIDE_YES)}>YES · {yesOdds}%</button>
             <button type="button" className={`side no ${betSide === SIDE_NO ? '' : 'off'}`} onClick={() => setBetSide(SIDE_NO)}>NO · {noOdds}%</button>
           </div>
+          {isHouse && house && (
+            <div>
+              <button type="button" className="btn" disabled={!publicKey || !!busy} onClick={() => addToSlip(SIDE_YES)}>
+                {slipLegs.some((l) => l.marketAddress === market.address.toBase58() && l.side === SIDE_YES) ? 'Remove Yes from slip' : 'Add Yes to slip'}
+              </button>{' '}
+              <button type="button" className="btn" disabled={!publicKey || !!busy} onClick={() => addToSlip(SIDE_NO)}>
+                {slipLegs.some((l) => l.marketAddress === market.address.toBase58() && l.side === SIDE_NO) ? 'Remove No from slip' : 'Add No to slip'}
+              </button>
+              <p>Add a pick to your multi bet slip. One slip, several picks, one stake, all picks must win.</p>
+            </div>
+          )}
           {house && (
             <div className="house-odds">
               <div className="house-odds-title">House odds, {isHouse ? 'live' : 'v2 preview'}</div>
@@ -1249,6 +1781,73 @@ export default function App() {
           </button>
         </section>
       )}
+
+      <section className="card" id="slip">
+        <h2>Bet slip, multi bet</h2>
+        {prunedSlipCount > 0 && (
+          <p>A pick closed while you were building this slip, so it was removed.</p>
+        )}
+        {displaySlipLegs.length === 0 && (
+          <p>No picks yet. Tap Add to slip on any market to start your slip.</p>
+        )}
+        {displaySlipLegs.map((l) => (
+          <div key={l.marketAddress} style={{ borderTop: '1px solid #333', paddingTop: 8, marginTop: 8 }}>
+            <h3 style={{ marginBottom: 4 }}>{l.question}</h3>
+            <p>Your pick: {l.side === SIDE_YES ? 'Yes' : 'No'} · {formatOdds(l.odds)} · Closes {new Date(l.closeTs * 1000).toLocaleTimeString()}</p>
+            <button className="btn" type="button" onClick={() => removeSlipLeg(l.marketAddress)}>Remove</button>
+          </div>
+        ))}
+        {displaySlipLegs.length === 1 && (
+          <p>Add at least one more pick to make a multi bet, or place this as a single bet.</p>
+        )}
+        {displaySlipLegs.length >= MULTI_MIN_LEGS && (
+          <div>
+            <p>{displaySlipLegs.length} picks · Total odds {formatOdds(slipCombined)}{slipCapped ? ` · Effective odds ${formatOdds(slipEffective)}` : ''}</p>
+            <label>Stake (USDC)</label>
+            <input value={multiStake} onChange={(e) => { setMultiStake(e.target.value); setMultiConfirm(false); }} />
+            {!slipStakeOk && (
+              <p>Stake is {MULTI_MIN_STAKE_USDC} to {MULTI_MAX_STAKE_USDC} USDC per slip.</p>
+            )}
+            <p>You could win {slipPayout.toFixed(2)} USDC if all picks win.</p>
+            {slipCapped && (
+              <p>Your payout is capped at {MULTI_MAX_PAYOUT_USDC} USDC. Lower your stake or remove a pick to use your full odds.</p>
+            )}
+            {!slipCapped && multiStakeNum > 0 && (
+              <p>The cap starts to bind above {slipMaxStake.toFixed(2)} USDC stake for these picks.</p>
+            )}
+            {!multiConfirm ? (
+              <button className="btn green" disabled={!canPlaceMulti} onClick={() => setMultiConfirm(true)}>
+                Place multi bet
+              </button>
+            ) : (
+              <div>
+                <p>Place this slip? {displaySlipLegs.length} picks · Total odds {formatOdds(slipCombined)} · Stake {multiStakeNum.toFixed(2)} USDC · You could win {slipPayout.toFixed(2)} USDC if all picks win. All picks must win, one loss ends the slip.</p>
+                <button
+                  className="btn green"
+                  disabled={!canPlaceMulti}
+                  onClick={() => {
+                    const id = BigInt(Date.now()) * 1000n + BigInt(Math.floor(Math.random() * 1000));
+                    placedMultiId.current = id;
+                    const legs = liveSlipLegs.map((l) => ({ market: new PublicKey(l.marketAddress), side: l.side }));
+                    run('Place multi bet', async () => {
+                      const tx = new Transaction().add(
+                        await placeMultiBetIx(publicKey!, id, usdcToBaseUnits(multiStake), legs),
+                      );
+                      return tx;
+                    });
+                  }}
+                >
+                  {busy === 'Place multi bet' ? 'Working' : 'Yes, place this slip'}
+                </button>{' '}
+                <button className="btn" type="button" disabled={!!busy} onClick={() => setMultiConfirm(false)}>Keep building</button>
+              </div>
+            )}
+            {!publicKey && (
+              <p>Connect a wallet to place this slip.</p>
+            )}
+          </div>
+        )}
+      </section>
 
       {canCashOut && (
         <section className="card" id="cashout">
@@ -1319,7 +1918,7 @@ export default function App() {
               {signedIn.profile.referred_by && (
                 <p>Signed up with a referral code.</p>
               )}
-              <p>{signedIn.profile.total_bets} {signedIn.profile.total_bets === 1 ? 'bet' : 'bets'} · {signedIn.profile.total_wins} won · {signedIn.profile.total_losses} lost · {signedIn.profile.total_volume_usdc.toFixed(2)} USDC staked in total.</p>
+              <p>{signedIn.profile.total_bets} {signedIn.profile.total_bets === 1 ? 'bet' : 'bets'} · {signedIn.profile.total_wins} won · {signedIn.profile.total_losses} lost{signedIn.profile.total_cashed_out > 0 ? ` · ${signedIn.profile.total_cashed_out} cashed out` : ''} · {signedIn.profile.total_volume_usdc.toFixed(2)} USDC staked in total.</p>
               <button className="btn" type="button" onClick={refreshProfile}>Refresh</button>{' '}
               <button className="btn" type="button" onClick={signOutNow}>Sign out</button>
             </div>
@@ -1335,6 +1934,7 @@ export default function App() {
             const prevStake = Number(prevPos.amountYes + prevPos.amountNo) / 1000000;
             const prevOdds = prevPos.lockedOddsMilli > 0 ? prevPos.lockedOddsMilli / 1000 : null;
             const prevWon = prev.status === 1 && prev.winningSide === prevPos.side;
+            const prevCashedOut = row.status === 'cashed_out';
             const prevNoWinner = prev.mode !== MODE_HOUSE && prev.status === 1 &&
               ((prev.winningSide === SIDE_YES && prev.totalYes === 0n) ||
                 (prev.winningSide === SIDE_NO && prev.totalNo === 0n));
@@ -1358,10 +1958,12 @@ export default function App() {
                 <h3 style={{ marginBottom: 4 }}>{prev.question}</h3>
                 <p>Closed: {new Date(Number(prev.closeTs) * 1000).toLocaleString()} · Threshold: {microUsdToUsd(prev.thresholdMicroUsd)}</p>
                 <p>Your bet: {prevPos.side === SIDE_YES ? 'Yes' : 'No'} {prevStake.toFixed(2)} USDC{prevOdds !== null ? ` at ${formatOdds(prevOdds)}` : ''}</p>
-                {prev.status === 1 && (
+                {prevCashedOut ? (
+                  <p>Result: you cashed out{row.cashout_usdc !== null && row.cashout_usdc !== undefined ? ` for ${row.cashout_usdc.toFixed(2)} USDC` : ''}.</p>
+                ) : prev.status === 1 ? (
                   <p>Result: {prev.winningSide === SIDE_YES ? 'Yes' : 'No'} won at {microUsdToUsd(prev.resolvedPriceMicroUsd)}. {prevIsRefund ? 'No one bet on the winning side, so you get a full refund.' : prevWon ? (prevPayout !== null ? `You won ${prevPayout.toFixed(2)} USDC.` : 'You won.') : 'You lost.'}{prevPos.claimed ? ' Claimed.' : ''}</p>
-                )}
-                {prev.status === 0 && (
+                ) : null}
+                {!prevCashedOut && prev.status === 0 && (
                   <p>Result: waiting to settle.</p>
                 )}
                 <button className="btn" disabled={!publicKey || !!busy || !prevCanSettle} onClick={() => resolveMarket(prev)}>Settle</button>{' '}
@@ -1369,6 +1971,158 @@ export default function App() {
                 <button className="btn" disabled={!publicKey || !!shareBusy} onClick={() => shareMyBet(row)}>Share</button>
                 {shareByMarket[row.market_address] && (
                   <p>Share link: {shareByMarket[row.market_address].link} <button className="btn" type="button" onClick={() => copyLink(shareByMarket[row.market_address].link)}>Copy link</button></p>
+                )}
+              </div>
+            );
+          })}
+        </section>
+      )}
+
+      {publicKey && myMultis.length > 0 && (
+        <section className="card" id="mymultis">
+          <h2>My multi bets</h2>
+          <p>All your multi bet slips, newest first. One slip, one stake, all picks must win.</p>
+          {myMultis.map(({ row, legs }) => {
+            const results = legs.map(({ leg, market: legMarket }) =>
+              legMarket
+                ? legResult(legMarket.status, legMarket.winningSide, leg.side)
+                : (leg.result as 'pending' | 'won' | 'lost' | 'void'),
+            );
+            const progress = multiProgress(results);
+            const multiCanClaim =
+              progress.allWon && !row.claimed && row.status !== 'claimed' && row.status !== 'cashed_out';
+            const multiPayout =
+              row.payout_usdc !== null && row.payout_usdc !== undefined
+                ? row.payout_usdc
+                : row.capped_payout_usdc;
+            // Cash out, whole slip, while every leg market is still
+            // open. Current combined odds come from the live price
+            // and each leg market, same formula as the program, no
+            // sentiment, because the program does not take it.
+            const multiLockedCombined = row.legs.reduce(
+              (acc, l) => acc * ((l.locked_odds_milli ?? 0) / 1000),
+              1,
+            );
+            const multiCurrentOdds = legs.map(({ leg, market: legMarket }) => {
+              if (!legMarket || !livePrice) return null;
+              const timeLeftLeg = Number(legMarket.closeTs) - nowSecs;
+              if (timeLeftLeg <= 0) return null;
+              const o = houseOdds({
+                livePriceUsd: livePrice.priceUsd,
+                thresholdUsd: Number(legMarket.thresholdMicroUsd) / 1000000,
+                timeLeftSecs: timeLeftLeg,
+                totalYesUsdc: Number(legMarket.totalYes) / 1000000,
+                totalNoUsdc: Number(legMarket.totalNo) / 1000000,
+              });
+              return leg.side === SIDE_YES ? o.yesOdds : o.noOdds;
+            });
+            const multiCurrentCombined = multiCurrentOdds.some((o) => o === null)
+              ? null
+              : combinedOdds(multiCurrentOdds as number[]);
+            const multiCashOutValue =
+              multiCurrentCombined !== null && row.capped_payout_usdc !== null && row.capped_payout_usdc !== undefined
+                ? multiCashOutFor(row.stake_usdc, multiLockedCombined, multiCurrentCombined, row.capped_payout_usdc)
+                : null;
+            const multiAllOpen = legs.every(
+              ({ market: legMarket }) =>
+                legMarket !== null && legMarket.status === 0 && Number(legMarket.closeTs) > nowSecs,
+            );
+            const multiCanCashOut =
+              row.status === 'open' && multiAllOpen && multiCashOutValue !== null && multiCashOutValue > 0;
+            return (
+              <div key={row.multi_address} style={{ borderTop: '1px solid #333', paddingTop: 12, marginTop: 12 }}>
+                <h3 style={{ marginBottom: 4 }}>Multi bet, {row.legs.length} picks</h3>
+                <p>Stake {row.stake_usdc.toFixed(2)} USDC{row.combined_odds_milli !== null && row.combined_odds_milli !== undefined ? ` · Total odds ${formatOdds(row.combined_odds_milli / 1000)}` : ''}{row.capped_payout_usdc !== null && row.capped_payout_usdc !== undefined ? ` · You could win ${row.capped_payout_usdc.toFixed(2)} USDC` : ''}</p>
+                {legs.map(({ leg, market: legMarket }, i) => {
+                  const legCanSettle =
+                    legMarket !== null && legMarket.status === 0 &&
+                    nowSecs >= Number(legMarket.closeTs) &&
+                    nowSecs <= Number(legMarket.closeTs) + RESOLVE_WINDOW;
+                  return (
+                    <div key={leg.market_address}>
+                      <p>Will SOL close above ${leg.threshold_usd.toFixed(2)} in {leg.series}? {leg.side === SIDE_YES ? 'Yes' : 'No'} {leg.locked_odds_milli !== null && leg.locked_odds_milli !== undefined ? formatOdds(leg.locked_odds_milli / 1000) : ''} · {results[i] === 'won' ? 'Won' : results[i] === 'lost' ? 'Lost' : results[i] === 'void' ? 'Void, market cancelled' : 'Waiting for result'}</p>
+                      {legCanSettle && legMarket && (
+                        <button className="btn" disabled={!publicKey || !!busy} onClick={() => resolveMarket(legMarket)}>Settle</button>
+                      )}
+                    </div>
+                  );
+                })}
+                {row.status === 'claimed' ? (
+                  <p>Result: claimed{multiPayout !== null && multiPayout !== undefined ? ` ${multiPayout.toFixed(2)} USDC` : ''}.</p>
+                ) : row.status === 'cashed_out' ? (
+                  <p>Result: you cashed out{row.cashout_usdc !== null && row.cashout_usdc !== undefined ? ` for ${row.cashout_usdc.toFixed(2)} USDC` : ''}.</p>
+                ) : row.status === 'refunded' ? (
+                  <p>Result: all picks were void, so you got your stake back.</p>
+                ) : row.status === 'lost' ? (
+                  <p>Result: {progressText(progress)}</p>
+                ) : (
+                  <p>Result: {progressText(progress)}</p>
+                )}
+                {multiCanCashOut && multiCashOutValue !== null && (
+                  <div>
+                    {!multiCashOutConfirm || multiCashOutConfirm !== row.multi_address ? (
+                      <button className="btn" disabled={!publicKey || !!busy} onClick={() => setMultiCashOutConfirm(row.multi_address)}>
+                        Cash out for {multiCashOutValue.toFixed(2)} USDC
+                      </button>
+                    ) : (
+                      <div>
+                        <p>Confirm cash out for {multiCashOutValue.toFixed(2)} USDC? Cash out now and that is it, you cannot claim later.</p>
+                        <button
+                          className="btn amber"
+                          disabled={!publicKey || !!busy}
+                          onClick={() => {
+                            run(
+                              'Cash out multi',
+                              async () => {
+                                const tx = new Transaction().add(
+                                  await cashOutMultiIx(
+                                    publicKey!,
+                                    new PublicKey(row.multi_address),
+                                    row.legs.map((l) => new PublicKey(l.market_address)),
+                                  ),
+                                );
+                                return tx;
+                              },
+                              undefined,
+                              row.multi_address,
+                              multiCashOutValue,
+                            );
+                          }}
+                        >
+                          {busy === 'Cash out multi' ? 'Working' : 'Yes, cash out now'}
+                        </button>{' '}
+                        <button className="btn" type="button" disabled={!!busy} onClick={() => setMultiCashOutConfirm(null)}>Keep my slip</button>
+                      </div>
+                    )}
+                  </div>
+                )}{' '}
+                <button
+                  className="btn green"
+                  disabled={!publicKey || !!busy || !multiCanClaim}
+                  onClick={() => {
+                    if (!multiCanClaim) return;
+                    run(
+                      'Claim multi',
+                      async () => {
+                        const tx = new Transaction().add(
+                          await claimMultiIx(
+                            publicKey!,
+                            new PublicKey(row.multi_address),
+                            row.legs.map((l) => new PublicKey(l.market_address)),
+                          ),
+                        );
+                        return tx;
+                      },
+                      undefined,
+                      row.multi_address,
+                    );
+                  }}
+                >
+                  Claim winnings
+                </button>{' '}
+                <button className="btn" disabled={!publicKey || !!shareBusy} onClick={() => shareMyMulti(row)}>Share</button>
+                {multiShareByAddress[row.multi_address] && (
+                  <p>Share link: {multiShareByAddress[row.multi_address].link} <button className="btn" type="button" onClick={() => copyLink(multiShareByAddress[row.multi_address].link)}>Copy link</button></p>
                 )}
               </div>
             );

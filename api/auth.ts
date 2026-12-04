@@ -64,7 +64,8 @@
 // Totals are always counted from the bets table, never added up
 // step by step, so a bet can never be counted twice: a wallet
 // with 3 bets, 2 won and 1 lost, always reads 3, 2, 1, however
-// many times the profile is read.
+// many times the profile is read. A cashed out bet is counted
+// separately, never as a win and never as a loss.
 //
 // No new dependencies. Global fetch only, plus the global
 // WebCrypto for ed25519 signature checks and random codes.
@@ -298,6 +299,7 @@ function publicProfile(row: any): any {
     total_volume_usdc: Number(row.total_volume_usdc ?? 0),
     total_wins: Number(row.total_wins ?? 0),
     total_losses: Number(row.total_losses ?? 0),
+    total_cashed_out: Number(row.total_cashed_out ?? 0),
     referral_code: row.referral_code ?? null,
     referred_by: row.referred_by ?? null,
   };
@@ -321,28 +323,38 @@ async function findByReferralCode(code: string): Promise<any | null> {
   return rows[0];
 }
 
-// Count totals fresh from the bets table, so a bet can never be
-// counted twice, and write them back to the users row.
-async function syncTotals(wallet: string): Promise<{ totalBets: number; totalVolume: number; totalWins: number; totalLosses: number }> {
+// Count totals fresh from the bets and multi_bets tables, so
+// a bet can never be counted twice, and write them back to the
+// users row. A cashed out bet is counted separately, never as a
+// win and never as a loss. It is not written back: the users
+// table has no total_cashed_out column, the count is only in
+// the profile reply, so the profile read below overrides it
+// from here. A multi bet slip counts as one bet, with its one
+// stake, same as a single bet.
+async function syncTotals(wallet: string): Promise<{ totalBets: number; totalVolume: number; totalWins: number; totalLosses: number; totalCashedOut: number }> {
   let totalBets = 0;
   let totalVolume = 0;
   let totalWins = 0;
   let totalLosses = 0;
-  let offset = 0;
-  for (;;) {
-    const rows = await sb(
-      `bets?wallet_address=eq.${encodeURIComponent(wallet)}&select=status,stake_usdc&order=id.asc&limit=${PAGE_SIZE}&offset=${offset}`,
-      'GET',
-    );
-    if (!Array.isArray(rows) || rows.length === 0) break;
-    for (const row of rows) {
-      totalBets += 1;
-      totalVolume += Number(row.stake_usdc ?? 0);
-      if (row.status === 'won' || row.status === 'claimed') totalWins += 1;
-      if (row.status === 'lost') totalLosses += 1;
+  let totalCashedOut = 0;
+  for (const table of ['bets', 'multi_bets']) {
+    let offset = 0;
+    for (;;) {
+      const rows = await sb(
+        `${table}?wallet_address=eq.${encodeURIComponent(wallet)}&select=status,stake_usdc&order=id.asc&limit=${PAGE_SIZE}&offset=${offset}`,
+        'GET',
+      );
+      if (!Array.isArray(rows) || rows.length === 0) break;
+      for (const row of rows) {
+        totalBets += 1;
+        totalVolume += Number(row.stake_usdc ?? 0);
+        if (row.status === 'won' || row.status === 'claimed') totalWins += 1;
+        if (row.status === 'lost') totalLosses += 1;
+        if (row.status === 'cashed_out') totalCashedOut += 1;
+      }
+      if (rows.length < PAGE_SIZE) break;
+      offset += PAGE_SIZE;
     }
-    if (rows.length < PAGE_SIZE) break;
-    offset += PAGE_SIZE;
   }
   await sb(`users?wallet_address=eq.${encodeURIComponent(wallet)}`, 'PATCH', {
     total_bets: totalBets,
@@ -351,7 +363,7 @@ async function syncTotals(wallet: string): Promise<{ totalBets: number; totalVol
     total_losses: totalLosses,
     last_seen: new Date().toISOString(),
   });
-  return { totalBets, totalVolume, totalWins, totalLosses };
+  return { totalBets, totalVolume, totalWins, totalLosses, totalCashedOut };
 }
 
 async function register(
@@ -428,9 +440,11 @@ async function register(
 async function profile(wallet: string): Promise<any> {
   const existing = await findUser(wallet);
   if (!existing) throw new Error('Not signed up yet, sign in first');
-  await syncTotals(wallet);
+  const counts = await syncTotals(wallet);
   const fresh = await findUser(wallet);
-  return publicProfile(fresh ?? existing);
+  const shown = publicProfile(fresh ?? existing);
+  shown.total_cashed_out = counts.totalCashedOut;
+  return shown;
 }
 
 export default async function handler(req: any, res: any): Promise<void> {

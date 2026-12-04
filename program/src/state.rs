@@ -112,6 +112,35 @@ pub const HOUSE_CASHOUT_FEE_BPS: u64 = 500; // 5 percent house cut on cash out
 /// HousePool PDA seed.
 pub const HOUSE_SEED: &[u8] = b"house";
 
+/// Multi bet (accumulator) limits, decided 4 Dec 2026.
+/// One slip, one stake, combined odds multiply, max payout
+/// 100 USDC per slip. The 100 USDC cap is per slip, it is not
+/// the pool target: the house pool has no target, keep claiming
+/// devnet USDC from the Circle faucet and sending it to the
+/// pool until Superfly says stop.
+pub const MULTI_SEED: &[u8] = b"multi";
+pub const MULTI_MAX_LEGS: usize = 6;
+pub const MULTI_MIN_LEGS: usize = 2;
+pub const MULTI_MIN_STAKE_BASE: u64 = 1_000_000; // 1 USDC
+pub const MULTI_MAX_STAKE_BASE: u64 = 50_000_000; // 50 USDC per slip
+pub const MULTI_MAX_PAYOUT_BASE: u64 = 100_000_000; // 100 USDC max payout
+pub const MULTI_MAX_COMBINED_ODDS_MILLI: u32 = 1_000_000; // 1000x, display cap
+/// Borsh size of a MultiBet account: 62 byte header + 6 legs of 38 bytes.
+pub const MULTI_BET_LEN: usize = 290;
+
+/// Multi bet status.
+pub const MULTI_STATUS_OPEN: u8 = 0;
+pub const MULTI_STATUS_LOST: u8 = 1;
+pub const MULTI_STATUS_CLAIMED: u8 = 2;
+pub const MULTI_STATUS_CASHED_OUT: u8 = 3;
+pub const MULTI_STATUS_REFUNDED: u8 = 4;
+
+/// Leg result, written onto the slip when the leg market settles.
+pub const MULTI_LEG_PENDING: u8 = 0;
+pub const MULTI_LEG_WON: u8 = 1;
+pub const MULTI_LEG_LOST: u8 = 2;
+pub const MULTI_LEG_VOID: u8 = 3;
+
 /// Bet side.
 pub const SIDE_YES: u8 = 1;
 pub const SIDE_NO: u8 = 2;
@@ -313,6 +342,92 @@ impl Position {
     }
 }
 
+/// One leg of a multi bet: one market, one side, odds locked at
+/// placement. 38 bytes Borsh: market 32, side 1, locked odds 4,
+/// result 1.
+#[derive(BorshSerialize, BorshDeserialize, Debug, Clone, PartialEq, Eq)]
+pub struct MultiLeg {
+    pub market: Pubkey,
+    pub side: u8,
+    pub locked_odds_milli: u32,
+    pub result: u8,
+}
+
+impl MultiLeg {
+    pub fn new(market: Pubkey, side: u8, locked_odds_milli: u32) -> Self {
+        Self {
+            market,
+            side,
+            locked_odds_milli,
+            result: MULTI_LEG_PENDING,
+        }
+    }
+}
+
+/// Multi bet (accumulator) account, 290 bytes Borsh.
+///
+/// One record per slip, not one position per market. It holds the
+/// owner, the single stake, the locked odds for each leg, the
+/// combined odds, the capped payout agreed at placement, and the
+/// list of legs. Each leg points to its market, but the bet itself
+/// is one record with one status: Open, Lost, Claimed, CashedOut
+/// or Refunded. Placement is all or nothing, claim is one payment
+/// for the whole slip, and leg results are written onto the slip
+/// as markets settle.
+///
+/// Field sizes: discriminator 8, owner 32, stake 8,
+/// combined_odds_milli 4, capped_payout 8, leg_count 1, status 1,
+/// legs 6 x 38. Total: 290.
+#[derive(BorshSerialize, BorshDeserialize, Debug, Clone, PartialEq, Eq)]
+pub struct MultiBet {
+    pub discriminator: [u8; 8],
+    pub owner: Pubkey,
+    pub stake: u64,
+    pub combined_odds_milli: u32,
+    pub capped_payout: u64,
+    pub leg_count: u8,
+    pub status: u8,
+    pub legs: [MultiLeg; MULTI_MAX_LEGS],
+}
+
+impl MultiBet {
+    pub const DISCRIMINATOR: [u8; 8] = *b"PREDMULT";
+
+    pub fn new(
+        owner: Pubkey,
+        stake: u64,
+        combined_odds_milli: u32,
+        capped_payout: u64,
+        legs: [MultiLeg; MULTI_MAX_LEGS],
+        leg_count: u8,
+    ) -> Self {
+        Self {
+            discriminator: Self::DISCRIMINATOR,
+            owner,
+            stake,
+            combined_odds_milli,
+            capped_payout,
+            leg_count,
+            status: MULTI_STATUS_OPEN,
+            legs,
+        }
+    }
+
+    pub fn is_settled(&self) -> bool {
+        self.status != MULTI_STATUS_OPEN
+    }
+
+    pub fn legs(&self) -> &[MultiLeg] {
+        &self.legs[..self.leg_count as usize]
+    }
+
+    /// Gross payout if the slip wins in full, house mode:
+    /// the capped payout agreed at placement.
+    pub fn payout(&self) -> u64 {
+        self.capped_payout
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -343,6 +458,31 @@ mod tests {
         assert_eq!(p.stake(), 0);
         assert!(!p.is_claimed());
         assert_eq!(p.locked_odds_milli, 0);
+    }
+
+    #[test]
+    fn multi_bet_borsh_size_is_290() {
+        let legs = [
+            MultiLeg::new(Pubkey::new_unique(), SIDE_YES, 1810),
+            MultiLeg::new(Pubkey::new_unique(), SIDE_NO, 1700),
+            MultiLeg::new(Pubkey::new_unique(), SIDE_YES, 1900),
+            MultiLeg::new(Pubkey::new_unique(), SIDE_YES, 0),
+            MultiLeg::new(Pubkey::new_unique(), SIDE_YES, 0),
+            MultiLeg::new(Pubkey::new_unique(), SIDE_YES, 0),
+        ];
+        let m = MultiBet::new(
+            Pubkey::new_unique(),
+            10_000_000,
+            5814,
+            58_140_000,
+            legs,
+            3,
+        );
+        let bytes = borsh::to_vec(&m).unwrap();
+        assert_eq!(bytes.len(), MULTI_BET_LEN, "MultiBet must be 290 bytes");
+        assert_eq!(m.legs().len(), 3);
+        assert!(!m.is_settled());
+        assert_eq!(m.payout(), 58_140_000);
     }
 
     #[test]

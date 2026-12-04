@@ -8,7 +8,7 @@
 //! 13NXgDuZUdnjrRcmbDhQUhcoa6fGBcjr8dKh7HfvCpjv
 //!
 //! Seven instructions: CreateMarket, PlaceBet, Resolve, CancelStale,
-//! Claim, CashOut, FundPool.
+//! Claim, CashOut, FundPool, PlaceMultiBet, ClaimMulti, CashOutMulti.
 //! Full spec, account layouts, seeds and deploy steps: SPEC.md and README.md.
 
 #![allow(unexpected_cfgs)]

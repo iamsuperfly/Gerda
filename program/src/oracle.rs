@@ -229,9 +229,101 @@ pub fn cashout_payout(
         .saturating_div(10000);
     Ok(std::cmp::min(value, full) as u64)
 }
-/// `amount` is the winner's stake on the winning side, `total_winning` the
-/// total staked on the winning side, `pot` the whole pot. Integer division:
-/// a few base units of dust can remain in the vault, by design.
+/// Combined odds for a multi bet, in milli odds (odds x 1000).
+/// Leg odds multiply, they do not add. 1.19 x 1.44 x 2.81 = 4.82x.
+/// The stored value is capped at 1000x for display, the payout
+/// helper below uses the uncapped product, so the cap on odds
+/// never changes what a slip pays.
+pub fn combined_odds_milli(leg_odds_milli: &[u32]) -> u32 {
+    let raw = combined_odds_raw_milli(leg_odds_milli);
+    std::cmp::min(raw, crate::state::MULTI_MAX_COMBINED_ODDS_MILLI as u128) as u32
+}
+
+/// Raw combined odds in milli, uncapped, as u128. Product of the
+/// leg odds divided by 1000 for each leg after the first.
+pub fn combined_odds_raw_milli(leg_odds_milli: &[u32]) -> u128 {
+    if leg_odds_milli.is_empty() {
+        return 0;
+    }
+    let mut prod: u128 = 1;
+    for o in leg_odds_milli {
+        prod = prod.saturating_mul(*o as u128);
+    }
+    let divisor = 1000u128.saturating_pow((leg_odds_milli.len() - 1) as u32);
+    prod / divisor
+}
+
+/// Payout for a multi bet: stake x combined odds, capped at
+/// 100 USDC per slip. The cap is per slip, it is not the pool
+/// target. Effective odds are the final payout divided by stake.
+pub fn multi_capped_payout(stake: u64, leg_odds_milli: &[u32]) -> u64 {
+    if leg_odds_milli.is_empty() || stake == 0 {
+        return 0;
+    }
+    let mut prod: u128 = stake as u128;
+    for o in leg_odds_milli {
+        prod = prod.saturating_mul(*o as u128);
+    }
+    let divisor = 1000u128.saturating_pow(leg_odds_milli.len() as u32);
+    let raw = prod / divisor;
+    std::cmp::min(raw, crate::state::MULTI_MAX_PAYOUT_BASE as u128) as u64
+}
+
+/// Outcome of a multi bet claim, from the leg results.
+/// Each leg is (locked_odds_milli, result): 0 market still open,
+/// 1 resolved and the leg won, 2 resolved and the leg lost,
+/// 3 market cancelled, leg void. All legs must win. One loss
+/// ends the slip. A void leg is removed from the maths and the
+/// payout is worked out on the legs that are left, still under
+/// the 100 USDC cap. All legs void means a full stake refund.
+pub enum MultiClaimOutcome {
+    NotReady,
+    Lost,
+    Won(u64),
+    Refunded(u64),
+}
+
+pub fn multi_claim_outcome(stake: u64, legs: &[(u32, u8)]) -> MultiClaimOutcome {
+    if legs.iter().any(|(_, r)| *r == crate::state::MULTI_LEG_PENDING) {
+        return MultiClaimOutcome::NotReady;
+    }
+    if legs.iter().any(|(_, r)| *r == crate::state::MULTI_LEG_LOST) {
+        return MultiClaimOutcome::Lost;
+    }
+    let remaining: Vec<u32> = legs
+        .iter()
+        .filter(|(_, r)| *r == crate::state::MULTI_LEG_WON)
+        .map(|(o, _)| *o)
+        .collect();
+    if remaining.is_empty() {
+        return MultiClaimOutcome::Refunded(stake);
+    }
+    MultiClaimOutcome::Won(multi_capped_payout(stake, &remaining))
+}
+
+/// Multi cash out: the house buys the whole slip back before any
+/// leg closes, at the current combined odds, with a 5 percent cut.
+/// cashout = stake x locked_combined / current_combined x 0.95,
+/// capped at the capped payout, floor 0. Same 5 percent discount
+/// as a single cash out. locked and current combined odds are the
+/// raw milli products, u128, so a combined odds over 1000x still
+/// prices the cash out right.
+pub fn multi_cashout_payout(
+    stake: u64,
+    locked_combined_milli: u128,
+    current_combined_milli: u128,
+    capped_payout: u64,
+) -> Result<u64, PredictionMarketError> {
+    if locked_combined_milli == 0 || current_combined_milli == 0 {
+        return Err(PredictionMarketError::ArithmeticOverflow);
+    }
+    let value = (stake as u128)
+        .saturating_mul(locked_combined_milli)
+        .saturating_mul(9500)
+        .saturating_div(current_combined_milli)
+        .saturating_div(10000);
+    Ok(std::cmp::min(value, capped_payout as u128) as u64)
+}
 pub fn parimutuel_share(
     amount: u64,
     total_winning: u64,
@@ -431,6 +523,103 @@ mod tests {
         // Cash out, price moved against you: bet 10 at 2.81, now 5.00,
         // value 10 x 2.81 / 5.00 x 0.95 = 5.34 USDC.
         assert_eq!(cashout_payout(10_000_000, 2810, 5000).unwrap(), 5_339_000);
+    }
+
+    #[test]
+    fn multi_combined_odds_and_cap() {
+        // Design example: 1.19 x 1.44 x 2.81 = 4.82x, 5 USDC pays 24.08 USDC.
+        assert_eq!(combined_odds_milli(&[1190, 1440, 2810]), 4815);
+        assert_eq!(multi_capped_payout(5_000_000, &[1190, 1440, 2810]), 24_076_080);
+        // Design table: 1.80, 1.70 at 10 USDC pays 30.60, under the cap.
+        assert_eq!(combined_odds_milli(&[1800, 1700]), 3060);
+        assert_eq!(multi_capped_payout(10_000_000, &[1800, 1700]), 30_600_000);
+        // 1.80, 1.70, 1.90 at 10 USDC pays 58.14, under the cap.
+        assert_eq!(multi_capped_payout(10_000_000, &[1800, 1700, 1900]), 58_140_000);
+        // 1.80, 1.70, 1.90, 1.75 at 10 USDC raw 101.75, capped at 100 USDC.
+        assert_eq!(combined_odds_milli(&[1800, 1700, 1900, 1750]), 10174);
+        assert_eq!(
+            multi_capped_payout(10_000_000, &[1800, 1700, 1900, 1750]),
+            100_000_000
+        );
+        // Larger stake hits the cap sooner: 3 legs at 20 USDC raw 116.28, capped.
+        assert_eq!(
+            multi_capped_payout(20_000_000, &[1800, 1700, 1900]),
+            100_000_000
+        );
+        // Empty legs pay nothing, zero stake pays nothing.
+        assert_eq!(multi_capped_payout(5_000_000, &[]), 0);
+        assert_eq!(multi_capped_payout(0, &[1800, 1700]), 0);
+    }
+
+    #[test]
+    fn multi_claim_outcome_needs_every_leg() {
+        use crate::state::{
+            MULTI_LEG_LOST, MULTI_LEG_PENDING, MULTI_LEG_VOID, MULTI_LEG_WON,
+        };
+        // One leg still running: not ready, no claim.
+        assert!(matches!(
+            multi_claim_outcome(5_000_000, &[(2810, MULTI_LEG_WON), (1440, MULTI_LEG_PENDING)]),
+            MultiClaimOutcome::NotReady
+        ));
+        // One leg lost: the whole slip loses, even though the other leg won.
+        assert!(matches!(
+            multi_claim_outcome(5_000_000, &[(2810, MULTI_LEG_WON), (1440, MULTI_LEG_LOST)]),
+            MultiClaimOutcome::Lost
+        ));
+        // All legs won: full capped payout.
+        assert!(matches!(
+            multi_claim_outcome(5_000_000, &[(1190, MULTI_LEG_WON), (1440, MULTI_LEG_WON), (2810, MULTI_LEG_WON)]),
+            MultiClaimOutcome::Won(24_076_080)
+        ));
+        // One leg void, the rest won: payout worked out on the legs left.
+        assert!(matches!(
+            multi_claim_outcome(5_000_000, &[(2810, MULTI_LEG_WON), (1440, MULTI_LEG_VOID), (1900, MULTI_LEG_WON)]),
+            MultiClaimOutcome::Won(26_695_000)
+        ));
+        // One leg left after voids: treated as a single bet on that leg.
+        assert!(matches!(
+            multi_claim_outcome(5_000_000, &[(2810, MULTI_LEG_WON), (1440, MULTI_LEG_VOID)]),
+            MultiClaimOutcome::Won(14_050_000)
+        ));
+        // All legs void: full stake refund.
+        assert!(matches!(
+            multi_claim_outcome(5_000_000, &[(2810, MULTI_LEG_VOID), (1440, MULTI_LEG_VOID)]),
+            MultiClaimOutcome::Refunded(5_000_000)
+        ));
+    }
+
+    #[test]
+    fn multi_cashout_uses_combined_odds() {
+        // Slip 5 USDC at 4.815x locked, capped payout 24.08 USDC.
+        // Price moved your way, current combined 2.00x:
+        // 5 x 4.815 / 2.00 x 0.95 = 11.44 USDC.
+        assert_eq!(
+            multi_cashout_payout(5_000_000, 4815, 2000, 24_076_080).unwrap(),
+            11_435_625
+        );
+        // Price moved against you, current combined 10.00x:
+        // 5 x 4.815 / 10.00 x 0.95 = 2.29 USDC.
+        assert_eq!(
+            multi_cashout_payout(5_000_000, 4815, 10000, 24_076_080).unwrap(),
+            2_287_125
+        );
+        // Current odds equal locked odds: 5 x 0.95 = 4.75 USDC.
+        assert_eq!(
+            multi_cashout_payout(5_000_000, 4815, 4815, 24_076_080).unwrap(),
+            4_750_000
+        );
+        // Cash out never pays more than the capped payout:
+        // 10 USDC at 50.00x locked, current 1.01x, raw value 470 USDC,
+        // capped at 100 USDC.
+        assert_eq!(
+            multi_cashout_payout(10_000_000, 50000, 1010, 100_000_000).unwrap(),
+            100_000_000
+        );
+        // Zero current odds is an error, never a divide by zero.
+        assert_eq!(
+            multi_cashout_payout(5_000_000, 4815, 0, 24_076_080),
+            Err(PredictionMarketError::ArithmeticOverflow)
+        );
     }
 
     #[test]

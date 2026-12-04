@@ -32,6 +32,9 @@ export interface Profile {
   total_volume_usdc: number;
   total_wins: number;
   total_losses: number;
+  // Cashed out bets, counted separately, never as a win and
+  // never as a loss.
+  total_cashed_out: number;
   referral_code: string | null;
   referred_by: string | null;
 }

@@ -6,10 +6,13 @@ Project ref: qnhjozcvuniybiqstyax
 Region: West EU (Ireland), eu-west-1
 Plan: Free, Nano
 Account: sendamailtosuperfly@gmail.com
-Status: ready, schema applied 4 Dec 2026 (three tables, RLS on,
-one policy only on `share_codes`). The grants migration below
-is NOT applied yet: every `/api/bets` call fails with 403 until
-it is. See "How to apply" and the grants note.
+Status: ready, schema applied 4 Dec 2026 (four tables, RLS on,
+one policy only on `share_codes`). The grants migration and the
+sessions migration were applied 4 Dec 2026. The cashed out
+migration and the multi bets migration below are NOT applied
+yet: a cash out is recorded as a win or a loss until the first
+is applied, and a multi bet slip is not saved or shared until
+the second is applied. See "How to apply".
 
 ## What lives here
 
@@ -34,6 +37,24 @@ Current migrations, apply in order:
   RLS on, no policies, grant to `service_role` only, in the
   same file. Apply it after the grants file. Without it, sign-in
   works for 10 minutes only, because no token can be stored.
+- `migrations/20261204_add_cashed_out.sql`
+  Adds status `cashed_out` and a `cashout_usdc` column to
+  `bets`. A cash out is a bet sold back to the house before the
+  market closes, and its payout is the cash out amount, not a
+  full win or a loss. Without it, a later refresh rewrites a
+  cashed out bet as a win or a loss. No RLS or grant change:
+  `service_role` already has full read and write on `bets`.
+  Apply it after the sessions file.
+- `migrations/20261204_add_multi_bets.sql`
+  Creates `multi_bets` and `multi_legs`, one row per slip and
+  one row per pick, and adds `is_multi`, `multi_address`,
+  `legs`, `combined_odds_milli` and `capped_payout_usdc` to
+  `share_codes`, so one code can share a whole slip. RLS on,
+  no policies, grants to `service_role` only, in the same file.
+  NOT applied yet: apply it after the cashed out file, before
+  multi bets can be saved or shared live. Until then, placing
+  a multi bet works on chain, but My bets will not save the
+  slip and sharing it will fail server side.
 
 ## What each table is for, in plain language
 
@@ -49,7 +70,10 @@ Current migrations, apply in order:
   per bettor per market. It keeps the market, the time frame
   (30m, 1h, 4h, 1d), the mode (parimutuel or house), the side
   (Yes or No), the stake, the locked odds, the threshold, the
-  close time, the result, and whether it was claimed.
+  close time, the result, and whether it was claimed. A bet sold
+  back to the house before close has status `cashed_out` and its
+  amount in `cashout_usdc`, so a later refresh never rewrites it
+  as a full win or a loss.
 - `sessions`: one row per sign-in token. The plain token is
   never stored, only its SHA-256 hash, so a stolen row cannot
   be used as a token. A token is valid 30 days, tied to one
@@ -60,12 +84,20 @@ Current migrations, apply in order:
   gets a short code, shares it, and a friend opens the link,
   sees the same bet, and can copy it. The code is the key. It
   keeps the market, side, stake, odds, threshold, and close
-  time, and it expires at market close.
+  time, and it expires at market close. A multi bet share is
+  the same shape: one code for a whole slip, the full slip in
+  `legs`, the first leg as a summary in the single bet columns,
+  and the code expires when the last leg closes.
+- `multi_bets`: one row per multi bet slip, saved by the server
+  after the slip lands on chain. It keeps the slip account, the
+  slip id, the stake, the combined odds, the capped payout, the
+  status, and the payout. One row per wallet and slip account.
+- `multi_legs`: one row per pick in a slip, 2 to 6 per slip. It
+  keeps the market, the time frame, the side, the locked odds,
+  the threshold, the close time, and the result, pending, won,
+  lost or void. A leg is void when its market was cancelled.
 
 What is NOT in this migration, on purpose:
-
-- Multi bets: a future migration only. A multi bet needs its own
-  table, or a group id on bets, plus a new program instruction.
 - ETH and BTC: a future migration only. Adding ETH and BTC needs
   an asset column on bets and share codes, plus separate Pyth
   feeds in the program.
@@ -137,9 +169,10 @@ GRANT ALL. RLS stays on exactly as before.
 
 ## How to apply
 
-Apply the migrations in order. The first file and the grants
-file were already applied 4 Dec 2026; the sessions file is new
-and must be applied next. Grants take effect immediately, no
+Apply the migrations in order. The first file, the grants
+file, and the sessions file were already applied 4 Dec 2026;
+the cashed out file and the multi bets file are new and must
+be applied next, cashed out first, then multi bets. Grants take effect immediately, no
 Vercel redeploy is needed for them.
 
 Option 1, dashboard (simplest, no install):
@@ -153,8 +186,14 @@ Option 1, dashboard (simplest, no install):
    the whole file, paste it into a new query, and run it.
 5. Then open `migrations/20261204_create_sessions.sql`, copy
    the whole file, paste it into a new query, and run it.
-6. Check the Tables page: `users`, `bets`, `share_codes`, and
-   `sessions` should all be there, with RLS enabled.
+6. Then open `migrations/20261204_add_cashed_out.sql`, copy
+   the whole file, paste it into a new query, and run it.
+7. Then open `migrations/20261204_add_multi_bets.sql`, copy
+   the whole file, paste it into a new query, and run it.
+8. Check the Tables page: `users`, `bets`, `share_codes`,
+   `sessions`, `multi_bets` and `multi_legs` should all be
+   there, with RLS enabled, and `bets` should have a
+   `cashout_usdc` column.
 
 Option 2, Supabase CLI:
 
@@ -164,10 +203,10 @@ Option 2, Supabase CLI:
 3. Run the migration with the CLI. Do not edit the file after
    it has been applied; write a new migration file instead.
 
-After applying, verify in the dashboard: four tables, RLS on
+After applying, verify in the dashboard: six tables, RLS on
 for each, one policy only, `share_codes_anon_select_by_code`
-on `share_codes`, no policies on `users`, `bets`, or
-`sessions`, and the indexes listed in the migration file. Then
+on `share_codes`, no policies on `users`, `bets`,
+`sessions`, `multi_bets` or `multi_legs`, and the indexes listed in the migration file. Then
 verify live: a signed call to `/api/bets` list must return 200,
 not 403, and a sign-in must return a session token that still
 works for a profile call the next day, with no fresh sign.

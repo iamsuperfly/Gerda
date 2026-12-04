@@ -13,7 +13,7 @@
 //
 // On localhost there is no Vercel function, so these calls return
 // null and the page carries on without share codes.
-import type { BetInput, ServerAuth } from './mybets';
+import type { BetInput, MultiBetInput, ServerAuth } from './mybets';
 
 export interface ShareRow {
   code: string;
@@ -32,6 +32,22 @@ export interface ShareRow {
   market_status?: number | null;
   winning_side?: number | null;
   resolved_price_usd?: number | null;
+  // Multi bet share: one code for a whole slip. The single bet
+  // columns above hold the first leg as a summary, the full slip
+  // is in legs, and multi_address is the on chain slip account.
+  is_multi?: boolean;
+  multi_address?: string | null;
+  combined_odds_milli?: number | null;
+  capped_payout_usdc?: number | null;
+  legs?: {
+    market_address: string;
+    market_id: number;
+    series: string;
+    side: number;
+    locked_odds_milli: number | null;
+    threshold_usd: number;
+    close_ts: number;
+  }[];
 }
 
 async function callShare(body: Record<string, unknown>): Promise<any | null> {
@@ -61,6 +77,28 @@ export async function createShare(
     bet,
     tx_signature: txSignature ?? null,
     position_address: positionAddress ?? null,
+  });
+  if (!data || !data.share) return null;
+  return data.share as ShareRow;
+}
+
+// Share a whole multi bet slip with one code. The link is the
+// same shape, /bet/<code>, and Copy this slip fills the whole
+// slip, not one bet. No referral recording here either: a share
+// code only copies a bet, referred_by is given at sign-up, and
+// there is no incentive on either code for now.
+export async function createMultiShare(
+  auth: ServerAuth,
+  bet: MultiBetInput,
+  txSignature?: string,
+): Promise<ShareRow | null> {
+  const data = await callShare({
+    action: 'create',
+    ...auth,
+    bet_kind: 'multi',
+    bet,
+    tx_signature: txSignature ?? null,
+    position_address: bet.multi_address,
   });
   if (!data || !data.share) return null;
   return data.share as ShareRow;

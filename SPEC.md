@@ -57,7 +57,7 @@ on 4 Dec 2026. Anything not verified is marked as such.
   authority stays with the deployer wallet (standard `solana program
   deploy` behaviour).
 
-## Instructions (5)
+## Instructions (10)
 
 | # | Name | Who | What it does |
 |---|---|---|---|
@@ -66,6 +66,11 @@ on 4 Dec 2026. Anything not verified is marked as such.
 | 2 | Resolve | anyone (signer) | Reads the Pyth price update account, checks owner/feed/verification/confidence/freshness/settlement window, sets the winning side from price vs threshold. |
 | 3 | CancelStale | anyone (signer) | After the 7-day grace period, cancels an unresolved market. Bettors claim refunds. |
 | 4 | Claim | bettor (signer) | Resolved: winners split the pot parimutuel, in proportion to stake; losers get 0. If nobody bet on the winning side, every bettor gets a full stake refund instead, so the pot can never get stuck in the vault. Cancelled: full stake refund. Marks the position claimed first, then pays. |
+| 5 | CashOut | bettor (signer) | House mode only. Sells a position back to the house before close, at the current odds, minus a 5 percent cut. Marks the position claimed, pays from the HousePool. |
+| 6 | FundPool | funder (signer) | Creates the HousePool token account, owned by the house PDA. |
+| 7 | PlaceMultiBet | bettor (signer) | Places a multi bet (accumulator). Args: slip id (u64), stake, legs as a list of (market, side). One slip, one stake, combined odds multiply, max payout 100 USDC. |
+| 8 | ClaimMulti | bettor (signer) | Claims a multi bet. Pays the capped payout from the pool only if every leg won. A lost leg marks the slip lost and pays nothing. All legs void refunds the stake. |
+| 9 | CashOutMulti | bettor (signer) | Cashes out a multi bet early, while every leg market is still open. The house buys the whole slip back at the current combined odds, minus a 5 percent cut. |
 
 ### Account order
 
@@ -80,6 +85,17 @@ on 4 Dec 2026. Anything not verified is marked as such.
 - CancelStale: caller (signer), market (writable).
 - Claim: bettor (signer, writable), market (writable), position (writable),
   vault (writable), bettor token account (writable), token program.
+- PlaceMultiBet: bettor (signer, writable), multi PDA (writable), bettor
+  token account (writable), HousePool (writable), token program, system
+  program, rent sysvar, price update account (readonly), then one market
+  account per leg (writable), in leg order.
+- ClaimMulti: bettor (signer, writable), multi PDA (writable), HousePool
+  (writable), bettor token account (writable), token program, then one
+  market account per leg (writable), in leg order.
+- CashOutMulti: bettor (signer, writable), multi PDA (writable), HousePool
+  (writable), bettor token account (writable), token program, price update
+  account (readonly), then one market account per leg (writable), in leg
+  order.
 
 ## Seeds (PDAs)
 
@@ -130,6 +146,26 @@ Status: 0 Open, 1 Resolved, 2 Cancelled. Side: 0 none, 1 Yes, 2 No.
 
 Total: 90. Only one of amount_yes / amount_no is non-zero.
 
+### MultiBet, 290 bytes (Borsh)
+
+One record per multi bet slip, not one position per market.
+
+| Field | Type | Bytes | Offset |
+|---|---|---|---|
+| discriminator | [u8; 8] | 8 | 0 |
+| owner | Pubkey | 32 | 8 |
+| stake | u64 | 8 | 40 |
+| combined_odds_milli | u32 | 4 | 48 |
+| capped_payout | u64 | 8 | 52 |
+| leg_count | u8 | 1 | 60 |
+| status | u8 | 1 | 61 |
+| legs | [MultiLeg; 6] | 228 | 62 |
+
+Total: 290. Each leg is 38 bytes: market Pubkey 32, side 1,
+locked_odds_milli 4, result 1. Status: 0 Open, 1 Lost,
+2 Claimed, 3 CashedOut, 4 Refunded. Leg result: 0 pending,
+1 won, 2 lost, 3 void. Seeds: `["multi", bettor_pubkey, slip_id_le_u64]`.
+
 ## Payout math
 
 Parimutuel: winner's share = `stake * pot / total_winning_side`,
@@ -140,7 +176,52 @@ on the winning side, every bettor claims a full refund of their stake
 instead, so the pot can never get stuck in the vault with nobody to pay
 it to.
 
-## Error codes (21, codes 0-20)
+## Multi bets
+
+One slip, several picks, one stake, combined odds multiply, max
+payout 100 USDC per slip. House mode only, all legs must be on
+open house markets.
+
+- Legs: minimum 2, maximum 6 per slip. One pick per market, the
+  same market twice is rejected, even on opposite sides.
+- Stake: minimum 1 USDC, maximum 50 USDC per slip.
+- Combined odds: product of the leg odds, locked on chain at
+  placement from the live Pyth price, each leg market's own
+  threshold, time left and money flow, exactly like a single
+  house bet. 1.19 x 1.44 x 2.81 = 4.82x, 5 USDC pays 24.08 USDC.
+- Payout cap: payout = min(stake x combined odds, 100 USDC).
+  The cap is per slip, it is not the pool target: the house pool
+  has no target. When the cap binds, the effective odds fall with
+  it, and the slip shows this before the bettor confirms.
+- House checks, per leg market and for the pool: the slip counts
+  toward the open risk on each market it touches. The worst case
+  net loss on each leg market, at the effective odds, must stay
+  under 20 USDC, and the capped payout must fit in the pool after
+  the stake lands in it. A failed check refuses the slip before
+  any funds move. The stake goes to the HousePool once, not once
+  per leg. Each leg market carries the stake in its totals, for
+  money flow, and the capped payout in its winning side liability.
+- Settlement: resolve only happens when the last leg closes. A
+  slip is claimable only when every leg has won. One loss ends
+  the slip, the stake stays in the pool, and the slip's risk is
+  released from every leg market. A leg on a cancelled market is
+  void and removed from the maths, the payout is worked out on
+  the legs that are left, and if only one leg is left the slip
+  pays as a single bet on that leg. All legs void refunds the
+  full stake.
+- Cash out: the house buys the whole slip back before any leg
+  closes, at the current combined odds, with a 5 percent cut.
+  cashout = stake x locked combined odds / current combined odds
+  x 0.95, capped at the capped payout, floor 0. The slip is
+  marked cashed out and its risk is released from every leg market.
+- Share codes: a multi bet can be shared with one code, same as
+  a single bet, link /bet/<code>. Copy this slip fills the whole
+  slip. No referral recording from a share code copy, and no
+  incentive: no payout, no 0.5 percent, that idea is on hold.
+  If an incentive ever comes back, it will only ever be on the
+  shared bet code, never on the sign-up referral code.
+
+## Error codes (30, codes 0-29)
 
 | Code | Name | Meaning |
 |---|---|---|
@@ -165,6 +246,15 @@ it to.
 | 18 | QuestionTooLong | Question is empty or longer than 160 bytes. |
 | 19 | ArithmeticOverflow | Checked arithmetic overflowed. |
 | 20 | InvalidMint | Token mint is not the devnet USDC mint. |
+| 21 | HouseLiabilityExceeded | A house bet would push the worst case net loss over the cap. |
+| 22 | PoolInsufficient | The house pool cannot cover a payout. |
+| 23 | InvalidMode | Market mode is not 0 parimutuel or 1 house. |
+| 24 | MaxBetExceeded | Bet amount is over the max bet for this market and time left. |
+| 25 | InvalidLegCount | A multi bet needs 2 to 6 legs. |
+| 26 | DuplicateMarket | The same market appears twice in one multi bet slip. |
+| 27 | MultiNotClaimable | A multi bet cannot be claimed yet, a leg is still running. |
+| 28 | MultiAlreadySettled | A multi bet is already settled, claimed, cashed out or refunded. |
+| 29 | MultiStakeExceeded | A multi bet stake is under 1 USDC or over 50 USDC. |
 
 ## Pyth PriceUpdateV2 layout (used by resolve)
 

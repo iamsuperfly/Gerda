@@ -27,13 +27,19 @@ use solana_program::{
 
 use crate::errors::PredictionMarketError;
 use crate::oracle::{
-    cashout_payout, claim_payout, house_claim_payout, house_odds_milli, validate_price_update,
+    cashout_payout, claim_payout, combined_odds_milli, combined_odds_raw_milli,
+    house_claim_payout, house_odds_milli, multi_capped_payout, multi_cashout_payout,
+    multi_claim_outcome, validate_price_update, MultiClaimOutcome,
 };
 use crate::state::{
-    Market, Position, HOUSE_LAST_MIN_SECS, HOUSE_MAX_BET_BASE,
+    Market, MultiBet, MultiLeg, Position, HOUSE_LAST_MIN_SECS, HOUSE_MAX_BET_BASE,
     HOUSE_MAX_BET_LAST_MIN_BASE, HOUSE_MAX_NET_LIABILITY_BASE, HOUSE_MAX_TOTAL_STAKES_BASE,
     HOUSE_SEED, MARKET_LEN, MARKET_SEED, MAX_QUESTION_LEN, MODE_HOUSE, MODE_PARIMUTUEL,
-    POSITION_LEN, POSITION_LEN_V1, POSITION_SEED, SETTLEMENT_WINDOW_SECS, SIDE_NO, SIDE_YES,
+    MULTI_BET_LEN, MULTI_LEG_LOST, MULTI_LEG_VOID, MULTI_LEG_WON,
+    MULTI_MAX_LEGS, MULTI_MAX_STAKE_BASE, MULTI_MIN_LEGS,
+    MULTI_MIN_STAKE_BASE, MULTI_SEED, MULTI_STATUS_CASHED_OUT, MULTI_STATUS_CLAIMED,
+    MULTI_STATUS_LOST, MULTI_STATUS_OPEN, MULTI_STATUS_REFUNDED, POSITION_LEN,
+    POSITION_LEN_V1, POSITION_SEED, SETTLEMENT_WINDOW_SECS, SIDE_NO, SIDE_YES,
     STATUS_CANCELLED, STATUS_OPEN, STATUS_RESOLVED, VAULT_SEED,
 };
 
@@ -69,6 +75,41 @@ pub enum PredictionMarketInstruction {
     /// Accounts: funder, pool account, mint, token program,
     /// SystemProgram, rent sysvar. No args.
     FundPool,
+    /// Place a multi bet (accumulator). Args: slip id (u64), stake
+    /// in USDC base units, legs as a list of (market, side).
+    /// One slip, one stake, combined odds multiply, max payout
+    /// 100 USDC. House mode only, all legs must be on open house
+    /// markets. Accounts: bettor, multi PDA, bettor token account,
+    /// HousePool, token program, SystemProgram, rent, Pyth price
+    /// update, then one market account per leg, in leg order.
+    PlaceMultiBet {
+        id: u64,
+        stake: u64,
+        legs: Vec<MultiLegArg>,
+    },
+    /// Claim a multi bet. Pays the capped payout from the pool
+    /// only if every leg won. A lost leg marks the slip lost and
+    /// pays nothing. All legs void refunds the stake. A leg on a
+    /// cancelled market is void and removed from the maths.
+    /// Accounts: bettor, multi PDA, HousePool, bettor token
+    /// account, token program, then one market account per leg.
+    ClaimMulti,
+    /// Cash out a multi bet early, house mode only, while every
+    /// leg market is still open. The house buys the whole slip
+    /// back at the current combined odds, minus a 5 percent cut.
+    /// Accounts: bettor, multi PDA, HousePool, bettor token
+    /// account, token program, Pyth price update, then one market
+    /// account per leg. No args.
+    CashOutMulti,
+}
+
+/// One leg of a multi bet as passed in the PlaceMultiBet data:
+/// the market and the side. The odds are computed on chain, never
+/// taken from the caller.
+#[derive(BorshSerialize, BorshDeserialize, Debug, Clone, PartialEq, Eq)]
+pub struct MultiLegArg {
+    pub market: Pubkey,
+    pub side: u8,
 }
 
 pub fn process_instruction(
@@ -102,6 +143,11 @@ pub fn process_instruction(
         PredictionMarketInstruction::Claim => claim(program_id, accounts),
         PredictionMarketInstruction::CashOut => cash_out(program_id, accounts),
         PredictionMarketInstruction::FundPool => fund_pool(program_id, accounts),
+        PredictionMarketInstruction::PlaceMultiBet { id, stake, legs } => {
+            place_multi_bet(program_id, accounts, id, stake, legs)
+        }
+        PredictionMarketInstruction::ClaimMulti => claim_multi(program_id, accounts),
+        PredictionMarketInstruction::CashOutMulti => cash_out_multi(program_id, accounts),
     }
 }
 
@@ -155,6 +201,27 @@ fn save_position(account: &AccountInfo, position: &Position) -> ProgramResult {
     // the whole parimutuel layout. New accounts hold all 94.
     let n = std::cmp::min(data.len(), bytes.len());
     data[..n].copy_from_slice(&bytes[..n]);
+    Ok(())
+}
+
+fn load_multi(account: &AccountInfo) -> Result<MultiBet, ProgramError> {
+    let data = account.try_borrow_data()?;
+    if data.len() < MULTI_BET_LEN {
+        return Err(ProgramError::InvalidAccountData);
+    }
+    let multi = MultiBet::try_from_slice(&data[..MULTI_BET_LEN])
+        .map_err(|_| ProgramError::InvalidAccountData)?;
+    if multi.discriminator != MultiBet::DISCRIMINATOR {
+        return Err(ProgramError::UninitializedAccount);
+    }
+    Ok(multi)
+}
+
+fn save_multi(account: &AccountInfo, multi: &MultiBet) -> ProgramResult {
+    let mut data = account.try_borrow_mut_data()?;
+    multi
+        .serialize(&mut &mut data[..MULTI_BET_LEN])
+        .map_err(|_| ProgramError::InvalidAccountData)?;
     Ok(())
 }
 
@@ -926,6 +993,489 @@ fn fund_pool(program_id: &Pubkey, accounts: &[AccountInfo]) -> ProgramResult {
     Ok(())
 }
 
+/// Release one multi bet's risk from a leg market: the stake leaves
+/// the market totals and the capped payout leaves the winning side
+/// liability. Used when a slip is lost or cashed out, so a dead slip
+/// stops blocking later bets on markets that are still open.
+/// Saturating, so a market that already settled is untouched in
+/// practice: its totals are history, no new bets can land on it.
+fn release_multi_leg(market: &mut Market, side: u8, stake: u64, capped_payout: u64) {
+    if side == SIDE_YES {
+        market.total_yes = market.total_yes.saturating_sub(stake);
+        market.set_yes_liability(market.yes_liability().saturating_sub(capped_payout));
+    } else {
+        market.total_no = market.total_no.saturating_sub(stake);
+        market.set_no_liability(market.no_liability().saturating_sub(capped_payout));
+    }
+}
+
+fn place_multi_bet(
+    program_id: &Pubkey,
+    accounts: &[AccountInfo],
+    id: u64,
+    stake: u64,
+    legs: Vec<MultiLegArg>,
+) -> ProgramResult {
+    let iter = &mut accounts.iter();
+    let bettor = next_account_info(iter)?;
+    let multi_account = next_account_info(iter)?;
+    let bettor_token_account = next_account_info(iter)?;
+    let pool_account = next_account_info(iter)?;
+    let _token_program = next_account_info(iter)?;
+    let system_program = next_account_info(iter)?;
+    let _rent_account = next_account_info(iter)?;
+    let price_update = next_account_info(iter)?;
+    // One market account per leg, in leg order, after the price update.
+    let market_accounts: &[AccountInfo] = iter.as_slice();
+
+    if !bettor.is_signer {
+        return Err(PredictionMarketError::Unauthorized.into());
+    }
+    if legs.len() < MULTI_MIN_LEGS || legs.len() > MULTI_MAX_LEGS {
+        return Err(PredictionMarketError::InvalidLegCount.into());
+    }
+    if stake < MULTI_MIN_STAKE_BASE || stake > MULTI_MAX_STAKE_BASE {
+        return Err(PredictionMarketError::MultiStakeExceeded.into());
+    }
+    if market_accounts.len() != legs.len() {
+        return Err(PredictionMarketError::InvalidLegCount.into());
+    }
+    for leg in &legs {
+        if leg.side != SIDE_YES && leg.side != SIDE_NO {
+            return Err(PredictionMarketError::InvalidSide.into());
+        }
+    }
+    // One pick per market: the same market twice, even on opposite
+    // sides, is not allowed in one slip.
+    for i in 0..legs.len() {
+        for j in (i + 1)..legs.len() {
+            if legs[i].market == legs[j].market {
+                return Err(PredictionMarketError::DuplicateMarket.into());
+            }
+        }
+    }
+    let (multi_pda, multi_bump) = Pubkey::find_program_address(
+        &[MULTI_SEED, bettor.key.as_ref(), &id.to_le_bytes()],
+        program_id,
+    );
+    if multi_pda != *multi_account.key {
+        return Err(PredictionMarketError::Unauthorized.into());
+    }
+    if multi_account.lamports() != 0 {
+        return Err(PredictionMarketError::Unauthorized.into());
+    }
+    let (house_pda_key, _house_bump) = house_pda(program_id);
+    if *pool_account.key != house_pda_key {
+        return Err(PredictionMarketError::Unauthorized.into());
+    }
+    check_token_mint(bettor_token_account, &crate::state::usdc_mint_devnet())?;
+    check_token_mint(pool_account, &crate::state::usdc_mint_devnet())?;
+
+    let clock = Clock::get()?;
+    let price_data = price_update.try_borrow_data()?;
+    let price = validate_price_update(price_update.owner, &price_data, clock.unix_timestamp)?;
+
+    // Pass 1: load every leg market and lock its odds on chain.
+    // All legs must be on open house markets. The odds come from
+    // the live Pyth price, each market's own threshold, time left
+    // and money flow, exactly like a single house bet.
+    let mut markets: Vec<Market> = Vec::with_capacity(legs.len());
+    let mut leg_odds: Vec<u32> = Vec::with_capacity(legs.len());
+    for (i, leg) in legs.iter().enumerate() {
+        if *market_accounts[i].key != leg.market {
+            return Err(PredictionMarketError::Unauthorized.into());
+        }
+        let market = load_market(&market_accounts[i])?;
+        if market.mode() != MODE_HOUSE {
+            return Err(PredictionMarketError::InvalidMode.into());
+        }
+        if market.status != STATUS_OPEN || clock.unix_timestamp >= market.close_ts {
+            return Err(PredictionMarketError::MarketNotOpen.into());
+        }
+        let time_left = market.close_ts - clock.unix_timestamp;
+        let odds = house_odds_milli(
+            price.price_micro_usd,
+            market.threshold_micro_usd,
+            time_left,
+            market.total_yes,
+            market.total_no,
+            leg.side,
+        )?;
+        leg_odds.push(odds);
+        markets.push(market);
+    }
+
+    // Combined odds multiply, payout is capped at 100 USDC.
+    let combined = combined_odds_milli(&leg_odds);
+    let capped_payout = multi_capped_payout(stake, &leg_odds);
+    // Effective odds are the capped payout over the stake. The
+    // per market liability check runs on the effective odds, so a
+    // slip that would pay 100 USDC is checked as a 100 USDC
+    // liability on each leg market, not as its raw combined odds.
+    let effective_odds_milli = ((capped_payout as u128)
+        .saturating_mul(1000)
+        .saturating_div(stake as u128)) as u32;
+
+    // Pass 2: house checks, per leg market and for the pool.
+    // The slip counts toward the open risk on each market it
+    // touches, and the capped payout must fit in the pool after
+    // this stake lands in it. A failed check refuses the slip
+    // before any funds move.
+    for (i, market) in markets.iter().enumerate() {
+        if market.total_pot().saturating_add(stake) > HOUSE_MAX_TOTAL_STAKES_BASE {
+            return Err(PredictionMarketError::HouseLiabilityExceeded.into());
+        }
+        if market.net_loss_if_wins(legs[i].side, stake, effective_odds_milli)
+            > HOUSE_MAX_NET_LIABILITY_BASE
+        {
+            return Err(PredictionMarketError::HouseLiabilityExceeded.into());
+        }
+    }
+    let pool_balance = token_balance(pool_account)?;
+    if capped_payout > pool_balance.saturating_add(stake) {
+        return Err(PredictionMarketError::PoolInsufficient.into());
+    }
+
+    // The stake goes to the HousePool once, not once per leg.
+    // Losing stakes stay in the pool and fund future payouts.
+    invoke(
+        &spl_token::instruction::transfer(
+            &spl_token::id(),
+            bettor_token_account.key,
+            pool_account.key,
+            bettor.key,
+            &[],
+            stake,
+        )?,
+        &[
+            bettor_token_account.clone(),
+            pool_account.clone(),
+            bettor.clone(),
+        ],
+    )?;
+
+    // Each leg market carries the slip's stake in its totals, for
+    // money flow, and the capped payout in its winning side
+    // liability, so later bets see the slip's risk. A slip that
+    // wins pays once, from the pool, not once per leg market.
+    for (i, market) in markets.iter_mut().enumerate() {
+        if legs[i].side == SIDE_YES {
+            market.total_yes = market
+                .total_yes
+                .checked_add(stake)
+                .ok_or(PredictionMarketError::ArithmeticOverflow)?;
+            market.set_yes_liability(
+                market
+                    .yes_liability()
+                    .checked_add(capped_payout)
+                    .ok_or(PredictionMarketError::ArithmeticOverflow)?,
+            );
+        } else {
+            market.total_no = market
+                .total_no
+                .checked_add(stake)
+                .ok_or(PredictionMarketError::ArithmeticOverflow)?;
+            market.set_no_liability(
+                market
+                    .no_liability()
+                    .checked_add(capped_payout)
+                    .ok_or(PredictionMarketError::ArithmeticOverflow)?,
+            );
+        }
+        save_market(&market_accounts[i], market)?;
+    }
+
+    let id_bytes = id.to_le_bytes();
+    let bump = [multi_bump];
+    let seeds: [&[u8]; 4] = [MULTI_SEED, bettor.key.as_ref(), &id_bytes, &bump];
+    create_pda_account(
+        bettor,
+        multi_account,
+        system_program,
+        program_id,
+        &seeds,
+        MULTI_BET_LEN,
+    )?;
+    let mut stored_legs = [
+        MultiLeg::new(Pubkey::default(), SIDE_YES, 0),
+        MultiLeg::new(Pubkey::default(), SIDE_YES, 0),
+        MultiLeg::new(Pubkey::default(), SIDE_YES, 0),
+        MultiLeg::new(Pubkey::default(), SIDE_YES, 0),
+        MultiLeg::new(Pubkey::default(), SIDE_YES, 0),
+        MultiLeg::new(Pubkey::default(), SIDE_YES, 0),
+    ];
+    for (i, leg) in legs.iter().enumerate() {
+        stored_legs[i] = MultiLeg::new(leg.market, leg.side, leg_odds[i]);
+    }
+    let multi = MultiBet::new(
+        *bettor.key,
+        stake,
+        combined,
+        capped_payout,
+        stored_legs,
+        legs.len() as u8,
+    );
+    save_multi(multi_account, &multi)?;
+    msg!(
+        "Multi bet placed: {} legs stake {} combined odds {} milli capped payout {}",
+        legs.len(),
+        stake,
+        combined,
+        capped_payout
+    );
+    Ok(())
+}
+
+fn claim_multi(program_id: &Pubkey, accounts: &[AccountInfo]) -> ProgramResult {
+    let iter = &mut accounts.iter();
+    let bettor = next_account_info(iter)?;
+    let multi_account = next_account_info(iter)?;
+    let pool_account = next_account_info(iter)?;
+    let bettor_token_account = next_account_info(iter)?;
+    let _token_program = next_account_info(iter)?;
+    let market_accounts: &[AccountInfo] = iter.as_slice();
+
+    if !bettor.is_signer {
+        return Err(PredictionMarketError::Unauthorized.into());
+    }
+    let mut multi = load_multi(multi_account)?;
+    if multi.owner != *bettor.key {
+        return Err(PredictionMarketError::Unauthorized.into());
+    }
+    if multi.status != MULTI_STATUS_OPEN {
+        return Err(PredictionMarketError::MultiAlreadySettled.into());
+    }
+    if market_accounts.len() != multi.leg_count as usize {
+        return Err(PredictionMarketError::InvalidLegCount.into());
+    }
+    let (house_pda_key, house_bump) = house_pda(program_id);
+    if *pool_account.key != house_pda_key {
+        return Err(PredictionMarketError::Unauthorized.into());
+    }
+    check_token_mint(bettor_token_account, &crate::state::usdc_mint_devnet())?;
+    check_token_mint(pool_account, &crate::state::usdc_mint_devnet())?;
+
+    // Read every leg result from its market. A leg market that is
+    // still open means the slip is not ready: resolve only happens
+    // when the last leg closes. A cancelled leg market is void.
+    let mut markets: Vec<Market> = Vec::with_capacity(multi.leg_count as usize);
+    for i in 0..multi.leg_count as usize {
+        let leg_market = multi.legs[i].market;
+        let leg_side = multi.legs[i].side;
+        if *market_accounts[i].key != leg_market {
+            return Err(PredictionMarketError::Unauthorized.into());
+        }
+        let market = load_market(&market_accounts[i])?;
+        match market.status {
+            STATUS_OPEN => return Err(PredictionMarketError::MultiNotClaimable.into()),
+            STATUS_RESOLVED => {
+                multi.legs[i].result = if market.winning_side == leg_side {
+                    MULTI_LEG_WON
+                } else {
+                    MULTI_LEG_LOST
+                };
+            }
+            STATUS_CANCELLED => {
+                multi.legs[i].result = MULTI_LEG_VOID;
+            }
+            _ => return Err(PredictionMarketError::MarketNotOpen.into()),
+        }
+        markets.push(market);
+    }
+    let leg_states: Vec<(u32, u8)> = multi
+        .legs()
+        .iter()
+        .map(|l| (l.locked_odds_milli, l.result))
+        .collect();
+    match multi_claim_outcome(multi.stake, &leg_states) {
+        MultiClaimOutcome::NotReady => Err(PredictionMarketError::MultiNotClaimable.into()),
+        MultiClaimOutcome::Lost => {
+            // First loss ends the slip. No payout, the stake stays
+            // in the pool, and the slip's risk is released from
+            // every leg market so it stops blocking later bets.
+            multi.status = MULTI_STATUS_LOST;
+            for (i, market) in markets.iter_mut().enumerate() {
+                let leg = &multi.legs[i];
+                release_multi_leg(market, leg.side, multi.stake, multi.capped_payout);
+                save_market(&market_accounts[i], market)?;
+            }
+            save_multi(multi_account, &multi)?;
+            msg!("Multi bet lost, no payout");
+            Ok(())
+        }
+        MultiClaimOutcome::Won(payout) => {
+            if payout > token_balance(pool_account)? {
+                return Err(PredictionMarketError::PoolInsufficient.into());
+            }
+            multi.status = MULTI_STATUS_CLAIMED;
+            save_multi(multi_account, &multi)?;
+            if payout > 0 {
+                let bump = [house_bump];
+                let seeds = house_signer_seeds(&bump);
+                invoke_signed(
+                    &spl_token::instruction::transfer(
+                        &spl_token::id(),
+                        pool_account.key,
+                        bettor_token_account.key,
+                        pool_account.key,
+                        &[],
+                        payout,
+                    )?,
+                    &[
+                        pool_account.clone(),
+                        bettor_token_account.clone(),
+                        pool_account.clone(),
+                    ],
+                    &[&seeds[..]],
+                )?;
+            }
+            msg!("Multi bet claimed {} base units", payout);
+            Ok(())
+        }
+        MultiClaimOutcome::Refunded(amount) => {
+            // Every leg void: the full stake comes back.
+            if amount > token_balance(pool_account)? {
+                return Err(PredictionMarketError::PoolInsufficient.into());
+            }
+            multi.status = MULTI_STATUS_REFUNDED;
+            save_multi(multi_account, &multi)?;
+            if amount > 0 {
+                let bump = [house_bump];
+                let seeds = house_signer_seeds(&bump);
+                invoke_signed(
+                    &spl_token::instruction::transfer(
+                        &spl_token::id(),
+                        pool_account.key,
+                        bettor_token_account.key,
+                        pool_account.key,
+                        &[],
+                        amount,
+                    )?,
+                    &[
+                        pool_account.clone(),
+                        bettor_token_account.clone(),
+                        pool_account.clone(),
+                    ],
+                    &[&seeds[..]],
+                )?;
+            }
+            msg!("Multi bet refunded {} base units, all legs void", amount);
+            Ok(())
+        }
+    }
+}
+
+fn cash_out_multi(program_id: &Pubkey, accounts: &[AccountInfo]) -> ProgramResult {
+    let iter = &mut accounts.iter();
+    let bettor = next_account_info(iter)?;
+    let multi_account = next_account_info(iter)?;
+    let pool_account = next_account_info(iter)?;
+    let bettor_token_account = next_account_info(iter)?;
+    let _token_program = next_account_info(iter)?;
+    let price_update = next_account_info(iter)?;
+    let market_accounts: &[AccountInfo] = iter.as_slice();
+
+    if !bettor.is_signer {
+        return Err(PredictionMarketError::Unauthorized.into());
+    }
+    let mut multi = load_multi(multi_account)?;
+    if multi.owner != *bettor.key {
+        return Err(PredictionMarketError::Unauthorized.into());
+    }
+    if multi.status != MULTI_STATUS_OPEN {
+        return Err(PredictionMarketError::MultiAlreadySettled.into());
+    }
+    if market_accounts.len() != multi.leg_count as usize {
+        return Err(PredictionMarketError::InvalidLegCount.into());
+    }
+    let (house_pda_key, house_bump) = house_pda(program_id);
+    if *pool_account.key != house_pda_key {
+        return Err(PredictionMarketError::Unauthorized.into());
+    }
+    check_token_mint(bettor_token_account, &crate::state::usdc_mint_devnet())?;
+    check_token_mint(pool_account, &crate::state::usdc_mint_devnet())?;
+
+    let clock = Clock::get()?;
+    let price_data = price_update.try_borrow_data()?;
+    let price = validate_price_update(price_update.owner, &price_data, clock.unix_timestamp)?;
+
+    // Cash out only while every leg market is still open. The
+    // current combined odds come from the live Pyth price and
+    // each leg market's own threshold, time left and money flow,
+    // the same formula as placement. The program never trusts
+    // odds the caller sends.
+    let mut markets: Vec<Market> = Vec::with_capacity(multi.leg_count as usize);
+    let mut current_odds: Vec<u32> = Vec::with_capacity(multi.leg_count as usize);
+    for (i, leg) in multi.legs().iter().enumerate() {
+        if *market_accounts[i].key != leg.market {
+            return Err(PredictionMarketError::Unauthorized.into());
+        }
+        let market = load_market(&market_accounts[i])?;
+        if market.status != STATUS_OPEN || clock.unix_timestamp >= market.close_ts {
+            return Err(PredictionMarketError::MarketNotOpen.into());
+        }
+        let time_left = market.close_ts - clock.unix_timestamp;
+        let odds = house_odds_milli(
+            price.price_micro_usd,
+            market.threshold_micro_usd,
+            time_left,
+            market.total_yes,
+            market.total_no,
+            leg.side,
+        )?;
+        current_odds.push(odds);
+        markets.push(market);
+    }
+    let locked_odds: Vec<u32> = multi
+        .legs()
+        .iter()
+        .map(|l| l.locked_odds_milli)
+        .collect();
+    let locked_combined = combined_odds_raw_milli(&locked_odds);
+    let current_combined = combined_odds_raw_milli(&current_odds);
+    let payout = multi_cashout_payout(
+        multi.stake,
+        locked_combined,
+        current_combined,
+        multi.capped_payout,
+    )?;
+    if payout > token_balance(pool_account)? {
+        return Err(PredictionMarketError::PoolInsufficient.into());
+    }
+
+    // The slip is gone: release its stake and its capped payout
+    // from every leg market, so later bets price on what is left.
+    for (i, market) in markets.iter_mut().enumerate() {
+        let leg = &multi.legs[i];
+        release_multi_leg(market, leg.side, multi.stake, multi.capped_payout);
+        save_market(&market_accounts[i], market)?;
+    }
+    multi.status = MULTI_STATUS_CASHED_OUT;
+    save_multi(multi_account, &multi)?;
+    if payout > 0 {
+        let bump = [house_bump];
+        let seeds = house_signer_seeds(&bump);
+        invoke_signed(
+            &spl_token::instruction::transfer(
+                &spl_token::id(),
+                pool_account.key,
+                bettor_token_account.key,
+                pool_account.key,
+                &[],
+                payout,
+            )?,
+            &[
+                pool_account.clone(),
+                bettor_token_account.clone(),
+                pool_account.clone(),
+            ],
+            &[&seeds[..]],
+        )?;
+    }
+    msg!("Multi bet cashed out {} base units", payout);
+    Ok(())
+}
+
 
 #[cfg(test)]
 mod encoding_tests {
@@ -945,5 +1495,41 @@ mod encoding_tests {
         assert_eq!(&b[1..9], &1997988u64.to_le_bytes());
         assert_eq!(&b[9..13], &32u32.to_le_bytes());
         assert_eq!(b[61], 1);
+    }
+
+    #[test]
+    fn place_multi_bet_borsh_layout() {
+        // Discriminant 7, id u64, stake u64, vec len u32, then
+        // one leg per 33 bytes: market pubkey 32, side 1.
+        let market_a = Pubkey::new_unique();
+        let market_b = Pubkey::new_unique();
+        let ix = PredictionMarketInstruction::PlaceMultiBet {
+            id: 1796400000000,
+            stake: 5_000_000,
+            legs: vec![
+                MultiLegArg {
+                    market: market_a,
+                    side: 1,
+                },
+                MultiLegArg {
+                    market: market_b,
+                    side: 2,
+                },
+            ],
+        };
+        let b = borsh::to_vec(&ix).unwrap();
+        assert_eq!(b.len(), 1 + 8 + 8 + 4 + 2 * 33);
+        assert_eq!(b[0], 7);
+        assert_eq!(&b[1..9], &1796400000000u64.to_le_bytes());
+        assert_eq!(&b[9..17], &5_000_000u64.to_le_bytes());
+        assert_eq!(&b[17..21], &2u32.to_le_bytes());
+        assert_eq!(&b[21..53], market_a.as_ref());
+        assert_eq!(b[53], 1);
+        assert_eq!(&b[54..86], market_b.as_ref());
+        assert_eq!(b[86], 2);
+        let claim = borsh::to_vec(&PredictionMarketInstruction::ClaimMulti).unwrap();
+        assert_eq!(claim, vec![8u8]);
+        let cashout = borsh::to_vec(&PredictionMarketInstruction::CashOutMulti).unwrap();
+        assert_eq!(cashout, vec![9u8]);
     }
 }

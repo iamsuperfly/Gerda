@@ -62,6 +62,16 @@ pub enum PredictionMarketError {
     InvalidMode = 23,
     /// Bet amount is over the max bet for this market and time left.
     MaxBetExceeded = 24,
+    /// A multi bet needs 2 to 6 legs.
+    InvalidLegCount = 25,
+    /// The same market appears twice in one multi bet slip.
+    DuplicateMarket = 26,
+    /// A multi bet cannot be claimed yet, a leg is still running.
+    MultiNotClaimable = 27,
+    /// A multi bet is already settled, claimed, cashed out or refunded.
+    MultiAlreadySettled = 28,
+    /// A multi bet stake is under 1 USDC or over 50 USDC.
+    MultiStakeExceeded = 29,
 }
 
 impl From<PredictionMarketError> for ProgramError {

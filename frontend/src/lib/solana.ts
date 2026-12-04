@@ -574,6 +574,175 @@ export function fundPoolIx(funder: PublicKey): TransactionInstruction {
   });
 }
 
+export const MULTI_BET_LEN = 290;
+export const MULTI_MIN_LEGS = 2;
+export const MULTI_MAX_LEGS = 6;
+export const MULTI_MIN_STAKE_USDC = 1;
+export const MULTI_MAX_STAKE_USDC = 50;
+export const MULTI_MAX_PAYOUT_USDC = 100;
+
+// Multi bet PDA, seeds ["multi", bettor, id_le]. The id is the
+// slip id the bettor passes at placement, for example the time
+// in milliseconds, so one wallet can hold many slips.
+export function multiPda(
+  bettor: PublicKey,
+  id: bigint,
+): [PublicKey, number] {
+  const idBytes = new Uint8Array(8);
+  new DataView(idBytes.buffer).setBigUint64(0, id, true);
+  return PublicKey.findProgramAddressSync(
+    [Buffer.from('multi'), bettor.toBuffer(), idBytes],
+    PROGRAM_ID,
+  );
+}
+
+export interface MultiLegState {
+  market: PublicKey;
+  side: number;
+  lockedOddsMilli: number;
+  result: number;
+}
+
+export interface MultiBetState {
+  address: PublicKey;
+  owner: PublicKey;
+  stake: bigint;
+  combinedOddsMilli: number;
+  cappedPayout: bigint;
+  legCount: number;
+  status: number;
+  legs: MultiLegState[];
+}
+
+/** Decode a MultiBet account (290 bytes, Borsh, fixed layout). */
+export function decodeMultiBet(address: PublicKey, data: Uint8Array): MultiBetState {
+  const d = new DataView(data.buffer, data.byteOffset, data.byteLength);
+  const legCount = data[60];
+  const legs: MultiLegState[] = [];
+  for (let i = 0; i < legCount; i += 1) {
+    const off = 62 + i * 38;
+    legs.push({
+      market: readPubkey(data, off),
+      side: data[off + 32],
+      lockedOddsMilli: d.getUint32(off + 33, true),
+      result: data[off + 37],
+    });
+  }
+  return {
+    address,
+    owner: readPubkey(data, 8),
+    stake: readU64(d, 40),
+    combinedOddsMilli: d.getUint32(48, true),
+    cappedPayout: readU64(d, 52),
+    legCount,
+    status: data[61],
+    legs,
+  };
+}
+
+export interface MultiLegArg {
+  market: PublicKey;
+  side: number;
+}
+
+// Place a multi bet: one slip, one stake, combined odds multiply,
+// max payout 100 USDC. Discriminant 7. The legs are encoded as a
+// Borsh vec: u32 count, then per leg the market pubkey and the side.
+// The program computes each leg's odds on chain from the live Pyth
+// price, it never takes odds from the caller.
+export async function placeMultiBetIx(
+  bettor: PublicKey,
+  id: bigint,
+  stakeUsdcBaseUnits: bigint,
+  legs: MultiLegArg[],
+): Promise<TransactionInstruction> {
+  const [multi] = multiPda(bettor, id);
+  const [pool] = housePoolPda();
+  const bettorAta = await getAssociatedTokenAddress(USDC_MINT_DEVNET, bettor);
+  const legBytes = new Uint8Array(4 + legs.length * 33);
+  new DataView(legBytes.buffer).setUint32(0, legs.length, true);
+  legs.forEach((leg, i) => {
+    legBytes.set(leg.market.toBuffer(), 4 + i * 33);
+    legBytes[4 + i * 33 + 32] = leg.side;
+  });
+  return new TransactionInstruction({
+    programId: PROGRAM_ID,
+    keys: [
+      { pubkey: bettor, isSigner: true, isWritable: true },
+      { pubkey: multi, isSigner: false, isWritable: true },
+      { pubkey: bettorAta, isSigner: false, isWritable: true },
+      { pubkey: pool, isSigner: false, isWritable: true },
+      { pubkey: TOKEN_PROGRAM_ID, isSigner: false, isWritable: false },
+      { pubkey: SystemProgram.programId, isSigner: false, isWritable: false },
+      { pubkey: SYSVAR_RENT_PUBKEY, isSigner: false, isWritable: false },
+      { pubkey: SOL_USD_PUSH_FEED_ACCOUNT, isSigner: false, isWritable: false },
+      ...legs.map((leg) => ({
+        pubkey: leg.market,
+        isSigner: false,
+        isWritable: true,
+      })),
+    ],
+    data: instructionData(7, borshU64(id), borshU64(stakeUsdcBaseUnits), legBytes),
+  });
+}
+
+// Claim a multi bet: pays the capped payout from the pool only if
+// every leg won. Discriminant 8. One market account per leg, in
+// leg order, so the program can read each leg result.
+export async function claimMultiIx(
+  bettor: PublicKey,
+  multi: PublicKey,
+  legMarkets: PublicKey[],
+): Promise<TransactionInstruction> {
+  const [pool] = housePoolPda();
+  const bettorAta = await getAssociatedTokenAddress(USDC_MINT_DEVNET, bettor);
+  return new TransactionInstruction({
+    programId: PROGRAM_ID,
+    keys: [
+      { pubkey: bettor, isSigner: true, isWritable: true },
+      { pubkey: multi, isSigner: false, isWritable: true },
+      { pubkey: pool, isSigner: false, isWritable: true },
+      { pubkey: bettorAta, isSigner: false, isWritable: true },
+      { pubkey: TOKEN_PROGRAM_ID, isSigner: false, isWritable: false },
+      ...legMarkets.map((m) => ({
+        pubkey: m,
+        isSigner: false,
+        isWritable: true,
+      })),
+    ],
+    data: instructionData(8),
+  });
+}
+
+// Cash out a multi bet early, while every leg market is still
+// open. The house buys the whole slip back at the current combined
+// odds, minus a 5 percent cut. Discriminant 9.
+export async function cashOutMultiIx(
+  bettor: PublicKey,
+  multi: PublicKey,
+  legMarkets: PublicKey[],
+): Promise<TransactionInstruction> {
+  const [pool] = housePoolPda();
+  const bettorAta = await getAssociatedTokenAddress(USDC_MINT_DEVNET, bettor);
+  return new TransactionInstruction({
+    programId: PROGRAM_ID,
+    keys: [
+      { pubkey: bettor, isSigner: true, isWritable: true },
+      { pubkey: multi, isSigner: false, isWritable: true },
+      { pubkey: pool, isSigner: false, isWritable: true },
+      { pubkey: bettorAta, isSigner: false, isWritable: true },
+      { pubkey: TOKEN_PROGRAM_ID, isSigner: false, isWritable: false },
+      { pubkey: SOL_USD_PUSH_FEED_ACCOUNT, isSigner: false, isWritable: false },
+      ...legMarkets.map((m) => ({
+        pubkey: m,
+        isSigner: false,
+        isWritable: true,
+      })),
+    ],
+    data: instructionData(9),
+  });
+}
+
 export function usdcToBaseUnits(usdc: string): bigint {
   const [whole, frac = ''] = usdc.split('.');
   const fracPadded = (frac + '000000').slice(0, 6);
