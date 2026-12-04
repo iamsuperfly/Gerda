@@ -690,6 +690,15 @@ export default function App() {
     market.status === 0 &&
     nowSecs >= Number(market.closeTs) &&
     nowSecs <= Number(market.closeTs) + RESOLVE_WINDOW;
+  // Claim only pays a winner, or a refund when no one bet on the
+  // winning side. A lost bet claims nothing, so its Claim button
+  // stays disabled and never sends a claim transaction.
+  const wonCurrent =
+    market !== null && market.status === 1 && position !== null &&
+    position.side === market.winningSide;
+  const canClaim =
+    market !== null && market.status === 1 && position !== null &&
+    !position.claimed && (wonCurrent || noWinner);
   const tapeText = livePrice
     ? `SOL $${livePrice.priceUsd.toFixed(2)}${pctText ? ` (${pctText})` : ''}  |  YES ${yesOdds}%  |  NO ${noOdds}%  |  THRESHOLD $${threshold !== null ? threshold.toFixed(2) : '?'}  |  CLOSES IN ${formatTimeLeft(timeLeft)}  |  `
     : `${priceError || 'LOADING LIVE SOL PRICE'}  |  `;
@@ -883,7 +892,7 @@ export default function App() {
           <h2>Settle and claim</h2>
           <p>When the market closes, Gerda settles it, then winners can claim their winnings.{noWinner ? ' No one bet on the winning side, so every bettor claims a full refund.' : ''}</p>
           <button className="btn" disabled={!publicKey || !!busy || !canResolve} onClick={() => resolveMarket()}>Settle</button>{' '}
-          <button className="btn green" disabled={!publicKey || !!busy || market.status === 0 || !position || position.claimed} onClick={() => run('Claim', async () => { return new Transaction().add(await claimIx(publicKey!, market.address, market.mode)); }, market)}>{noWinner ? 'Claim refund' : 'Claim winnings'}</button>
+          <button className="btn green" disabled={!publicKey || !!busy || !canClaim} onClick={() => { if (!canClaim) return; run('Claim', async () => { return new Transaction().add(await claimIx(publicKey!, market.address, market.mode)); }, market); }}>{noWinner ? 'Claim refund' : 'Claim winnings'}</button>
         </section>
       )}
 
@@ -903,20 +912,29 @@ export default function App() {
               : prevWon && prevOdds !== null ? payoutFor(prevStake, prevOdds) : null;
             const prevCanSettle = prev.status === 0 && nowSecs >= Number(prev.closeTs) &&
               nowSecs <= Number(prev.closeTs) + RESOLVE_WINDOW;
-            const prevCanClaim = prev.status === 1 && !prevPos.claimed;
+            // Claim only pays a winner, or a refund when no one bet
+            // on the winning side. A lost bet claims nothing, so
+            // its Claim button stays disabled and never sends a
+            // claim transaction. A saved row that already says lost
+            // or claimed is never a refund, even though a saved
+            // stub market has zero totals on both sides.
+            const prevIsRefund = !prevWon && prevNoWinner &&
+              row.status !== 'lost' && row.status !== 'claimed';
+            const prevCanClaim = prev.status === 1 && !prevPos.claimed &&
+              (prevWon || prevIsRefund);
             return (
               <div key={prev.address.toBase58()} style={{ borderTop: '1px solid #333', paddingTop: 12, marginTop: 12 }}>
                 <h3 style={{ marginBottom: 4 }}>{prev.question}</h3>
                 <p>Closed: {new Date(Number(prev.closeTs) * 1000).toLocaleString()} · Threshold: {microUsdToUsd(prev.thresholdMicroUsd)}</p>
                 <p>Your bet: {prevPos.side === SIDE_YES ? 'Yes' : 'No'} {prevStake.toFixed(2)} USDC{prevOdds !== null ? ` at ${formatOdds(prevOdds)}` : ''}</p>
                 {prev.status === 1 && (
-                  <p>Result: {prev.winningSide === SIDE_YES ? 'Yes' : 'No'} won at {microUsdToUsd(prev.resolvedPriceMicroUsd)}. {prevNoWinner ? 'No one bet on the winning side, so you get a full refund.' : prevWon ? (prevPayout !== null ? `You won ${prevPayout.toFixed(2)} USDC.` : 'You won.') : 'You lost.'}{prevPos.claimed ? ' Claimed.' : ''}</p>
+                  <p>Result: {prev.winningSide === SIDE_YES ? 'Yes' : 'No'} won at {microUsdToUsd(prev.resolvedPriceMicroUsd)}. {prevIsRefund ? 'No one bet on the winning side, so you get a full refund.' : prevWon ? (prevPayout !== null ? `You won ${prevPayout.toFixed(2)} USDC.` : 'You won.') : 'You lost.'}{prevPos.claimed ? ' Claimed.' : ''}</p>
                 )}
                 {prev.status === 0 && (
                   <p>Result: waiting to settle.</p>
                 )}
                 <button className="btn" disabled={!publicKey || !!busy || !prevCanSettle} onClick={() => resolveMarket(prev)}>Settle</button>{' '}
-                <button className="btn green" disabled={!publicKey || !!busy || !prevCanClaim} onClick={() => run('Claim', async () => { return new Transaction().add(await claimIx(publicKey!, prev.address, prev.mode)); }, prev)}>{prevNoWinner ? 'Claim refund' : 'Claim winnings'}</button>
+                <button className="btn green" disabled={!publicKey || !!busy || !prevCanClaim} onClick={() => { if (!prevCanClaim) return; run('Claim', async () => { return new Transaction().add(await claimIx(publicKey!, prev.address, prev.mode)); }, prev); }}>{prevIsRefund ? 'Claim refund' : 'Claim winnings'}</button>
               </div>
             );
           })}
