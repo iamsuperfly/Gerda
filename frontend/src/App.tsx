@@ -8,9 +8,6 @@ import {
   HOUSE_LAST_MIN_SECS,
   HOUSE_MAX_BET_LAST_MIN_USDC,
   HOUSE_MAX_BET_USDC,
-  HOUSE_MAX_NET_LIABILITY_USDC,
-  HOUSE_MAX_TOTAL_STAKES_USDC,
-  HOUSE_POOL_TARGET_USDC,
   MODE_HOUSE,
   baseUnitsToUsdc,
   cashOutIx,
@@ -19,9 +16,7 @@ import {
   connection as makeConnection,
   decodeMarket,
   decodePosition,
-  decodeTokenAccountAmount,
   fetchAccountInfoWithRetry,
-  housePoolPda,
   marketPda,
   microUsdToUsd,
   placeBetIx,
@@ -79,7 +74,6 @@ export default function App() {
   const [market, setMarket] = useState<ReturnType<typeof decodeMarket> | null>(null);
   const [marketError, setMarketError] = useState('');
   const [position, setPosition] = useState<ReturnType<typeof decodePosition> | null>(null);
-  const [poolBalance, setPoolBalance] = useState<string | null>(null);
   const [cashOutConfirm, setCashOutConfirm] = useState(false);
   const [betSide, setBetSide] = useState<number>(SIDE_YES);
   const [betAmount, setBetAmount] = useState('5');
@@ -143,20 +137,6 @@ export default function App() {
       setMarketError('');
       setMarket(decoded);
       setCashOutConfirm(false);
-      if (decoded.mode === MODE_HOUSE) {
-        // House pool balance, live from the chain. The pool pays the
-        // winners, so bettors can see the house can pay.
-        try {
-          const [pool] = housePoolPda();
-          const poolInfo = await fetchAccountInfoWithRetry(conn, pool, 1);
-          const amount = poolInfo ? decodeTokenAccountAmount(poolInfo.data) : null;
-          setPoolBalance(amount === null ? null : baseUnitsToUsdc(amount));
-        } catch {
-          setPoolBalance(null);
-        }
-      } else {
-        setPoolBalance(null);
-      }
       if (publicKey) {
         try {
           const [pos] = positionPda(marketAddress, publicKey);
@@ -301,7 +281,7 @@ export default function App() {
       setNotice('Connect a wallet first.');
       return;
     }
-    setBusy('Resolve');
+    setBusy('Settle');
     setNotice('Waiting for the closing price, this can take up to a minute.');
     try {
       const fresh = await waitForFreshPythPrice(
@@ -321,10 +301,10 @@ export default function App() {
       const tx = new Transaction().add(resolveIx(publicKey, market.address));
       const sig = await sendTransaction(tx, connection);
       await confirmTransactionHttps(connection, sig);
-      setNotice('Resolve confirmed.');
+      setNotice('Settle confirmed.');
       await loadMarket();
     } catch {
-      setNotice('Resolve failed, try again.');
+      setNotice('Settle failed, try again.');
     } finally {
       setBusy('');
     }
@@ -356,8 +336,8 @@ export default function App() {
     sentiment?.fearGreed ?? null,
     livePrice?.priceUsd ?? null,
   );
-  // House odds, v2, live. Winners are paid stake x locked odds from
-  // the house pool. Odds move with the live price, with time left,
+  // House odds, v2, live. Winners are paid their stake times the
+  // odds they bet at. Odds move with the live price, with time left,
   // with money flow, and with the sentiment shift for this series
   // window, see houseOdds.ts section 2.6.
   const sentimentDelta = sentimentShift !== null ? sentimentShift.delta : 0;
@@ -373,7 +353,7 @@ export default function App() {
     : null;
   const betAmountNum = Number.parseFloat(betAmount) || 0;
   const isHouse = market !== null && market.mode === MODE_HOUSE;
-  // Locked odds on the ticket, from the position the program wrote
+  // Odds on the ticket, from the position the program wrote
   // at bet time. Null on parimutuel markets and old positions.
   const lockedOdds =
     position !== null && position.lockedOddsMilli > 0
@@ -433,12 +413,12 @@ export default function App() {
       </div>
 
       <h1 className="hero">{displayQuestion} <em>Every price leaves a trail.</em></h1>
-      <p className="lede">Gerda is a yes or no prediction market. Pick a time, bet on the outcome, the market settles on its own, winners are paid stake x locked odds from the house pool.</p>
+      <p className="lede">Gerda is a yes or no prediction market. Pick a time, bet on the outcome, the market settles on its own, winners are paid their stake times the odds they bet at.</p>
 
       <div className="steps">
         <div className="step"><div className="num">01</div><div className="t">Pick a time</div><p>30 minutes, 1 hour, 4 hours or 1 day. The market is already there.</p></div>
         <div className="step"><div className="num">02</div><div className="t">Bet Yes or No</div><p>Odds move with price, time, money flow and sentiment.</p></div>
-        <div className="step"><div className="num">03</div><div className="t">Claim your share</div><p>Winners are paid stake x locked odds from the house pool. Losers get nothing back.</p></div>
+        <div className="step"><div className="num">03</div><div className="t">Claim your share</div><p>Winners are paid their stake times the odds they bet at. Losers get nothing back.</p></div>
       </div>
 
       <div className="tape" aria-hidden="true"><span>{tapeText}{tapeText}</span></div>
@@ -464,7 +444,7 @@ export default function App() {
 
       <div className="counters">
         <div className="counter"><div className="big">{threshold !== null ? `$${threshold.toFixed(2)}` : '...'}</div><div className="lbl">Threshold</div></div>
-        <div className="counter"><div className="big">{market ? baseUnitsToUsdc(pot) : '0'}</div><div className="lbl">Pot, USDC</div></div>
+        <div className="counter"><div className="big">{market ? baseUnitsToUsdc(pot) : '0'}</div><div className="lbl">Total stakes, USDC</div></div>
         <div className="counter"><div className="big">{yesOdds}%</div><div className="lbl">Yes</div></div>
         <div className="counter"><div className="big">{formatTimeLeft(timeLeft)}</div><div className="lbl">Time left</div></div>
       </div>
@@ -488,7 +468,7 @@ export default function App() {
             <h3 style={{ marginBottom: 4 }}>{previewQuestion}</h3>
             <p>Threshold: {previewThreshold !== null ? `$${previewThreshold}` : 'set from the live price when it loads'} · Closes: {new Date(seriesClose * 1000).toLocaleString()}</p>
             <div className="oddsbar"><div className="y" style={{ width: '50%' }} /><div className="n" style={{ width: '50%' }} /></div>
-            <p>Pot: 0 USDC · Yes: 0 (50%) · No: 0 (50%)</p>
+            <p>Total stakes: 0 USDC · Yes: 0 (50%) · No: 0 (50%)</p>
             <p>{marketError || 'Showing the live preview. The market details from the chain will replace this as soon as they load.'}</p>
             {marketError && (
               <button className="btn" type="button" onClick={() => loadMarket()}>Retry now</button>
@@ -501,10 +481,7 @@ export default function App() {
             <h3 style={{ marginBottom: 4 }}>{market.question}</h3>
             <p>Status: {STATUS_LABEL[market.status] ?? 'Unknown'} · Threshold: {microUsdToUsd(market.thresholdMicroUsd)} · Closes: {new Date(Number(market.closeTs) * 1000).toLocaleString()}</p>
             <div className="oddsbar"><div className="y" style={{ width: `${yesOdds}%` }} /><div className="n" style={{ width: `${noOdds}%` }} /></div>
-            <p>Pot: {baseUnitsToUsdc(pot)} USDC · Yes: {baseUnitsToUsdc(market.totalYes)} ({yesOdds}%) · No: {baseUnitsToUsdc(market.totalNo)} ({noOdds}%)</p>
-            {isHouse && (
-              <p>House pool: {poolBalance !== null ? `${poolBalance} USDC` : 'loading from the chain'} · Max net loss for the house on this market: {HOUSE_MAX_NET_LIABILITY_USDC} USDC · Max total stakes: {HOUSE_MAX_TOTAL_STAKES_USDC} USDC</p>
-            )}
+            <p>Total stakes: {baseUnitsToUsdc(pot)} USDC · Yes: {baseUnitsToUsdc(market.totalYes)} ({yesOdds}%) · No: {baseUnitsToUsdc(market.totalNo)} ({noOdds}%)</p>
             {market.status === 1 && (
               <p>Resolved: {market.winningSide === SIDE_YES ? 'Yes' : 'No'} won at {microUsdToUsd(market.resolvedPriceMicroUsd)}.</p>
             )}
@@ -512,7 +489,7 @@ export default function App() {
               <p>No one bet on the winning side, so everyone gets a full refund.</p>
             )}
             {position && (
-              <p>Your position: {position.side === SIDE_YES ? 'Yes' : 'No'} {baseUnitsToUsdc(position.amountYes + position.amountNo)} USDC{isHouse && lockedOdds !== null ? ` · locked odds ${formatOdds(lockedOdds)} · pays ${payoutFor(positionStakeUsdc, lockedOdds).toFixed(2)} USDC if ${position.side === SIDE_YES ? 'Yes' : 'No'} wins` : ''} · {position.claimed ? 'claimed' : 'not claimed'}</p>
+              <p>Your bet: {position.side === SIDE_YES ? 'Yes' : 'No'} {baseUnitsToUsdc(position.amountYes + position.amountNo)} USDC{isHouse && lockedOdds !== null ? ` at ${formatOdds(lockedOdds)}, pays ${payoutFor(positionStakeUsdc, lockedOdds).toFixed(2)} USDC if ${position.side === SIDE_YES ? 'Yes' : 'No'} wins` : ''}{position.claimed ? ' · Claimed' : ''}</p>
             )}
           </div>
         )}
@@ -537,11 +514,11 @@ export default function App() {
                   {betAmountNum} USDC on {betSide === SIDE_YES ? 'Yes' : 'No'} at {formatOdds(betSide === SIDE_YES ? house.yesOdds : house.noOdds)} pays {payoutFor(betAmountNum, betSide === SIDE_YES ? house.yesOdds : house.noOdds).toFixed(2)} USDC if {betSide === SIDE_YES ? 'Yes' : 'No'} wins.
                 </p>
               )}
-              <p>Odds are locked at bet time. Winners are paid stake x locked odds from the house pool.</p>
+              <p>Your odds are set when you bet. Winners are paid their stake times the odds they bet at.</p>
             </div>
           )}
           {isHouse && (
-            <p>Losing stakes stay in the house pool and fund future payouts. Max bet {HOUSE_MAX_BET_USDC} USDC, {HOUSE_MAX_BET_LAST_MIN_USDC} USDC in the last {HOUSE_LAST_MIN_SECS} seconds before close. A {HOUSE_MAX_BET_USDC} USDC bet at 50.00x pays 250 USDC gross, so the {HOUSE_MAX_NET_LIABILITY_USDC} USDC liability cap per market is what limits big payouts, not the odds cap. The house pool target is {HOUSE_POOL_TARGET_USDC} USDC.</p>
+            <p>Max bet {HOUSE_MAX_BET_USDC} USDC, {HOUSE_MAX_BET_LAST_MIN_USDC} USDC in the last {HOUSE_LAST_MIN_SECS} seconds before close.</p>
           )}
           <label>Amount (USDC)</label>
           <input value={betAmount} onChange={(e) => setBetAmount(e.target.value)} />
@@ -574,14 +551,14 @@ export default function App() {
       {canCashOut && (
         <section className="card" id="cashout">
           <h2>Cash out</h2>
-          <p>Your {position!.side === SIDE_YES ? 'Yes' : 'No'} bet of {positionStakeUsdc.toFixed(2)} USDC at {lockedOdds !== null ? formatOdds(lockedOdds) : ''} is worth {cashOutValue !== null ? `${cashOutValue.toFixed(2)} USDC` : ''} right now. The house buys it back at the current odds with a 5 percent discount. Cashing out pays from the house pool and closes your position, you cannot claim later.</p>
+          <p>Your {position!.side === SIDE_YES ? 'Yes' : 'No'} bet of {positionStakeUsdc.toFixed(2)} USDC at {lockedOdds !== null ? formatOdds(lockedOdds) : ''} is worth {cashOutValue !== null ? `${cashOutValue.toFixed(2)} USDC` : ''} now. Cash out now to take {cashOutValue !== null ? `${cashOutValue.toFixed(2)} USDC` : ''}, and that is it, you cannot claim later.</p>
           {!cashOutConfirm ? (
             <button className="btn" disabled={!publicKey || !!busy} onClick={() => setCashOutConfirm(true)}>
               Cash out for {cashOutValue !== null ? `${cashOutValue.toFixed(2)} USDC` : ''}
             </button>
           ) : (
             <div>
-              <p>Confirm cash out for {cashOutValue !== null ? `${cashOutValue.toFixed(2)} USDC` : ''}? This closes your position for good.</p>
+              <p>Confirm cash out for {cashOutValue !== null ? `${cashOutValue.toFixed(2)} USDC` : ''}? Cash out now and that is it, you cannot claim later.</p>
               <button
                 className="btn amber"
                 disabled={!publicKey || !!busy}
@@ -604,9 +581,9 @@ export default function App() {
 
       {market !== null && (
         <section className="card">
-          <h2>Resolve / claim</h2>
-          <p>When the market closes, anyone can settle it, then winners claim {isHouse ? 'stake x locked odds from the house pool' : 'their share'}.{noWinner ? ' No one bet on the winning side, so every bettor claims a full refund.' : ''}</p>
-          <button className="btn" disabled={!publicKey || !!busy || !canResolve} onClick={resolveMarket}>Resolve</button>{' '}
+          <h2>Settle and claim</h2>
+          <p>When the market closes, it settles on its own, then winners can claim their winnings.{noWinner ? ' No one bet on the winning side, so every bettor claims a full refund.' : ''}</p>
+          <button className="btn" disabled={!publicKey || !!busy || !canResolve} onClick={resolveMarket}>Settle</button>{' '}
           <button className="btn green" disabled={!publicKey || !!busy || market.status === 0 || !position || position.claimed} onClick={() => run('Claim', async () => { return new Transaction().add(await claimIx(publicKey!, market.address, market.mode)); })}>{noWinner ? 'Claim refund' : 'Claim winnings'}</button>
         </section>
       )}
@@ -626,7 +603,7 @@ export default function App() {
             </div>
             <nav aria-label="Footer navigation"><a href="#pick">Pick a time</a><a href="#market">Market</a><a href="#bet">Bet</a></nav>
           </div>
-          <p className="footer-note">Pick a time. Bet Yes or No. Winners are paid stake x locked odds from the house pool. No real money is involved.</p>
+          <p className="footer-note">Pick a time. Bet Yes or No. Winners are paid their stake times the odds they bet at. No real money is involved.</p>
         </div>
         <div className="footer-giant" aria-hidden="true">GERDA</div>
         <p className="footer-powered">Powered by <a href="https://www.helius.dev" target="_blank" rel="noopener">Helius</a> · <a href="https://pyth.network" target="_blank" rel="noopener">Pyth</a> · <a href="https://solana.com" target="_blank" rel="noopener">Solana</a></p>
