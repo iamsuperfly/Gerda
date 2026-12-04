@@ -400,7 +400,7 @@ export function createMarketIx(
       borshString(question),
       borshU64(thresholdMicroUsd),
       borshI64(closeTs),
-      ...(mode === MODE_HOUSE ? [new Uint8Array([mode])] : []),
+      new Uint8Array([mode]),
     ),
   });
 }

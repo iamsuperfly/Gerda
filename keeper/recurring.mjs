@@ -134,11 +134,11 @@ function instructionData(discriminant, ...parts) {
 function createMarketIx(creator, id, question, thresholdMicroUsd, closeTs, mode = 0) {
   const [market] = marketPda(creator, id);
   const [vault] = vaultPda(market);
-  // v1 program on chain accepts no trailing mode byte. Only send it for
-  // house mode, after the v2 program is redeployed. Sending it now breaks
-  // every parimutuel market creation with invalid instruction data.
-  const parts = [borshU64(id), borshString(question), borshU64(thresholdMicroUsd), borshI64(closeTs)];
-  if (mode === 1) parts.push(new Uint8Array([mode]));
+  // v2 program on chain requires the trailing mode byte for both
+  // modes, 0 parimutuel, 1 house. Omitting it fails with invalid
+  // instruction data. The v1 no mode byte form was only for the old
+  // program, which was replaced by the v2 redeploy on 4 Dec 2026.
+  const parts = [borshU64(id), borshString(question), borshU64(thresholdMicroUsd), borshI64(closeTs), new Uint8Array([mode])];
   return new TransactionInstruction({
     programId: PROGRAM_ID,
     keys: [
