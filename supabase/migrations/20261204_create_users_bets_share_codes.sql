@@ -181,6 +181,18 @@ alter table public.share_codes enable row level security;
 -- there is no wallet secret or personal data in the row.
 -- If that ever changes, remove this policy and resolve codes
 -- through the Vercel server function instead.
+--
+-- Fix, 4 Dec 2026 evening: the first apply failed with
+-- ERROR 42710, policy already exists, because the SQL Editor
+-- paste ran the policy block twice. This migration is now
+-- idempotent: DROP POLICY IF EXISTS first, so running it
+-- again, in full or in part, does not fail. Tables and
+-- indexes already used IF NOT EXISTS, and enabling RLS
+-- twice is harmless, so the whole file is now safe to
+-- re-run whether the first apply created everything,
+-- created only some tables, or created nothing.
+drop policy if exists share_codes_anon_select_by_code
+  on public.share_codes;
 create policy share_codes_anon_select_by_code
   on public.share_codes
   for select
