@@ -76,7 +76,7 @@ const HOUSE_SERIES = [
 const HOUSE_ENABLED = true;
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const KEYPAIR_PATH = path.join(__dirname, '..', 'hidden_files', 'deploy-wallet.json');
+const KEYPAIR_PATH = path.join(__dirname, '..', 'hidden_files', 'deploy-wallet-v2.json');
 
 function log(obj) {
   console.log(JSON.stringify(obj));

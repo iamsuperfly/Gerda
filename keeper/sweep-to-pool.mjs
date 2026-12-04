@@ -55,7 +55,7 @@ async function sweep(label, keyFile) {
 
 const poolBefore = await tokenBal(POOL);
 console.log('HousePool USDC before:', poolBefore.ui);
-const deploy = await sweep('deploy', '../hidden_files/deploy-wallet.json');
+const deploy = await sweep('deploy', '../hidden_files/deploy-wallet-v2.json');
 const bettor = await sweep('bettor', '../hidden_files/bettor-wallet.json');
 const poolAfter = await tokenBal(POOL);
 console.log('HousePool USDC after:', poolAfter.ui);

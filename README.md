@@ -168,7 +168,7 @@ npm install
 npm start
 ```
 
-It signs with `hidden_files/deploy-wallet.json`, the deploy wallet. Never commit that file, it is in `.gitignore`. Cost is about 0.005 SOL rent per market, about 0.4 SOL a day at full speed. For a demo, run only 30m and 1h, or run the keeper for a few hours only.
+It signs with `hidden_files/deploy-wallet-v2.json`, the deploy wallet. Never commit that file, it is in `.gitignore`. Cost is about 0.005 SOL rent per market, about 0.4 SOL a day at full speed. For a demo, run only 30m and 1h, or run the keeper for a few hours only.
 
 The keeper confirms by polling over HTTPS, not by websocket, otherwise every run times out after creating one market in this VM.
 

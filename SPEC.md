@@ -57,7 +57,7 @@ on 4 Dec 2026. Anything not verified is marked as such.
   authority stays with the deployer wallet (standard `solana program
   deploy` behaviour).
 
-## Instructions (10)
+## Instructions (11)
 
 | # | Name | Who | What it does |
 |---|---|---|---|
@@ -71,6 +71,7 @@ on 4 Dec 2026. Anything not verified is marked as such.
 | 7 | PlaceMultiBet | bettor (signer) | Places a multi bet (accumulator). Args: slip id (u64), stake, legs as a list of (market, side). One slip, one stake, combined odds multiply, max payout 100 USDC. |
 | 8 | ClaimMulti | bettor (signer) | Claims a multi bet. Pays the capped payout from the pool only if every leg won. A lost leg marks the slip lost and pays nothing. All legs void refunds the stake. |
 | 9 | CashOutMulti | bettor (signer) | Cashes out a multi bet early, while every leg market is still open. The house buys the whole slip back at the current combined odds, minus a 5 percent cut. |
+| 10 | WithdrawPool | upgrade authority (signer) | Emergency evacuation only. Withdraws USDC from the HousePool to a destination token account. Args: amount (u64), 0 means the whole pool balance. Only the program upgrade authority can call it, verified against the ProgramData account. Never a payout path, never touches market totals. |
 
 ### Account order
 
@@ -96,6 +97,9 @@ on 4 Dec 2026. Anything not verified is marked as such.
   (writable), bettor token account (writable), token program, price update
   account (readonly), then one market account per leg (writable), in leg
   order.
+- WithdrawPool: authority (signer, writable), HousePool (writable),
+  destination token account (writable), token program, ProgramData account
+  (readonly). Args: amount (u64), 0 means the whole pool balance.
 
 ## Seeds (PDAs)
 

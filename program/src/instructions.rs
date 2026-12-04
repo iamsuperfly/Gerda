@@ -1,7 +1,8 @@
 //! Instruction handlers (native Solana program, no Anchor).
 //!
-//! Seven instructions: CreateMarket, PlaceBet, Resolve, CancelStale,
-//! Claim, CashOut, FundPool. Account order for each instruction is
+//! Eleven instructions: CreateMarket, PlaceBet, Resolve, CancelStale,
+//! Claim, CashOut, FundPool, PlaceMultiBet, ClaimMulti, CashOutMulti,
+//! WithdrawPool. Account order for each instruction is
 //! documented in SPEC.md and in the frontend
 //! (`frontend/src/lib/solana.ts` builds the same order).
 //!
@@ -101,6 +102,15 @@ pub enum PredictionMarketInstruction {
     /// account, token program, Pyth price update, then one market
     /// account per leg. No args.
     CashOutMulti,
+    /// Withdraw USDC from the HousePool to a destination token
+    /// account. Only the program upgrade authority can call it,
+    /// verified against the ProgramData account passed in.
+    /// Args: amount in USDC base units, 0 means withdraw the
+    /// whole pool balance. Emergency evacuation only, it is not
+    /// a payout path and it never touches market totals.
+    /// Accounts: authority (signer), HousePool, destination
+    /// token account, token program, ProgramData account.
+    WithdrawPool { amount: u64 },
 }
 
 /// One leg of a multi bet as passed in the PlaceMultiBet data:
@@ -148,6 +158,9 @@ pub fn process_instruction(
         }
         PredictionMarketInstruction::ClaimMulti => claim_multi(program_id, accounts),
         PredictionMarketInstruction::CashOutMulti => cash_out_multi(program_id, accounts),
+        PredictionMarketInstruction::WithdrawPool { amount } => {
+            withdraw_pool(program_id, accounts, amount)
+        }
     }
 }
 
@@ -997,6 +1010,90 @@ fn fund_pool(program_id: &Pubkey, accounts: &[AccountInfo]) -> ProgramResult {
     Ok(())
 }
 
+/// Withdraw USDC from the HousePool. Only the program upgrade
+/// authority can call it. The authority is read from the
+/// ProgramData account passed in, never from a caller supplied
+/// pubkey, so a leaked deploy key stops working the moment the
+/// upgrade authority is transferred to a new wallet. Amount 0
+/// means the whole pool balance. The pool token account is the
+/// house PDA itself, so the transfer is signed with the house
+/// seeds, exactly like a claim payout.
+fn withdraw_pool(
+    program_id: &Pubkey,
+    accounts: &[AccountInfo],
+    amount: u64,
+) -> ProgramResult {
+    let iter = &mut accounts.iter();
+    let authority = next_account_info(iter)?;
+    let pool_account = next_account_info(iter)?;
+    let destination = next_account_info(iter)?;
+    let _token_program = next_account_info(iter)?;
+    let program_data = next_account_info(iter)?;
+
+    if !authority.is_signer {
+        return Err(PredictionMarketError::Unauthorized.into());
+    }
+    let (house_pda, house_bump) = house_pda(program_id);
+    if *pool_account.key != house_pda {
+        return Err(PredictionMarketError::Unauthorized.into());
+    }
+    check_token_mint(pool_account, &crate::state::usdc_mint_devnet())?;
+    check_token_mint(destination, &crate::state::usdc_mint_devnet())?;
+    // The ProgramData account for this program is the PDA derived
+    // from the program id under the BPF loader upgradeable program.
+    // It must be owned by that loader, and its stored upgrade
+    // authority (bytes 13..45, option byte 1 at offset 12) must
+    // be the signer. Any other account fails here.
+    let (expected_pda, _) = Pubkey::find_program_address(
+        &[program_id.as_ref()],
+        &solana_program::bpf_loader_upgradeable::id(),
+    );
+    if *program_data.key != expected_pda {
+        return Err(PredictionMarketError::Unauthorized.into());
+    }
+    if *program_data.owner != solana_program::bpf_loader_upgradeable::id() {
+        return Err(PredictionMarketError::Unauthorized.into());
+    }
+    let data = program_data.try_borrow_data()?;
+    if data.len() < 45 || data[12] != 1 {
+        return Err(PredictionMarketError::Unauthorized.into());
+    }
+    let stored = Pubkey::new_from_array(data[13..45].try_into().unwrap());
+    if stored != *authority.key {
+        return Err(PredictionMarketError::Unauthorized.into());
+    }
+    drop(data);
+    let balance = token_balance(pool_account)?;
+    let payout = if amount == 0 { balance } else { amount };
+    if payout == 0 || payout > balance {
+        return Err(PredictionMarketError::PoolInsufficient.into());
+    }
+    let bump = [house_bump];
+    let seeds = house_signer_seeds(&bump);
+    invoke_signed(
+        &spl_token::instruction::transfer(
+            &spl_token::id(),
+            pool_account.key,
+            destination.key,
+            pool_account.key,
+            &[],
+            payout,
+        )?,
+        &[
+            pool_account.clone(),
+            destination.clone(),
+            pool_account.clone(),
+        ],
+        &[&seeds[..]],
+    )?;
+    msg!(
+        "HousePool withdrew {} base units to {}",
+        payout,
+        destination.key
+    );
+    Ok(())
+}
+
 /// Release one multi bet's capped payout from a leg market: the stake
 /// leaves the market totals and the capped payout leaves the winning
 /// side liability. Used when a slip is lost or cashed out, so a dead
@@ -1520,5 +1617,19 @@ mod encoding_tests {
         assert_eq!(claim, vec![8u8]);
         let cashout = borsh::to_vec(&PredictionMarketInstruction::CashOutMulti).unwrap();
         assert_eq!(cashout, vec![9u8]);
+    }
+
+    #[test]
+    fn withdraw_pool_borsh_layout() {
+        // Discriminant 10, amount u64. Amount 0 means the whole pool.
+        let ix = PredictionMarketInstruction::WithdrawPool { amount: 0 };
+        let b = borsh::to_vec(&ix).unwrap();
+        assert_eq!(b, vec![10u8, 0, 0, 0, 0, 0, 0, 0, 0]);
+        let ix = PredictionMarketInstruction::WithdrawPool {
+            amount: 171_759_347,
+        };
+        let b = borsh::to_vec(&ix).unwrap();
+        assert_eq!(b[0], 10);
+        assert_eq!(&b[1..9], &171_759_347u64.to_le_bytes());
     }
 }

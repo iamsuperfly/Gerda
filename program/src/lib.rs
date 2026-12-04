@@ -7,8 +7,9 @@
 //! `program/keypair.json`, devnet only):
 //! 13NXgDuZUdnjrRcmbDhQUhcoa6fGBcjr8dKh7HfvCpjv
 //!
-//! Seven instructions: CreateMarket, PlaceBet, Resolve, CancelStale,
-//! Claim, CashOut, FundPool, PlaceMultiBet, ClaimMulti, CashOutMulti.
+//! Eleven instructions: CreateMarket, PlaceBet, Resolve, CancelStale,
+//! Claim, CashOut, FundPool, PlaceMultiBet, ClaimMulti, CashOutMulti,
+//! WithdrawPool.
 //! Full spec, account layouts, seeds and deploy steps: SPEC.md and README.md.
 
 #![allow(unexpected_cfgs)]

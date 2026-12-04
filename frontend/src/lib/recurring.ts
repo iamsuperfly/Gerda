@@ -1,7 +1,7 @@
 import { PublicKey } from '@solana/web3.js';
 
 export const KEEPER_CREATOR = new PublicKey(
-  '2L2rThbRv4vBgWQfMhTVoq5BgeEUjbC9gwdQ7BN49hDb',
+  '92cd93P9rMioGAr9ztxq2NUxai1pD1VdyHfrwXrewBNP',
 );
 
 export interface Series {

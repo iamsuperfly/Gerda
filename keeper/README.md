@@ -18,7 +18,7 @@ Id = base + floor(now / duration). Close = (epoch + 1) * duration, aligned to UT
 
 The id is deterministic, so a second run can never create a duplicate: the keeper checks if the market account already exists and skips it. It also tries to resolve the previous epoch market if it is open, past close, and still inside the 10 minute settle window. Resolve failures are logged and ignored, the next pass tries again while the window is open. A market is only created if at least 10 minutes are left before its close, so a late first run skips that epoch instead of creating a market with only a few minutes to bet.
 
-Creator is the deploy wallet, 2L2rThbRv4vBgWQfMhTVoq5BgeEUjbC9gwdQ7BN49hDb. The keeper signs with hidden_files/deploy-wallet.json, which is gitignored and never pushed. Never log that file, never share it.
+Creator is the deploy wallet, 92cd93P9rMioGAr9ztxq2NUxai1pD1VdyHfrwXrewBNP. The keeper signs with hidden_files/deploy-wallet-v2.json, which is gitignored and never pushed. Never log that file, never share it.
 
 ## Cost
 
