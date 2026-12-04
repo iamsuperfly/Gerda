@@ -143,7 +143,7 @@ export default function App() {
       }
       if (!info) {
         setMarket(null);
-        setMarketError('This market is not open yet. It opens automatically, pick another time or wait a moment.');
+        setMarketError('This market opens soon, pick another time or wait a moment.');
         return;
       }
       let decoded: ReturnType<typeof decodeMarket>;
