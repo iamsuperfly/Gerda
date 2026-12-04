@@ -42,7 +42,9 @@ import { fetchLiveSolPrice, type LivePrice } from './lib/pyth';
 import { cashOutFor, formatOdds, houseOdds, payoutFor } from './lib/houseOdds';
 import {
   fearGreedClassName,
-  fetchSentiment,
+  fetchFearGreedCached,
+  fetchGlobalMetricsCached,
+  fetchTrendingCached,
   loadSentimentSamples,
   recordSentimentSample,
   seedSentimentHistory,
@@ -200,36 +202,67 @@ export default function App() {
 
   useEffect(() => {
     // Market sentiment shift, per timeframe, not a static card.
-    // Every sentiment fetch records a sample with the live SOL price
-    // at that moment, so the shift for the selected series is now
-    // versus the market open of that series. Historical daily points
-    // are seeded once a day, best effort, they can only anchor the
-    // 1d window. Display only, never used for odds.
+    // Every Fear and Greed fetch records a sample with the live SOL
+    // price at that moment, so the shift for the selected series is
+    // now versus the market open of that series. Historical daily
+    // points are seeded once a day, best effort, they can only
+    // anchor the 1d window. The shift moves the frontend house
+    // odds preview, weight 0.10, the on chain program does not
+    // take sentiment yet, so the program is the authority.
+    // Each feed has its own interval, approved 4 Dec 2026: Fear
+    // and Greed every 2 hours, global metrics every 1 hour,
+    // community trending every 30 minutes. Live SOL price stays
+    // every 10 seconds in its own effect, untouched.
     let stop = false;
-    const tick = async () => {
+    const emptySentiment: Sentiment = { fearGreed: null, globalMetrics: null, trending: null };
+    const tickFearGreed = async () => {
       try {
-        const s = await fetchSentiment();
+        const fearGreed = await fetchFearGreedCached();
         if (stop) return;
-        setSentiment(s);
-        if (s.fearGreed) {
+        setSentiment((prev) => ({ ...(prev ?? emptySentiment), fearGreed }));
+        if (fearGreed) {
           setSentimentSamples(
-            recordSentimentSample(s.fearGreed, livePriceRef.current?.priceUsd ?? null),
+            recordSentimentSample(fearGreed, livePriceRef.current?.priceUsd ?? null),
           );
         }
       } catch {
-        if (!stop) setSentiment(null);
+        if (!stop) setSentiment((prev) => ({ ...(prev ?? emptySentiment), fearGreed: null }));
       }
     };
-    tick();
+    const tickGlobal = async () => {
+      try {
+        const globalMetrics = await fetchGlobalMetricsCached();
+        if (stop) return;
+        setSentiment((prev) => ({ ...(prev ?? emptySentiment), globalMetrics }));
+      } catch {
+        if (!stop) setSentiment((prev) => ({ ...(prev ?? emptySentiment), globalMetrics: null }));
+      }
+    };
+    const tickTrending = async () => {
+      try {
+        const trending = await fetchTrendingCached();
+        if (stop) return;
+        setSentiment((prev) => ({ ...(prev ?? emptySentiment), trending }));
+      } catch {
+        if (!stop) setSentiment((prev) => ({ ...(prev ?? emptySentiment), trending: null }));
+      }
+    };
+    tickFearGreed();
+    tickGlobal();
+    tickTrending();
     seedSentimentHistory()
       .then((seeded) => {
         if (!stop) setSentimentSamples(seeded);
       })
       .catch(() => {});
-    const t = setInterval(tick, 10 * 60_000);
+    const tFearGreed = setInterval(tickFearGreed, 2 * 60 * 60_000);
+    const tGlobal = setInterval(tickGlobal, 60 * 60_000);
+    const tTrending = setInterval(tickTrending, 30 * 60_000);
     return () => {
       stop = true;
-      clearInterval(t);
+      clearInterval(tFearGreed);
+      clearInterval(tGlobal);
+      clearInterval(tTrending);
     };
   }, []);
 
@@ -468,7 +501,8 @@ export default function App() {
             <span className={`sent-dot ${fearGreedClassName(sentiment.fearGreed.classification)}`} />
             {sentimentShiftText}
             {sentiment.globalMetrics ? ` BTC dominance ${sentiment.globalMetrics.btcDominance.toFixed(1)}%.` : ''}
-            <span className="sent-note"> via CoinMarketCap, market wide, not per coin. Fear and Greed is a daily index, so it usually does not move inside a {series.label} window, the SOL price shift is the live reaction. Display only, it does not change the odds.</span>
+            {sentiment.trending && sentiment.trending.length > 0 ? ` Trending: ${sentiment.trending.join(', ')}.` : ''}
+            <span className="sent-note"> via CoinMarketCap, market wide, not per coin. Fear and Greed is a daily index, so it usually does not move inside a {series.label} window, the SOL price shift is the live reaction. The shift moves the frontend house odds preview, the program does not take sentiment yet.</span>
           </div>
         )}
         <p style={{ fontFamily: 'Georgia, serif', margin: '10px 0 0' }}>{displayQuestion}{threshold !== null ? ` Threshold $${threshold.toFixed(2)}, strictly above means Yes wins.` : ''}</p>

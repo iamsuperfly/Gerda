@@ -8,6 +8,18 @@
 // here, before any upstream call is made. On localhost there is no
 // Vercel function, so the frontend falls back to the keyless public
 // API there, which is rate limited but needs no key.
+//
+// Server side cache, approved 4 Dec 2026: one upstream CMC call
+// serves all users for that window, so the 15K monthly credits
+// last. Fear and Greed is a daily index, cached 2 hours. Global
+// metrics move slowly, cached 1 hour. Community trending and
+// content posts are the intraday reaction, cached 30 minutes.
+// The cache is in memory per serverless instance, so a cold start
+// still calls CMC once, then serves the rest from cache. Only
+// successful upstream 200 responses are cached, errors are never
+// cached. A cache hit returns the same JSON plus a top level
+// cached flag, and an X-Gerda-Cache HIT header, so the browser
+// can tell it is cached. The key is never in a cached response.
 const CMC_BASE = 'https://pro-api.coinmarketcap.com';
 
 const ALLOWED_PATHS = new Set([
@@ -23,6 +35,24 @@ function json(res: any, status: number, body: unknown): void {
   res.setHeader('content-type', 'application/json');
   res.status(status).json(body);
 }
+
+// Cache TTL per path, in milliseconds. Fear and Greed 2h, global
+// metrics 1h, trending and posts 30m, historical 2h (daily points).
+const CACHE_TTL_MS: Record<string, number> = {
+  '/v3/fear-and-greed/latest': 2 * 60 * 60 * 1000,
+  '/v3/fear-and-greed/historical': 2 * 60 * 60 * 1000,
+  '/v1/global-metrics/quotes/latest': 60 * 60 * 1000,
+  '/v1/community/trending/token': 30 * 60 * 1000,
+  '/v1/community/trending/topic': 30 * 60 * 1000,
+  '/v1/content/posts/latest': 30 * 60 * 1000,
+};
+
+interface CacheEntry {
+  at: number;
+  body: string;
+}
+
+const cache = new Map<string, CacheEntry>();
 
 export default async function handler(req: any, res: any): Promise<void> {
   if (req.method !== 'POST') {
@@ -76,6 +106,25 @@ export default async function handler(req: any, res: any): Promise<void> {
     if (qs) url += '?' + qs;
   }
 
+  const cacheKey = url;
+  const ttl = CACHE_TTL_MS[path] ?? 30 * 60 * 1000;
+  const hit = cache.get(cacheKey);
+  if (hit && Date.now() - hit.at < ttl) {
+    res.setHeader('X-Gerda-Cache', 'HIT');
+    try {
+      const parsed = JSON.parse(hit.body) as Record<string, unknown>;
+      if (parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        json(res, 200, { ...parsed, cached: true });
+        return;
+      }
+    } catch {
+      // Cached body is not JSON, fall through to the raw body.
+    }
+    res.setHeader('content-type', 'application/json');
+    res.status(200).send(hit.body);
+    return;
+  }
+
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 10_000);
   try {
@@ -88,6 +137,10 @@ export default async function handler(req: any, res: any): Promise<void> {
       signal: controller.signal,
     });
     const text = await upstream.text();
+    res.setHeader('X-Gerda-Cache', 'MISS');
+    if (upstream.status === 200) {
+      cache.set(cacheKey, { at: Date.now(), body: text });
+    }
     res.setHeader('content-type', 'application/json');
     res.status(upstream.status).send(text);
   } catch (e) {

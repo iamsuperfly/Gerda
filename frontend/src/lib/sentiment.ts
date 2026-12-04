@@ -34,15 +34,27 @@ const CMC_PROXY_URL =
 const FEAR_GREED_PATH = '/v3/fear-and-greed/latest';
 const FEAR_GREED_HIST_PATH = '/v3/fear-and-greed/historical';
 const GLOBAL_METRICS_PATH = '/v1/global-metrics/quotes/latest';
+const TRENDING_TOKEN_PATH = '/v1/community/trending/token';
 // Keyless public API, localhost fallback only. No key is ever sent
 // from the browser, keyed or keyless, the proxy adds the key.
+// Trending is not in the keyless set, so on localhost it returns
+// an error and fetchTrendingCached just returns null.
 const FEAR_GREED_URL =
   'https://pro-api.coinmarketcap.com/public-api/v3/fear-and-greed/latest';
 const FEAR_GREED_HIST_URL =
   'https://pro-api.coinmarketcap.com/public-api/v3/fear-and-greed/historical';
 const GLOBAL_METRICS_URL =
   'https://pro-api.coinmarketcap.com/public-api/v1/global-metrics/quotes/latest';
-const CACHE_MS = 10 * 60 * 1000;
+const TRENDING_TOKEN_URL =
+  'https://pro-api.coinmarketcap.com/public-api/v1/community/trending/token';
+// Cache windows, approved 4 Dec 2026. Fear and Greed is a daily
+// index, so 2 hours is plenty, it only changes once a day. Global
+// metrics move slowly, 1 hour is plenty. Community trending is the
+// intraday reaction, so it is the fastest of the three at 30 minutes.
+// Live SOL price is separate, every 10 seconds, untouched.
+const FEAR_GREED_CACHE_MS = 2 * 60 * 60 * 1000;
+const GLOBAL_METRICS_CACHE_MS = 60 * 60 * 1000;
+const TRENDING_CACHE_MS = 30 * 60 * 1000;
 const SAMPLES_KEY = 'gerda.sentiment-samples.v1';
 const MAX_SAMPLES = 288;
 
@@ -67,6 +79,10 @@ export interface GlobalMetrics {
 export interface Sentiment {
   fearGreed: FearGreed | null;
   globalMetrics: GlobalMetrics | null;
+  // Top trending token symbols from CMC community trending, the
+  // intraday reaction feed. Null when it has not loaded, or when
+  // the keyless localhost fallback rejects it.
+  trending: string[] | null;
 }
 
 // One locally tracked reading: Fear and Greed plus the live SOL
@@ -225,8 +241,15 @@ export function shiftForWindow(
   };
 }
 
-let cached: { at: number; value: Sentiment } | null = null;
-let inFlight: Promise<Sentiment> | null = null;
+// One cache and one in flight request per feed, each with its own
+// window, so a slow feed never blocks the others and a fresh feed
+// is never refetched just because another one expired.
+let fearGreedCached: { at: number; value: FearGreed | null } | null = null;
+let fearGreedInFlight: Promise<FearGreed | null> | null = null;
+let globalCached: { at: number; value: GlobalMetrics | null } | null = null;
+let globalInFlight: Promise<GlobalMetrics | null> | null = null;
+let trendingCached: { at: number; value: string[] | null } | null = null;
+let trendingInFlight: Promise<string[] | null> | null = null;
 
 function isFearGreedClass(v: unknown): v is FearGreedClass {
   return (
@@ -309,21 +332,71 @@ export function fearGreedClassName(classification: FearGreedClass): string {
   }
 }
 
-export async function fetchSentiment(): Promise<Sentiment> {
-  if (cached !== null && Date.now() - cached.at < CACHE_MS) return cached.value;
-  if (inFlight !== null) return inFlight;
-  inFlight = (async () => {
-    const [fearGreed, globalMetrics] = await Promise.all([
-      fetchFearGreed().catch(() => null),
-      fetchGlobalMetrics().catch(() => null),
-    ]);
-    const value: Sentiment = { fearGreed, globalMetrics };
-    cached = { at: Date.now(), value };
-    return value;
-  })();
-  try {
-    return await inFlight;
-  } finally {
-    inFlight = null;
+async function fetchTrending(): Promise<string[] | null> {
+  const body = await fetchJson(TRENDING_TOKEN_PATH, TRENDING_TOKEN_URL);
+  if (body === null || typeof body !== 'object') return null;
+  const data = (body as { data?: unknown }).data;
+  if (!Array.isArray(data)) return null;
+  const symbols: string[] = [];
+  for (const row of data) {
+    if (typeof row !== 'object' || row === null) continue;
+    const symbol = (row as { symbol?: unknown }).symbol;
+    if (typeof symbol === 'string' && symbol.length > 0) symbols.push(symbol);
+    if (symbols.length >= 5) break;
   }
+  return symbols.length > 0 ? symbols : null;
+}
+
+export async function fetchFearGreedCached(): Promise<FearGreed | null> {
+  if (fearGreedCached !== null && Date.now() - fearGreedCached.at < FEAR_GREED_CACHE_MS) {
+    return fearGreedCached.value;
+  }
+  if (fearGreedInFlight !== null) return fearGreedInFlight;
+  fearGreedInFlight = fetchFearGreed().catch(() => null);
+  try {
+    const value = await fearGreedInFlight;
+    fearGreedCached = { at: Date.now(), value };
+    return value;
+  } finally {
+    fearGreedInFlight = null;
+  }
+}
+
+export async function fetchGlobalMetricsCached(): Promise<GlobalMetrics | null> {
+  if (globalCached !== null && Date.now() - globalCached.at < GLOBAL_METRICS_CACHE_MS) {
+    return globalCached.value;
+  }
+  if (globalInFlight !== null) return globalInFlight;
+  globalInFlight = fetchGlobalMetrics().catch(() => null);
+  try {
+    const value = await globalInFlight;
+    globalCached = { at: Date.now(), value };
+    return value;
+  } finally {
+    globalInFlight = null;
+  }
+}
+
+export async function fetchTrendingCached(): Promise<string[] | null> {
+  if (trendingCached !== null && Date.now() - trendingCached.at < TRENDING_CACHE_MS) {
+    return trendingCached.value;
+  }
+  if (trendingInFlight !== null) return trendingInFlight;
+  trendingInFlight = fetchTrending().catch(() => null);
+  try {
+    const value = await trendingInFlight;
+    trendingCached = { at: Date.now(), value };
+    return value;
+  } finally {
+    trendingInFlight = null;
+  }
+}
+
+export async function fetchSentiment(): Promise<Sentiment> {
+  const [fearGreed, globalMetrics, trending] = await Promise.all([
+    fetchFearGreedCached(),
+    fetchGlobalMetricsCached(),
+    fetchTrendingCached(),
+  ]);
+  return { fearGreed, globalMetrics, trending };
 }
