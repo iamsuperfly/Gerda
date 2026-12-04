@@ -33,7 +33,11 @@
 //            The result comes from the chain, never from the
 //            caller, so any wallet can trigger a refresh and the
 //            answer is still true. The keeper calls this after it
-//            settles a market, with its own signed message.
+//            settles a market, with its own signed message. Refresh
+//            pages through every bet for that market, 1000 rows
+//            at a time, until none are left, so no row limit: a
+//            market with 2500 bettors updates all 2500, not just
+//            the first 1000.
 //
 // No new dependencies. Global fetch only, plus the global WebCrypto
 // for ed25519 signature checks. No import of the Helius key or the
@@ -320,6 +324,31 @@ async function recordBet(wallet: string, bet: any, txSignature: unknown, positio
   return Array.isArray(saved) ? saved[0] ?? row : row;
 }
 
+async function fetchAllBetsForMarket(marketAddress: string, status?: string): Promise<any[]> {
+  // Page through, 1000 rows at a time, until there are no more.
+  // No row limit, same pattern as listBets. All rows are fetched
+  // before any of them are patched, so patching one page cannot
+  // shift the rows of the next page: for the cancelled branch the
+  // query filters status=open, and a patched row leaves that set,
+  // so offset paging over a live set would skip rows. Fetching
+  // the full set first, then patching, avoids that entirely.
+  // Order by id so paging is deterministic.
+  const all: any[] = [];
+  let offset = 0;
+  for (;;) {
+    const statusFilter = status ? `&status=eq.${encodeURIComponent(status)}` : '';
+    const rows = await sb(
+      `bets?market_address=eq.${encodeURIComponent(marketAddress)}${statusFilter}&order=id.asc&limit=${PAGE_SIZE}&offset=${offset}`,
+      'GET',
+    );
+    if (!Array.isArray(rows) || rows.length === 0) break;
+    all.push(...rows);
+    if (rows.length < PAGE_SIZE) break;
+    offset += PAGE_SIZE;
+  }
+  return all;
+}
+
 async function refreshMarket(wallet: string, marketAddress: string, positionAddress: unknown): Promise<any> {
   if (typeof marketAddress !== 'string' || !marketAddress) throw new Error('Missing market');
   const info = await helius('getAccountInfo', [marketAddress, { encoding: 'base64' }]);
@@ -327,21 +356,15 @@ async function refreshMarket(wallet: string, marketAddress: string, positionAddr
   const market = decodeMarket(info.value.data[0]);
   // Cancelled markets refund everyone. Open markets have no result yet.
   if (market.status === 2) {
-    const rows = await sb(
-      `bets?market_address=eq.${encodeURIComponent(marketAddress)}&status=eq.open`,
-      'GET',
-    );
-    for (const row of rows ?? []) {
+    const rows = await fetchAllBetsForMarket(marketAddress, 'open');
+    for (const row of rows) {
       await sb(`bets?id=eq.${row.id}`, 'PATCH', { status: 'cancelled', payout_usdc: num(row.stake_usdc) });
     }
     return { market_address: marketAddress, status: 'cancelled' };
   }
   if (market.status !== 1) return { market_address: marketAddress, status: 'open' };
   // Resolved: the result comes from the chain, not the caller.
-  const rows = await sb(
-    `bets?market_address=eq.${encodeURIComponent(marketAddress)}&limit=${PAGE_SIZE}`,
-    'GET',
-  );
+  const rows = await fetchAllBetsForMarket(marketAddress);
   let claimedForCaller: boolean | null = null;
   if (typeof positionAddress === 'string' && positionAddress) {
     const posInfo = await helius('getAccountInfo', [positionAddress, { encoding: 'base64' }]);
