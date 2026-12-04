@@ -1,7 +1,7 @@
 // Share codes, through /api/share.
 // The browser never talks to Supabase directly and never sees a
-// Supabase key. Creating a code needs a signed wallet message,
-// the same sign in as My bets. Opening a shared link needs no
+// Supabase key. Creating a code needs a session token or a signed
+// wallet message, the same sign in as My bets. Opening a shared link needs no
 // sign in at all, anyone with the code can see the bet, because
 // a shared bet holds nothing private: market, side, stake, odds
 // and threshold are all public on chain anyway.
@@ -13,7 +13,7 @@
 //
 // On localhost there is no Vercel function, so these calls return
 // null and the page carries on without share codes.
-import type { BetAuth, BetInput } from './mybets';
+import type { BetInput, ServerAuth } from './mybets';
 
 export interface ShareRow {
   code: string;
@@ -50,7 +50,7 @@ async function callShare(body: Record<string, unknown>): Promise<any | null> {
 }
 
 export async function createShare(
-  auth: BetAuth,
+  auth: ServerAuth,
   bet: BetInput,
   txSignature?: string,
   positionAddress?: string,
@@ -97,7 +97,7 @@ export async function copyShare(code: string): Promise<number | null> {
   return data.copied_count;
 }
 
-export async function listMyShares(auth: BetAuth): Promise<ShareRow[] | null> {
+export async function listMyShares(auth: ServerAuth): Promise<ShareRow[] | null> {
   const data = await callShare({ action: 'list', ...auth });
   if (!data || !Array.isArray(data.shares)) return null;
   return data.shares as ShareRow[];

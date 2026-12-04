@@ -55,6 +55,7 @@ import {
   type BetAuth,
   type BetInput,
   type BetRow,
+  type ServerAuth,
 } from './lib/mybets';
 import {
   copyShare,
@@ -69,6 +70,7 @@ import {
   signIn as signInToGerda,
   signOut as clearSignIn,
   storedSignIn,
+  type Session,
   type SignedIn,
 } from './lib/auth';
 
@@ -123,6 +125,10 @@ export default function App() {
   >([]);
   const myBetsInFlight = useRef(false);
   const authRef = useRef<BetAuth | null>(null);
+  // The long session token, issued at sign-in, valid 30 days.
+  // It is the first proof getAuth tries, so a signed-in wallet
+  // never signs again until the token expires.
+  const sessionRef = useRef<Session | null>(null);
   // Share codes. A link looks like /bet/ABC123. The code is read
   // from the address, the shared bet is loaded from /api/share
   // with no sign in, and Copy this bet fills the bet card with
@@ -331,10 +337,20 @@ export default function App() {
     return () => clearInterval(t);
   }, []);
 
-  // Sign once per session, reuse the signature while it is fresh.
-  // The server only accepts a signature up to 10 minutes old.
-  const getAuth = useCallback(async (): Promise<BetAuth | null> => {
+  // The session token first, a fresh signature only when there
+  // is no token. A signed-in wallet sends the token, valid 30
+  // days, kept in localStorage, so there is no 9 minute re-sign
+  // and no per tab re-sign. A wallet that has never signed in
+  // signs once, as before, so My bets still works for it.
+  const getAuth = useCallback(async (): Promise<ServerAuth | null> => {
     if (!publicKey) return null;
+    const session = sessionRef.current;
+    if (session && session.wallet === publicKey.toBase58()) {
+      if (new Date(session.expires_at).getTime() > Date.now()) {
+        return { wallet: session.wallet, token: session.token };
+      }
+      sessionRef.current = null;
+    }
     const nowSecs = Math.floor(Date.now() / 1000);
     if (authRef.current) {
       const signedAt = Number(authRef.current.message.split('\n')[2]?.replace('Time: ', ''));
@@ -345,16 +361,23 @@ export default function App() {
     return auth;
   }, [publicKey, signMessage]);
 
-  // Restore a sign-in from this session, while the signature is
-  // still fresh. A stored sign-in for another wallet is ignored.
+  // Restore a sign-in from localStorage, while the token is
+  // still valid, up to 30 days. A stored sign-in for another
+  // wallet is ignored.
   useEffect(() => {
     if (!publicKey) {
       setSignedIn(null);
+      sessionRef.current = null;
       return;
     }
     const stored = storedSignIn(publicKey.toBase58());
-    if (stored) setSignedIn(stored);
-    else setSignedIn(null);
+    if (stored) {
+      setSignedIn(stored);
+      sessionRef.current = stored.session;
+    } else {
+      setSignedIn(null);
+      sessionRef.current = null;
+    }
   }, [publicKey]);
 
   // Sign in to Gerda, or sign up on first sign-in. The referral
@@ -364,7 +387,9 @@ export default function App() {
       setNotice('Connect a wallet first.');
       return;
     }
-    const auth = await getAuth();
+    // Sign-in always signs fresh: the signature is the proof
+    // at sign-in, and the server issues the 30 day token for it.
+    const auth = await signAuth(publicKey, signMessage);
     if (!auth) {
       setNotice('Connect a wallet first.');
       return;
@@ -374,6 +399,7 @@ export default function App() {
       const done = await signInToGerda(auth, referralInput || undefined);
       if (done) {
         setSignedIn(done);
+        sessionRef.current = done.session;
         setReferralInput('');
         setNotice('Signed in to Gerda.');
       } else {
@@ -388,14 +414,32 @@ export default function App() {
   // fresh from the bets table.
   async function refreshProfile(): Promise<void> {
     if (!publicKey) return;
+    const session = sessionRef.current;
+    if (session && session.wallet === publicKey.toBase58()) {
+      const done = await fetchProfile(session);
+      if (done) {
+        setSignedIn(done);
+        sessionRef.current = done.session;
+      } else {
+        // The token expired or was revoked, sign in again.
+        setSignedIn(null);
+        sessionRef.current = null;
+      }
+      return;
+    }
     const auth = await getAuth();
     if (!auth) return;
     const done = await fetchProfile(auth);
-    if (done) setSignedIn(done);
+    if (done) {
+      setSignedIn(done);
+      sessionRef.current = done.session;
+    }
   }
 
-  function signOutNow(): void {
-    clearSignIn();
+  async function signOutNow(): Promise<void> {
+    await clearSignIn(sessionRef.current);
+    sessionRef.current = null;
+    authRef.current = null;
     setSignedIn(null);
     setNotice('Signed out. Your wallet stays registered.');
   }

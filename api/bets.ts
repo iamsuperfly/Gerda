@@ -6,28 +6,31 @@
 // they never land in the browser bundle). The keys are never
 // returned, never logged, and never appear in any response.
 //
-// Row Level Security is closed by default: users and bets have no
-// policies at all, so only this function, with the service role
-// key, can read or write them. A caller proves they own a wallet
-// by signing a short message with it, and this function checks the
-// ed25519 signature server side before returning or saving
-// anything for that wallet. A caller can only ever see or save
-// their own bets.
+// Row Level Security is closed by default: users, bets and
+// sessions have no policies at all, so only this function, with
+// the service role key, can read or write them. A caller proves
+// they own a wallet by sending a session token, issued at
+// sign-in and valid 30 days, or by signing a short message with
+// it, and this function checks the token or the ed25519
+// signature server side before returning or saving anything for
+// that wallet. A caller can only ever see or save their own bets.
 //
 // Actions, all POST with a JSON body:
-//   list:    { action, wallet, message, signature } returns every
-//            bet for that wallet, newest first, no row limit.
-//            Supabase reads 1000 rows at a time, so this pages
-//            through, 1000 at a time, until there are no more.
-//   record:  { action, wallet, message, signature, bet, tx_signature }
-//            or { ..., bet, position_address }. Saves one bet after
-//            the bet lands on chain. The server checks the
-//            transaction or the position account on chain first,
-//            through the Helius RPC, so a bet that never landed
-//            cannot be saved. A bet already saved is not
-//            overwritten once it has a result.
-//   refresh: { action, wallet, message, signature, market_address,
-//            position_address? } Reads the market from the chain
+//   list:    { action, wallet, token } or { action, wallet,
+//            message, signature } returns every bet for that
+//            wallet, newest first, no row limit. Supabase reads
+//            1000 rows at a time, so this pages through, 1000 at
+//            a time, until there are no more.
+//   record:  { action, wallet, token, bet, tx_signature } or
+//            { action, wallet, message, signature, bet, ... }.
+//            Saves one bet after the bet lands on chain. The
+//            server checks the transaction or the position account
+//            on chain first, through the Helius RPC, so a bet
+//            that never landed cannot be saved. A bet already
+//            saved is not overwritten once it has a result.
+//   refresh: { action, wallet, token, market_address,
+//            position_address? } or the same with a signature.
+//            Reads the market from the chain
 //            and updates the saved bets for that market to won,
 //            lost, claimed, refunded or cancelled, with the payout.
 //            The result comes from the chain, never from the
@@ -128,6 +131,88 @@ async function verifyAuth(
 }
 
 // Supabase REST, PostgREST, with the service role key. Only this
+// Long session: a token, not the signature.
+// The signed message is only the proof at sign-in, and the
+// server only accepts it for 10 minutes. After that check, the
+// server issues a session token, random, 30 days, revocable.
+// The token itself is never stored: only its SHA-256 hash is
+// stored in the sessions table, so a stolen database row cannot
+// be used as a token. The token is tied to one wallet, it is
+// checked on every call, and signing out revokes it. After 30
+// days the token expires and the wallet signs once again for a
+// new one. No 9 minute re-sign, no per tab re-sign.
+const SESSION_DAYS = 30;
+const SESSION_SECS = SESSION_DAYS * 24 * 60 * 60;
+
+async function tokenHash(token: string): Promise<string> {
+  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(token));
+  return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+function makeSessionToken(): string {
+  const bytes = new Uint8Array(32);
+  crypto.getRandomValues(bytes);
+  return Buffer.from(bytes).toString('base64url');
+}
+
+async function createSession(wallet: string): Promise<{ token: string; expires_at: string }> {
+  const token = makeSessionToken();
+  const hash = await tokenHash(token);
+  const expiresAt = new Date(Date.now() + SESSION_SECS * 1000).toISOString();
+  await sb('sessions', 'POST', {
+    wallet_address: wallet,
+    token_hash: hash,
+    expires_at: expiresAt,
+  });
+  return { token, expires_at: expiresAt };
+}
+
+async function verifyToken(
+  wallet: unknown,
+  token: unknown,
+): Promise<{ wallet: string; expires_at: string }> {
+  if (typeof wallet !== 'string' || typeof token !== 'string' || token.length < 32) {
+    throw new Error('Session expired, sign in again');
+  }
+  const hash = await tokenHash(token);
+  const rows = await sb(
+    `sessions?token_hash=eq.${encodeURIComponent(hash)}&wallet_address=eq.${encodeURIComponent(wallet)}&limit=1`,
+    'GET',
+  );
+  const row = Array.isArray(rows) ? rows[0] : null;
+  if (!row || row.revoked_at) throw new Error('Session expired, sign in again');
+  if (new Date(row.expires_at).getTime() <= Date.now()) throw new Error('Session expired, sign in again');
+  await sb(`sessions?token_hash=eq.${encodeURIComponent(hash)}`, 'PATCH', {
+    last_used_at: new Date().toISOString(),
+  });
+  return { wallet, expires_at: row.expires_at };
+}
+
+async function revokeSession(wallet: string, token: string): Promise<void> {
+  const hash = await tokenHash(token);
+  await sb(
+    `sessions?token_hash=eq.${encodeURIComponent(hash)}&wallet_address=eq.${encodeURIComponent(wallet)}`,
+    'PATCH',
+    { revoked_at: new Date().toISOString() },
+  );
+}
+
+// Accept a session token first, a fresh signature second. The
+// token is what the browser sends after sign-in, the signature
+// is what the keeper sends, and what an old client still sends.
+// Either one proves the wallet, and either one only ever gives
+// that wallet's own rows.
+async function authenticate(
+  body: Record<string, unknown>,
+): Promise<{ wallet: string; session: { token: string; expires_at: string } | null }> {
+  if (typeof body.token === 'string' && body.token) {
+    const checked = await verifyToken(body.wallet, body.token);
+    return { wallet: checked.wallet, session: { token: body.token, expires_at: checked.expires_at } };
+  }
+  const wallet = await verifyAuth(body.wallet, body.message, body.signature);
+  return { wallet, session: null };
+}
+
 // function calls it, the browser never does.
 async function sb(path: string, method: string, body?: unknown, prefer?: string): Promise<any> {
   if (!SUPABASE_URL || !SERVICE_KEY) throw new Error('Supabase not configured');
@@ -486,13 +571,13 @@ export default async function handler(req: any, res: any): Promise<void> {
     json(res, 400, { error: 'Expected a single JSON object' });
     return;
   }
-  const { action, wallet, message, signature } = body as Record<string, unknown>;
+  const { action } = body as Record<string, unknown>;
   if (typeof action !== 'string' || !['list', 'record', 'refresh'].includes(action)) {
     json(res, 400, { error: 'Unknown action' });
     return;
   }
   try {
-    const authedWallet = await verifyAuth(wallet, message, signature);
+    const { wallet: authedWallet } = await authenticate(body as Record<string, unknown>);
     if (action === 'list') {
       const bets = await listBets(authedWallet);
       json(res, 200, { bets });

@@ -28,6 +28,12 @@ Current migrations, apply in order:
   Grants the Data API roles access to those tables. Without it
   every call fails with 403, "permission denied for table". See
   the grants note below.
+- `migrations/20261204_create_sessions.sql`
+  Creates `sessions`, one row per sign-in token, with the token
+  hash, the wallet, an expiry 30 days out, and a revoked time.
+  RLS on, no policies, grant to `service_role` only, in the
+  same file. Apply it after the grants file. Without it, sign-in
+  works for 10 minutes only, because no token can be stored.
 
 ## What each table is for, in plain language
 
@@ -44,6 +50,12 @@ Current migrations, apply in order:
   (30m, 1h, 4h, 1d), the mode (parimutuel or house), the side
   (Yes or No), the stake, the locked odds, the threshold, the
   close time, the result, and whether it was claimed.
+- `sessions`: one row per sign-in token. The plain token is
+  never stored, only its SHA-256 hash, so a stolen row cannot
+  be used as a token. A token is valid 30 days, tied to one
+  wallet, and revocable: signing out sets `revoked_at`, and a
+  revoked or expired token is rejected. The browser keeps the
+  token in localStorage and sends it instead of signing again.
 - `share_codes`: one row per shared bet. A user places a bet,
   gets a short code, shares it, and a friend opens the link,
   sees the same bet, and can copy it. The code is the key. It
@@ -125,10 +137,10 @@ GRANT ALL. RLS stays on exactly as before.
 
 ## How to apply
 
-Apply the migrations in order. The first file was already
-applied 4 Dec 2026; the grants file is new and must be applied
-next. Grants take effect immediately, no Vercel redeploy is
-needed for them.
+Apply the migrations in order. The first file and the grants
+file were already applied 4 Dec 2026; the sessions file is new
+and must be applied next. Grants take effect immediately, no
+Vercel redeploy is needed for them.
 
 Option 1, dashboard (simplest, no install):
 
@@ -139,8 +151,10 @@ Option 1, dashboard (simplest, no install):
    Editor, and run it.
 4. Then open `migrations/20261204_grant_api_access.sql`, copy
    the whole file, paste it into a new query, and run it.
-5. Check the Tables page: `users`, `bets`, and `share_codes`
-   should all be there, with RLS enabled.
+5. Then open `migrations/20261204_create_sessions.sql`, copy
+   the whole file, paste it into a new query, and run it.
+6. Check the Tables page: `users`, `bets`, `share_codes`, and
+   `sessions` should all be there, with RLS enabled.
 
 Option 2, Supabase CLI:
 
@@ -150,8 +164,10 @@ Option 2, Supabase CLI:
 3. Run the migration with the CLI. Do not edit the file after
    it has been applied; write a new migration file instead.
 
-After applying, verify in the dashboard: three tables, RLS on
+After applying, verify in the dashboard: four tables, RLS on
 for each, one policy only, `share_codes_anon_select_by_code`
-on `share_codes`, no policies on `users` or `bets`, and the
-indexes listed in the migration file. Then verify live: a
-signed call to `/api/bets` list must return 200, not 403.
+on `share_codes`, no policies on `users`, `bets`, or
+`sessions`, and the indexes listed in the migration file. Then
+verify live: a signed call to `/api/bets` list must return 200,
+not 403, and a sign-in must return a session token that still
+works for a profile call the next day, with no fresh sign.

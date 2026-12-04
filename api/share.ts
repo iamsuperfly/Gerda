@@ -24,12 +24,12 @@
 // all public on chain anyway.
 //
 // Actions, all POST with a JSON body:
-//   create:  { action, wallet, message, signature, bet, tx_signature }
-//            or { ..., bet, position_address }. Saves a bet only
-//            after the bet lands on chain, checked through Helius,
-//            then makes a random 6 char code for it, or returns
-//            the code already made for this wallet and market.
-//            Returns { code, link }.
+//   create:  { action, wallet, token, bet, tx_signature }
+//            or { action, wallet, message, signature, bet, ... }.
+//            Saves a bet only after the bet lands on chain,
+//            checked through Helius, then makes a random 6 char
+//            code for it, or returns the code already made for
+//            this wallet and market. Returns { code, link }.
 //   resolve: { action, code } No sign in needed. Returns the
 //            shared bet, the market, side, stake, locked odds,
 //            threshold, close, bettor, time left, and the result
@@ -37,10 +37,11 @@
 //   copy:    { action, code } No sign in needed. Counts one copy
 //            of the shared bet, copied_count goes up by one.
 //            Returns { code, copied_count }.
-//   list:    { action, wallet, message, signature } Returns every
-//            share code for that wallet, newest first, no row
-//            limit. Supabase reads 1000 rows at a time, so this
-//            pages through, 1000 at a time, until there are no more.
+//   list:    { action, wallet, token } or { action, wallet,
+//            message, signature } Returns every share code for
+//            that wallet, newest first, no row limit. Supabase
+//            reads 1000 rows at a time, so this pages through,
+//            1000 at a time, until there are no more.
 //
 // No new dependencies. Global fetch only, plus the global
 // WebCrypto for ed25519 signature checks and random codes.
@@ -127,6 +128,88 @@ async function verifyAuth(
   );
   if (!ok) throw new Error('Signature does not match this wallet');
   return wallet;
+}
+
+// Long session: a token, not the signature.
+// The signed message is only the proof at sign-in, and the
+// server only accepts it for 10 minutes. After that check, the
+// server issues a session token, random, 30 days, revocable.
+// The token itself is never stored: only its SHA-256 hash is
+// stored in the sessions table, so a stolen database row cannot
+// be used as a token. The token is tied to one wallet, it is
+// checked on every call, and signing out revokes it. After 30
+// days the token expires and the wallet signs once again for a
+// new one. No 9 minute re-sign, no per tab re-sign.
+const SESSION_DAYS = 30;
+const SESSION_SECS = SESSION_DAYS * 24 * 60 * 60;
+
+async function tokenHash(token: string): Promise<string> {
+  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(token));
+  return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+function makeSessionToken(): string {
+  const bytes = new Uint8Array(32);
+  crypto.getRandomValues(bytes);
+  return Buffer.from(bytes).toString('base64url');
+}
+
+async function createSession(wallet: string): Promise<{ token: string; expires_at: string }> {
+  const token = makeSessionToken();
+  const hash = await tokenHash(token);
+  const expiresAt = new Date(Date.now() + SESSION_SECS * 1000).toISOString();
+  await sb('sessions', 'POST', {
+    wallet_address: wallet,
+    token_hash: hash,
+    expires_at: expiresAt,
+  });
+  return { token, expires_at: expiresAt };
+}
+
+async function verifyToken(
+  wallet: unknown,
+  token: unknown,
+): Promise<{ wallet: string; expires_at: string }> {
+  if (typeof wallet !== 'string' || typeof token !== 'string' || token.length < 32) {
+    throw new Error('Session expired, sign in again');
+  }
+  const hash = await tokenHash(token);
+  const rows = await sb(
+    `sessions?token_hash=eq.${encodeURIComponent(hash)}&wallet_address=eq.${encodeURIComponent(wallet)}&limit=1`,
+    'GET',
+  );
+  const row = Array.isArray(rows) ? rows[0] : null;
+  if (!row || row.revoked_at) throw new Error('Session expired, sign in again');
+  if (new Date(row.expires_at).getTime() <= Date.now()) throw new Error('Session expired, sign in again');
+  await sb(`sessions?token_hash=eq.${encodeURIComponent(hash)}`, 'PATCH', {
+    last_used_at: new Date().toISOString(),
+  });
+  return { wallet, expires_at: row.expires_at };
+}
+
+async function revokeSession(wallet: string, token: string): Promise<void> {
+  const hash = await tokenHash(token);
+  await sb(
+    `sessions?token_hash=eq.${encodeURIComponent(hash)}&wallet_address=eq.${encodeURIComponent(wallet)}`,
+    'PATCH',
+    { revoked_at: new Date().toISOString() },
+  );
+}
+
+// Accept a session token first, a fresh signature second. The
+// token is what the browser sends after sign-in, the signature
+// is what the keeper sends, and what an old client still sends.
+// Either one proves the wallet, and either one only ever gives
+// that wallet's own rows.
+async function authenticate(
+  body: Record<string, unknown>,
+): Promise<{ wallet: string; session: { token: string; expires_at: string } | null }> {
+  if (typeof body.token === 'string' && body.token) {
+    const checked = await verifyToken(body.wallet, body.token);
+    return { wallet: checked.wallet, session: { token: body.token, expires_at: checked.expires_at } };
+  }
+  const wallet = await verifyAuth(body.wallet, body.message, body.signature);
+  return { wallet, session: null };
 }
 
 async function sb(path: string, method: string, body?: unknown, prefer?: string): Promise<any> {
@@ -437,11 +520,10 @@ export default async function handler(req: any, res: any): Promise<void> {
       json(res, 200, done);
       return;
     }
-    // Create and list need a signed wallet message, the same sign
-    // in as My bets, so a caller can only ever share or list their
-    // own bets.
-    const { wallet, message, signature } = body as Record<string, unknown>;
-    const authedWallet = await verifyAuth(wallet, message, signature);
+    // Create and list need a session token or a signed wallet
+    // message, the same sign in as My bets, so a caller can only
+    // ever share or list their own bets.
+    const { wallet: authedWallet } = await authenticate(body as Record<string, unknown>);
     if (action === 'create') {
       const shared = await createShare(
         authedWallet,

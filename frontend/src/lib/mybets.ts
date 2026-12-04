@@ -37,6 +37,18 @@ export interface BetAuth {
   signature: string;
 }
 
+// A long session token, issued at sign-in, valid 30 days, kept
+// in localStorage. After sign-in the browser sends this, not a
+// fresh signature, so there is no 9 minute re-sign and no per
+// tab re-sign. The server checks the token, or a fresh signature
+// for callers that have no token yet, like the keeper.
+export interface TokenAuth {
+  wallet: string;
+  token: string;
+}
+
+export type ServerAuth = BetAuth | TokenAuth;
+
 export function authMessage(wallet: string, timeSecs: number): string {
   return `Gerda sign in\nWallet: ${wallet}\nTime: ${timeSecs}`;
 }
@@ -83,7 +95,7 @@ async function callBets(body: Record<string, unknown>): Promise<any | null> {
   }
 }
 
-export async function fetchMyBets(auth: BetAuth): Promise<BetRow[] | null> {
+export async function fetchMyBets(auth: ServerAuth): Promise<BetRow[] | null> {
   const data = await callBets({ action: 'list', ...auth });
   if (!data || !Array.isArray(data.bets)) return null;
   return data.bets as BetRow[];
@@ -102,7 +114,7 @@ export interface BetInput {
 }
 
 export async function recordBet(
-  auth: BetAuth,
+  auth: ServerAuth,
   bet: BetInput,
   txSignature?: string,
   positionAddress?: string,
@@ -119,7 +131,7 @@ export async function recordBet(
 }
 
 export async function refreshMarket(
-  auth: BetAuth,
+  auth: ServerAuth,
   marketAddress: string,
   positionAddress?: string,
 ): Promise<boolean> {

@@ -28,13 +28,17 @@
 // The users table has RLS on and no policies at all, so only this
 // function, with the service role key, can read or write it.
 //
-// The session returned here is not a bearer token. There is no
-// session secret in the env vars, so no token is issued. The
-// signed message is the session proof: it carries the wallet and
-// the time it was signed, the server only accepts it for 10
-// minutes, and the frontend signs a fresh one when it expires.
-// Signing out clears the stored signature, the wallet stays
-// registered, it is not deleted.
+// The session returned here is a token, not the signature.
+// The signed message is only the proof at sign-in, and the
+// server only accepts it for 10 minutes. After that check, the
+// server issues a session token, random, valid 30 days, stored
+// only as a SHA-256 hash in the sessions table, tied to the
+// wallet, revocable. The browser keeps the token in
+// localStorage, so it lasts across tabs and reloads, and sends
+// it on every profile call instead of signing again. After 30
+// days it expires and the wallet signs once again for a new
+// one. Signing out revokes the token server side and clears it
+// locally, the wallet stays registered, it is not deleted.
 //
 // Actions, all POST with a JSON body:
 //   register: { action, wallet, message, signature,
@@ -44,12 +48,18 @@
 //               a valid referral code is supplied at first
 //               sign-up. On later sign-ins it only updates
 //               last_seen, and it never changes referral_code or
-//               referred_by. Returns { profile, session }.
-//   profile:  { action, wallet, message, signature } Returns the
-//               profile for that wallet, with totals counted
-//               fresh from the bets table, and writes those totals
-//               back to the users row, so the stored totals always
-//               match the bets. Returns { profile, session }.
+//               referred_by. Issues a session token, valid 30
+//               days. Returns { profile, session }.
+//   profile:  { action, wallet, token } or { action, wallet,
+//               message, signature } Returns the profile for
+//               that wallet, with totals counted fresh from the
+//               bets table, and writes those totals back to the
+//               users row, so the stored totals always match the
+//               bets. A token call returns the same token back,
+//               a signature call issues a fresh token. Returns
+//               { profile, session }.
+//   signout:  { action, wallet, token } Revokes the session
+//               token server side. Returns { signed_out: true }.
 //
 // Totals are always counted from the bets table, never added up
 // step by step, so a bet can never be counted twice: a wallet
@@ -143,6 +153,92 @@ async function verifyAuth(
 }
 
 // Supabase REST, PostgREST, with the service role key. Only this
+// Long session: a token, not the signature.
+// The signed message is only the proof at sign-in, and the
+// server only accepts it for 10 minutes. After that check, the
+// server issues a session token, random, 30 days, revocable.
+// The token itself is never stored: only its SHA-256 hash is
+// stored in the sessions table, so a stolen database row cannot
+// be used as a token. The token is tied to one wallet, it is
+// checked on every call, and signing out revokes it. After 30
+// days the token expires and the wallet signs once again for a
+// new one. No 9 minute re-sign, no per tab re-sign.
+const SESSION_DAYS = 30;
+const SESSION_SECS = SESSION_DAYS * 24 * 60 * 60;
+
+async function tokenHash(token: string): Promise<string> {
+  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(token));
+  return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+function makeSessionToken(): string {
+  const bytes = new Uint8Array(32);
+  crypto.getRandomValues(bytes);
+  return Buffer.from(bytes).toString('base64url');
+}
+
+async function createSession(wallet: string): Promise<{ token: string; expires_at: string }> {
+  const token = makeSessionToken();
+  const hash = await tokenHash(token);
+  const expiresAt = new Date(Date.now() + SESSION_SECS * 1000).toISOString();
+  await sb('sessions', 'POST', {
+    wallet_address: wallet,
+    token_hash: hash,
+    expires_at: expiresAt,
+  });
+  return { token, expires_at: expiresAt };
+}
+
+async function verifyToken(
+  wallet: unknown,
+  token: unknown,
+): Promise<{ wallet: string; expires_at: string }> {
+  if (typeof wallet !== 'string' || typeof token !== 'string' || token.length < 32) {
+    throw new Error('Session expired, sign in again');
+  }
+  const hash = await tokenHash(token);
+  const rows = await sb(
+    `sessions?token_hash=eq.${encodeURIComponent(hash)}&wallet_address=eq.${encodeURIComponent(wallet)}&limit=1`,
+    'GET',
+  );
+  const row = Array.isArray(rows) ? rows[0] : null;
+  if (!row || row.revoked_at) throw new Error('Session expired, sign in again');
+  if (new Date(row.expires_at).getTime() <= Date.now()) throw new Error('Session expired, sign in again');
+  await sb(`sessions?token_hash=eq.${encodeURIComponent(hash)}`, 'PATCH', {
+    last_used_at: new Date().toISOString(),
+  });
+  return { wallet, expires_at: row.expires_at };
+}
+
+async function revokeSession(wallet: string, token: string): Promise<void> {
+  const hash = await tokenHash(token);
+  await sb(
+    `sessions?token_hash=eq.${encodeURIComponent(hash)}&wallet_address=eq.${encodeURIComponent(wallet)}`,
+    'PATCH',
+    { revoked_at: new Date().toISOString() },
+  );
+}
+
+// Accept a session token first, a fresh signature second. The
+// token is what the browser sends after sign-in, the signature
+// is what the keeper sends, and what an old client still sends.
+// Either one proves the wallet, and either one only ever gives
+// that wallet's own rows.
+async function authenticate(
+  body: Record<string, unknown>,
+): Promise<{ wallet: string; session: { token: string; expires_at: string } | null }> {
+  if (typeof body.token === 'string' && body.token) {
+    const checked = await verifyToken(body.wallet, body.token);
+    return { wallet: checked.wallet, session: { token: body.token, expires_at: checked.expires_at } };
+  }
+  // Note: this file's verifyAuth returns { wallet, timeSecs },
+  // unlike api/bets and api/share where it returns the wallet
+  // string, so the wallet is taken from the object, not the
+  // object itself.
+  const verified = await verifyAuth(body.wallet, body.message, body.signature);
+  return { wallet: verified.wallet, session: null };
+}
+
 // function calls it, the browser never does.
 async function sb(path: string, method: string, body?: unknown, prefer?: string): Promise<any> {
   if (!SUPABASE_URL || !SERVICE_KEY) throw new Error('Supabase not configured');
@@ -357,25 +453,31 @@ export default async function handler(req: any, res: any): Promise<void> {
     return;
   }
   const { action } = body as Record<string, unknown>;
-  if (typeof action !== 'string' || !['register', 'profile'].includes(action)) {
+  if (typeof action !== 'string' || !['register', 'profile', 'signout'].includes(action)) {
     json(res, 400, { error: 'Unknown action' });
     return;
   }
   try {
-    const { wallet, message, signature } = body as Record<string, unknown>;
-    const auth = await verifyAuth(wallet, message, signature);
-    const session = {
-      wallet: auth.wallet,
-      signed_at: auth.timeSecs,
-      expires_at: auth.timeSecs + AUTH_WINDOW_SECS,
-    };
-    if (action === 'register') {
-      const user = await register(auth.wallet, (body as Record<string, unknown>).referral_code);
-      json(res, 200, { profile: user, session });
+    const record = body as Record<string, unknown>;
+    if (action === 'signout') {
+      if (typeof record.wallet !== 'string' || typeof record.token !== 'string') {
+        throw new Error('Missing wallet or session');
+      }
+      await verifyToken(record.wallet, record.token);
+      await revokeSession(record.wallet, record.token);
+      json(res, 200, { signed_out: true });
       return;
     }
-    const user = await profile(auth.wallet);
-    json(res, 200, { profile: user, session });
+    const { wallet, session: tokenSession } = await authenticate(record);
+    const session = tokenSession ?? (await createSession(wallet));
+    const sessionOut = { wallet, token: session.token, expires_at: session.expires_at };
+    if (action === 'register') {
+      const user = await register(wallet, record.referral_code);
+      json(res, 200, { profile: user, session: sessionOut });
+      return;
+    }
+    const user = await profile(wallet);
+    json(res, 200, { profile: user, session: sessionOut });
   } catch (e) {
     const reason = e instanceof Error ? e.message : 'Request failed';
     // Never leak a key or a stack trace. The message is the plain
