@@ -6,3 +6,4 @@ data/
 program/target/
 frontend/dist/
 frontend/node_modules/
+hidden_files/

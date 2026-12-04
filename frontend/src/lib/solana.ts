@@ -17,11 +17,9 @@ import {
   getAssociatedTokenAddress,
 } from '@solana/spl-token';
 
-export const RPC_URL =
-  import.meta.env.VITE_RPC_URL ?? 'https://api.devnet.solana.com';
+export const RPC_URL = 'https://api.devnet.solana.com';
 export const PROGRAM_ID = new PublicKey(
-  import.meta.env.VITE_PROGRAM_ID ??
-    '13NXgDuZUdnjrRcmbDhQUhcoa6fGBcjr8dKh7HfvCpjv',
+  '13NXgDuZUdnjrRcmbDhQUhcoa6fGBcjr8dKh7HfvCpjv',
 );
 export const USDC_MINT_DEVNET = new PublicKey(
   '4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU',

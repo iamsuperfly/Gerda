@@ -141,3 +141,47 @@ path is unchanged, that is only a local path, not the public name.
 - Demo video, under 3 minutes.
 - Registration and submission, deadline Tue 8 Dec 2026 22:00 WAT.
 - Sedge Fund remains the backup entry if Gerda cannot be deployed and tested in time.
+
+## Deploy attempt by Muse in the VM, 4 Dec 2026 ~10:53 WAT, NOT DEPLOYED
+
+Superfly asked if Muse can create a wallet, claim devnet SOL and deploy it, instead of him deploying. Remix will NOT work, it is Ethereum and EVM only, not Solana. Wallet Connect alone cannot deploy a Solana program, it signs dapp transactions, it does not upload program code. Deploy needs Solana CLI, which was used here.
+
+### What was done
+
+- Solana CLI was already installed in this VM, in `~/.local/share/solana/install/active_release/bin`, version solana-cli 4.4.2 (Agave). It was not on PATH, so the full path was used. No install script was needed. `cargo` 1.100.1, `rustc` 1.100.1.
+- New devnet deploy wallet created with `solana-keygen new`, separate from any other wallet. Public key: `2L2rThbRv4vBgWQfMhTVoq5BgeEUjbC9gwdQ7BN49hDb`. Secret key stored only in `hidden_files/deploy-wallet.json`, mode 600, folder mode 700. Never pushed, never put in the repo. `hidden_files/` was added to `.gitignore`.
+- Solana config set to devnet, `https://api.devnet.solana.com`, keypair set to that new wallet. Balance checked: 0 SOL.
+- Program keypair checked, NOT overwritten: `solana-keygen pubkey program/keypair.json` returns `13NXgDuZUdnjrRcmbDhQUhcoa6fGBcjr8dKh7HfvCpjv`, matching `declare_id!` in `src/lib.rs`.
+- Program rebuilt with `cargo build-sbf`, succeeded, `target/deploy/solana_prediction_market.so`, 114K, ready to deploy. No new program keypair was generated.
+
+### What failed, the airdrop
+
+- `solana airdrop 2` failed: "airdrop request failed. This can happen when the rate limit is reached."
+- `solana airdrop 1` tried again after 10 seconds, same error.
+- Direct RPC call `requestAirdrop` to `https://api.devnet.solana.com` returned HTTP 410: "The RPC faucet is closed on this cluster. Request test SOL at https://faucet.solana.com".
+- Other public RPCs tried for `requestAirdrop`, Ankr devnet, Alchemy demo, Metaplex devnet, OnFinality devnet: no response or request error, no SOL received.
+- This is not a rate limit that waiting fixes. The public RPC faucet was switched off on 11 Nov 2026, per Solana dev posts. The CLI error message hides that.
+- Balance after all attempts: 0 SOL. No deploy transaction was sent. Nothing was faked.
+
+### Blocker, and the next step
+
+- Deploy is blocked on devnet SOL funding only. The program is built and ready, the wallet is ready, the deploy command is ready.
+- The SOL must come from the web faucet at https://faucet.solana.com, which needs a browser, and it offers a higher limit after GitHub sign in. That is a browser task for the parent agent, or Superfly claims it himself.
+- Faucet address to fund: `2L2rThbRv4vBgWQfMhTVoq5BgeEUjbC9gwdQ7BN49hDb`, devnet, 2 SOL is enough to deploy a 114K program.
+- Once the balance is above 0, deploy with this one command, from `~/workspace/solana-prediction-market/program/`:
+  `solana program deploy --program-id keypair.json target/deploy/solana_prediction_market.so`
+- Then verify with `solana program show 13NXgDuZUdnjrRcmbDhQUhcoa6fGBcjr8dKh7HfvCpjv` and check the program account on devnet, and log the transaction signature, slot and explorer link here. Do NOT create a market, bet, or spend USDC yet, deploy only.
+- No em dashes in this log section.
+
+## Deploy DONE, 4 Dec 2026 about 11:06 WAT, by Muse in the VM
+- Deploy wallet 2L2rThbRv4vBgWQfMhTVoq5BgeEUjbC9gwdQ7BN49hDb funded by Superfly with 0.799814525 SOL. Hook gerda-wallet-watch woke on the funding.
+- First deploy attempt failed after about 196s: Data writes to account failed, Custom error, Max retries exceeded. Buffer account 8y6asusuLcxbarbyBFgwZnykeYrbYbW8RX4AM7Mx6rFb was created with 0.300175475 SOL rent, partial write, wallet balance fell to 0.49962905 SOL.
+- Resumed with the recovered buffer keypair (stored only in hidden_files/buffer-keypair.json, mode 600) and --use-rpc. Second attempt succeeded in about 19s.
+- Program Id: 13NXgDuZUdnjrRcmbDhQUhcoa6fGBcjr8dKh7HfvCpjv
+- Deploy signature: hRAyMAFjVnptaFiJHX4oTd7bovx8FHHcAK8WGdASqyZd6aNmgaTHKMhcghH6yC9zDzEMkfaLX2xBwwwWE21LNpF
+- Slot: 529348273, transaction err: None
+- Verified with solana program show: Owner BPFLoaderUpgradeab1e11111111111111111111111, ProgramData GiHG6MsZDiXumqKMm4kCXKjvFtkRzB88BmmtSh8iJm58, Authority 2L2rThbRv4vBgWQfMhTVoq5BgeEUjbC9gwdQ7BN49hDb, Data Length 116400 bytes, ProgramData balance 0.300175475 SOL
+- Deploy wallet balance after deploy: 0.49861675 SOL
+- Explorer: https://explorer.solana.com/address/13NXgDuZUdnjrRcmbDhQUhcoa6fGBcjr8dKh7HfvCpjv?cluster=devnet
+- Tx: https://explorer.solana.com/tx/hRAyMAFjVnptaFiJHX4oTd7bovx8FHHcAK8WGdASqyZd6aNmgaTHKMhcghH6yC9zDzEMkfaLX2xBwwwWE21LNpF?cluster=devnet
+- Next: create market id 0, bet, resolve, claim. Not done yet.
