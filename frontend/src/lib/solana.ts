@@ -150,6 +150,13 @@ export async function fetchAccountInfoWithRetry(
 // Websocket confirmation fails in this VM and can fail in browsers
 // behind proxies, and the old code then reported a timeout even
 // though the transaction had landed.
+// A single failed status read must never report a landed transaction
+// as failed. The Vercel proxy once rejected the plural method
+// getSignatureStatuses with a 400, which made every bet and claim
+// show "failed, try again" even though the transaction had landed.
+// So a failed read is retried, first on the public RPC fallback,
+// then on the primary endpoint again, and only the 60 second
+// deadline can end the poll with an error.
 export async function confirmTransactionHttps(
   conn: Connection,
   signature: string,
@@ -157,13 +164,34 @@ export async function confirmTransactionHttps(
 ): Promise<void> {
   const deadline = Date.now() + timeoutSecs * 1000;
   while (Date.now() < deadline) {
-    const status = await conn.getSignatureStatus(signature, { searchTransactionHistory: true });
-    const result = status?.value;
-    if (result?.confirmationStatus === 'confirmed' || result?.confirmationStatus === 'finalized') {
-      if (result.err) throw new Error('transaction failed on chain');
-      return;
+    let status: Awaited<ReturnType<Connection['getSignatureStatus']>> | null = null;
+    try {
+      status = await conn.getSignatureStatus(signature, { searchTransactionHistory: true });
+    } catch {
+      // Transient read failure, for example a proxy 400 for the
+      // plural method. Try the other RPC endpoints before giving up
+      // on this poll round, so a bad read never looks like a failed
+      // transaction.
+      for (const url of RPC_ENDPOINTS) {
+        if (url === conn.rpcEndpoint) continue;
+        try {
+          status = await connectionFor(url).getSignatureStatus(signature, {
+            searchTransactionHistory: true,
+          });
+          break;
+        } catch {
+          // Keep trying the next endpoint, or fall through to retry.
+        }
+      }
     }
-    if (result?.err) throw new Error('transaction failed on chain');
+    if (status !== null) {
+      const result = status?.value;
+      if (result?.confirmationStatus === 'confirmed' || result?.confirmationStatus === 'finalized') {
+        if (result.err) throw new Error('transaction failed on chain');
+        return;
+      }
+      if (result?.err) throw new Error('transaction failed on chain');
+    }
     await new Promise((r) => setTimeout(r, 2000));
   }
   throw new Error('confirmation timed out');

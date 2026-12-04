@@ -12,6 +12,11 @@ const ALLOWED_METHODS = new Set([
   'getAccountInfo',
   'getSlot',
   'getLatestBlockhash',
+  // web3.js Connection.getSignatureStatus sends the plural JSON-RPC
+  // method getSignatureStatuses, not the singular name. The singular
+  // name is kept only as a harmless fallback, Helius has no such
+  // method and returns -32601 for it, the plural one is the real one.
+  'getSignatureStatuses',
   'getSignatureStatus',
   'sendTransaction',
   'simulateTransaction',
