@@ -7,15 +7,18 @@ import {
   SIDE_YES,
   baseUnitsToUsdc,
   claimIx,
+  confirmTransactionHttps,
   connection as makeConnection,
   decodeMarket,
   decodePosition,
+  fetchAccountInfoWithRetry,
   marketPda,
   microUsdToUsd,
   placeBetIx,
   positionPda,
   resolveIx,
   usdcToBaseUnits,
+  waitForFreshPythPrice,
 } from './lib/solana';
 import {
   KEEPER_CREATOR,
@@ -71,19 +74,30 @@ export default function App() {
 
   const loadMarket = useCallback(async () => {
     if (!marketAddress) return;
-    setMarketError('');
     const conn = makeConnection();
-    const info = await conn.getAccountInfo(marketAddress);
+    let info: { data: Uint8Array } | null;
+    try {
+      info = await fetchAccountInfoWithRetry(conn, marketAddress);
+    } catch {
+      setMarket(null);
+      setMarketError('Could not load this market from the chain, retrying.');
+      return;
+    }
     if (!info) {
       setMarket(null);
       setMarketError('This market is not open yet. It opens automatically, pick another time or wait a moment.');
       return;
     }
+    setMarketError('');
     setMarket(decodeMarket(marketAddress, info.data));
     if (publicKey) {
-      const [pos] = positionPda(marketAddress, publicKey);
-      const posInfo = await conn.getAccountInfo(pos);
-      setPosition(posInfo ? decodePosition(posInfo.data) : null);
+      try {
+        const [pos] = positionPda(marketAddress, publicKey);
+        const posInfo = await fetchAccountInfoWithRetry(conn, pos, 1);
+        setPosition(posInfo ? decodePosition(posInfo.data) : null);
+      } catch {
+        setPosition(null);
+      }
     }
   }, [marketAddress, publicKey]);
 
@@ -132,11 +146,45 @@ export default function App() {
     try {
       const tx = await build();
       const sig = await sendTransaction(tx, connection);
-      await connection.confirmTransaction(sig, 'confirmed');
+      await confirmTransactionHttps(connection, sig);
       setNotice(`${label} confirmed.`);
       await loadMarket();
     } catch {
       setNotice(`${label} failed, try again.`);
+    } finally {
+      setBusy('');
+    }
+  }
+
+  async function resolveMarket() {
+    if (!publicKey || !market) {
+      setNotice('Connect a wallet first.');
+      return;
+    }
+    setBusy('Resolve');
+    setNotice('Waiting for the closing price, this can take up to a minute.');
+    try {
+      const fresh = await waitForFreshPythPrice(
+        connection,
+        Number(market.closeTs),
+        (attempt) => {
+          if (attempt % 6 === 0) {
+            setNotice('Waiting for the closing price, this can take up to a minute.');
+          }
+        },
+      );
+      if (!fresh) {
+        setNotice('Closing price is not ready yet, try again in a moment.');
+        return;
+      }
+      setNotice('Closing price is ready, settling the market.');
+      const tx = new Transaction().add(resolveIx(publicKey, market.address));
+      const sig = await sendTransaction(tx, connection);
+      await confirmTransactionHttps(connection, sig);
+      setNotice('Resolve confirmed.');
+      await loadMarket();
+    } catch {
+      setNotice('Resolve failed, try again.');
     } finally {
       setBusy('');
     }
@@ -280,7 +328,7 @@ export default function App() {
         <section className="card">
           <h2>Resolve / claim</h2>
           <p>When the market closes, anyone can settle it, then winners claim their share.</p>
-          <button className="btn" disabled={!publicKey || !!busy || !canResolve} onClick={() => run('Resolve', async () => { return new Transaction().add(resolveIx(publicKey!, market.address)); })}>Resolve</button>{' '}
+          <button className="btn" disabled={!publicKey || !!busy || !canResolve} onClick={resolveMarket}>Resolve</button>{' '}
           <button className="btn green" disabled={!publicKey || !!busy || market.status === 0 || !position || position.claimed} onClick={() => run('Claim', async () => { return new Transaction().add(await claimIx(publicKey!, market.address)); })}>Claim winnings</button>
         </section>
       )}

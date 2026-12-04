@@ -47,6 +47,96 @@ export function connection(): Connection {
   return new Connection(RPC_URL, 'confirmed');
 }
 
+// Read an account over HTTPS with retries, never a websocket.
+// A single failed getAccountInfo used to leave the frontend stuck on
+// Loading forever, with no error shown. This retries 3 times, waits
+// 10 seconds per try, and only then gives up so the caller can show
+// a plain error and retry on the next tick.
+export async function fetchAccountInfoWithRetry(
+  conn: Connection,
+  address: PublicKey,
+  attempts = 3,
+): Promise<{ data: Uint8Array } | null> {
+  let lastError: unknown = null;
+  for (let i = 0; i < attempts; i++) {
+    try {
+      const info = await Promise.race([
+        conn.getAccountInfo(address),
+        new Promise<never>((_resolve, reject) =>
+          setTimeout(() => reject(new Error('request timed out')), 10_000),
+        ),
+      ]);
+      return info ? { data: info.data } : null;
+    } catch (e) {
+      lastError = e;
+      if (i < attempts - 1) await new Promise((r) => setTimeout(r, 2000));
+    }
+  }
+  throw lastError instanceof Error ? lastError : new Error('account read failed');
+}
+
+// Confirm a transaction by polling over HTTPS, never a websocket.
+// Websocket confirmation fails in this VM and can fail in browsers
+// behind proxies, and the old code then reported a timeout even
+// though the transaction had landed.
+export async function confirmTransactionHttps(
+  conn: Connection,
+  signature: string,
+  timeoutSecs = 60,
+): Promise<void> {
+  const deadline = Date.now() + timeoutSecs * 1000;
+  while (Date.now() < deadline) {
+    const status = await conn.getSignatureStatus(signature, { searchTransactionHistory: true });
+    const result = status?.value;
+    if (result?.confirmationStatus === 'confirmed' || result?.confirmationStatus === 'finalized') {
+      if (result.err) throw new Error('transaction failed on chain');
+      return;
+    }
+    if (result?.err) throw new Error('transaction failed on chain');
+    await new Promise((r) => setTimeout(r, 2000));
+  }
+  throw new Error('confirmation timed out');
+}
+
+// Wait for a Pyth price published at or after closeTs, polling every
+// 5 seconds for up to 10 minutes. The program only accepts a price
+// published inside [close, close + 600s]. The push feed updates about
+// every 30 seconds, so the price right after close is usually still
+// from before close and Resolve fails with OraclePriceTooOld.
+// onWait is called each poll so the UI can show a plain waiting message.
+export async function waitForFreshPythPrice(
+  conn: Connection,
+  closeTs: number,
+  onWait?: (attempt: number) => void,
+): Promise<boolean> {
+  for (let i = 0; i < 120; i++) {
+    try {
+      const info = await fetchAccountInfoWithRetry(conn, SOL_USD_PUSH_FEED_ACCOUNT, 1);
+      if (info?.data) {
+        const parsed = parsePythPublishTime(info.data);
+        if (parsed !== null && parsed >= closeTs) return true;
+      }
+    } catch {
+      // Keep polling, a failed read is not a fresh price.
+    }
+    if (onWait) onWait(i);
+    await new Promise((r) => setTimeout(r, 5000));
+  }
+  return false;
+}
+
+// Publish time of a Pyth PriceUpdateV2 account, in seconds, or null
+// if the account is not a Fully verified SOL/USD update.
+export function parsePythPublishTime(data: Uint8Array): number | null {
+  if (data.length < 134) return null;
+  const buf = Buffer.from(data);
+  if (buf.subarray(0, 8).toString('hex') !== '22f123639d7ef4cd') return null;
+  if (buf[40] !== 1) return null;
+  const off = 41;
+  if (buf.subarray(off, off + 32).toString('hex') !== SOL_USD_FEED_ID_HEX) return null;
+  return Number(buf.readBigInt64LE(off + 52));
+}
+
 export function marketPda(creator: PublicKey, id: bigint): [PublicKey, number] {
   const idBytes = new Uint8Array(8);
   new DataView(idBytes.buffer).setBigUint64(0, id, true);

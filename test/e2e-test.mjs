@@ -173,6 +173,20 @@ async function bet(connection, bettor) {
 }
 
 async function resolve(connection, bettor) {
+  // The program only accepts a Pyth price published inside [close, close + 600s].
+  // The push feed updates about every 30s, so the price right after close is
+  // usually still from before close and Resolve fails with OraclePriceTooOld (8).
+  // Wait for a fresh price before sending, retry for up to 10 minutes.
+  for (let i = 0; i < 120; i++) {
+    const feedInfo = await connection.getAccountInfo(PYTH_FEED_ACCOUNT);
+    const live = feedInfo ? parsePyth(feedInfo.data) : null;
+    const mInfo = await connection.getAccountInfo(MARKET);
+    const market = mInfo ? decodeMarket(mInfo.data) : null;
+    if (market && market.status === 1) { log({ step: 'Resolve-already-resolved', market }); return null; }
+    if (live && market && live.publishTime >= market.closeTs) break;
+    log({ step: 'resolve-wait-fresh-price', attempt: i, livePublishTime: live ? live.publishTime : null, closeTs: market ? market.closeTs : null });
+    await sleep(5000);
+  }
   const tx = new Transaction().add(new TransactionInstruction({
     programId: PROGRAM_ID,
     keys: [

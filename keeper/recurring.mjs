@@ -157,6 +157,40 @@ function parsePythPrice(data) {
   return { priceUsd: Number(price) * 10 ** exponent, publishTime };
 }
 
+async function sendAndConfirmHttps(connection, tx, signers, label) {
+  // Confirm by polling over HTTPS, never a websocket. Websocket
+  // confirmation fails in this VM, and the old code then reported a
+  // timeout even though the transaction had landed.
+  const sig = await connection.sendTransaction(tx, signers);
+  const deadline = Date.now() + 60 * 1000;
+  while (Date.now() < deadline) {
+    const status = await connection.getSignatureStatus(sig, { searchTransactionHistory: true });
+    const result = status?.value;
+    if (result?.confirmationStatus === 'confirmed' || result?.confirmationStatus === 'finalized') {
+      if (result.err) throw new Error(`${label} failed on chain`);
+      return sig;
+    }
+    if (result?.err) throw new Error(`${label} failed on chain`);
+    await new Promise((r) => setTimeout(r, 2000));
+  }
+  throw new Error(`${label} confirmation timed out`);
+}
+
+async function waitForFreshPythPrice(connection, closeTs) {
+  // The program only accepts a Pyth price published inside
+  // [close, close + 600s]. The push feed updates about every 30s, so
+  // the price right after close is usually still from before close
+  // and Resolve fails with OraclePriceTooOld. Wait for a fresh price
+  // before sending, retry for up to 10 minutes.
+  for (let i = 0; i < 120; i++) {
+    const feedInfo = await connection.getAccountInfo(PYTH_FEED_ACCOUNT);
+    const live = feedInfo ? parsePythPrice(feedInfo.data) : null;
+    if (live && live.publishTime >= closeTs) return true;
+    await new Promise((r) => setTimeout(r, 5000));
+  }
+  return false;
+}
+
 async function main() {
   const dryRun = process.argv.includes('--dry-run');
   const now = Math.floor(Date.now() / 1000);
@@ -193,8 +227,7 @@ async function main() {
       const tx = new Transaction().add(
         createMarketIx(keeper.publicKey, id, question, BigInt(thresholdUsd * 1000000), closeTs),
       );
-      const sig = await connection.sendTransaction(tx, [keeper]);
-      await connection.confirmTransaction(sig, 'confirmed');
+      const sig = await sendAndConfirmHttps(connection, tx, [keeper], 'CreateMarket');
       log({ series: series.label, id, action: 'created', question, closeTs, signature: sig });
     }
 
@@ -220,10 +253,14 @@ async function main() {
       log({ series: series.label, id: prevId, action: 'would resolve' });
       continue;
     }
+    const fresh = await waitForFreshPythPrice(connection, Number(prev.closeTs));
+    if (!fresh) {
+      log({ series: series.label, id: prevId, action: 'resolve skipped, closing price not ready yet' });
+      continue;
+    }
     try {
       const tx = new Transaction().add(resolveIx(keeper.publicKey, prevMarket));
-      const sig = await connection.sendTransaction(tx, [keeper]);
-      await connection.confirmTransaction(sig, 'confirmed');
+      const sig = await sendAndConfirmHttps(connection, tx, [keeper], 'Resolve');
       log({ series: series.label, id: prevId, action: 'resolved', signature: sig });
     } catch (e) {
       log({ series: series.label, id: prevId, action: 'resolve failed', error: String(e && e.message ? e.message : e) });
