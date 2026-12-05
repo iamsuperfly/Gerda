@@ -34,17 +34,19 @@ Inputs at bet time, all of which the program can verify on chain:
 ### 2.1 Base probability, from price distance and time left
 
 SOL close price is modelled as lognormal around the live price. The
-volatility used is sigma_hour = 0.015, that is 1.5 percent per hour.
-That is a design constant, not a market fact. SOL hourly moves are
+volatility used is sigma_hour = 0.030, that is 3.0 percent per hour,
+revised 5 Dec 2026 in cash out v2, up from 0.015. That is a design
+constant, not a market fact. SOL hourly moves are
 typically about 1 to 2 percent. It must be calibrated from recent
 realised volatility before mainnet, and it is the single most important
 tuning knob in the whole model. If sigma is too small, odds get extreme
 too fast and the house gives away juicy odds it should not. If sigma
 is too big, odds stay near even and the house never offers a price
-anyone wants.
+anyone wants. The old 0.015 made cash out swing by half a stake on a
+0.5 percent price move, which is noise, so sigma was doubled.
 
 ```
-sigma_tau = 0.015 * sqrt(max(tau, 30) / 3600)
+sigma_tau = 0.030 * sqrt(max(tau, 30) / 3600)
 z = ln(P / T) / sigma_tau
 p_yes = Phi(z)
 p_no = 1 - p_yes
@@ -54,23 +56,25 @@ Phi is the standard normal CDF. tau is floored at 30 seconds so the
 last half minute does not divide by zero. z is the distance to the
 threshold measured in standard deviations of price movement left.
 
-Worked examples, pot empty, no money flow yet:
+Worked examples, pot empty, no money flow yet, cash out v2 numbers:
 
 | Live P | Threshold T | Time left | p Yes | Fair Yes | Offered Yes | Offered No |
 |---|---|---|---|---|---|---|
-| $65.71 | $66.00 | 30m | 0.339 | 2.95 | 2.81 | 1.44 |
-| $64.68 | $66.00 | 12m 30s | 0.002 | 625 | 50.00 (capped) | 1.01 (floored) |
-| $67.00 | $66.00 | 30m | 0.922 | 1.08 | 1.03 | 12.19 |
+| $65.71 | $66.00 | 30m | 0.418 | 2.39 | 2.28 | 1.64 |
+| $64.68 | $66.00 | 12m 30s | 0.070 | 14.27 | 13.60 | 1.02 |
+| $67.00 | $66.00 | 30m | 0.761 | 1.31 | 1.25 | 3.98 |
 | $66.00 | $66.00 | 30m | 0.500 | 2.00 | 1.90 | 1.90 |
-| $65.71 | $66.00 | 60s | 0.012 | 86 | 50.00 (capped) | 1.01 (floored) |
+| $65.71 | $66.00 | 60s | 0.128 | 7.83 | 7.45 | 1.09 |
 
 Read the second row as the SportyBet late match case Superfly
 described. Twelve minutes left, price $64.68, threshold $66.00, the
 price is 2 percent below the line with almost no time to get back.
-Yes is nearly dead, so Yes gets the juicy 50.00 odds, and No is
-shrunk to 1.01. That is the point. The unlikely side pays a lot,
+Yes is unlikely, so Yes gets 13.60 odds, and No is
+shrunk to 1.02. That is the point. The unlikely side pays a lot,
 because it almost never happens, and the likely side pays almost
-nothing, because it almost always happens.
+nothing, because it almost always happens. At the old sigma 0.015
+this row was 50.00 and 1.01, which priced a 2 percent gap as nearly
+impossible with 12 minutes left, and made cash out jump on noise.
 
 ### 2.2 Time decay, why odds explode late
 
@@ -94,20 +98,23 @@ new information, which in our case is the live price moving.
 ```
 pot = totalYes + totalNo
 imbalance i = (totalYes - totalNo) / pot, in [-1, 1], 0 when pot is 0
-p_adj_yes = clamp(p_yes + 0.15 * i, 0.01, 0.99)
+p_adj_yes = clamp(p_yes + 0.05 * i, 0.01, 0.99)
 p_adj_no = 1 - p_adj_yes
 ```
 
-The weight 0.15 is a design parameter, not a law. It is strong enough
+The weight 0.05 is a design parameter, not a law, revised 5 Dec
+2026 in cash out v2, down from 0.15. It is strong enough
 to move odds visibly when a side is 80/20, and weak enough that a
-single 5 USDC bet does not swing the market.
+single 5 USDC bet does not swing the market. At 0.15 a single
+first bet in an empty market moved the odds so far that cashing
+out at once paid back more than the stake, with no price move.
 
-Worked example, same market as row 1 above, p_yes = 0.339, but
+Worked example, same market as row 1 above, p_yes = 0.418, but
 80 USDC is already on Yes and 20 USDC on No, i = 0.6:
 
 ```
-p_adj_yes = 0.339 + 0.15 * 0.6 = 0.429
-offered Yes = 2.22 (was 2.81), offered No = 1.67 (was 1.44)
+p_adj_yes = 0.418 + 0.05 * 0.6 = 0.448
+offered Yes = 2.13 (was 2.28), offered No = 1.73 (was 1.64)
 ```
 
 Yes got shorter because everyone is backing it, No got longer to
@@ -132,9 +139,9 @@ Effective overround for the worked rows, pot empty:
 
 | Row | Offered Yes | Offered No | Implied sum |
 |---|---|---|---|
-| $65.71, 30m | 2.81 | 1.44 | 1.05 |
-| $64.68, 12m 30s | 50.00 | 1.01 | 1.01 |
-| $67.00, 30m | 1.03 | 12.19 | 1.05 |
+| $65.71, 30m | 2.28 | 1.64 | 1.05 |
+| $64.68, 12m 30s | 13.60 | 1.02 | 1.05 |
+| $67.00, 30m | 1.25 | 3.98 | 1.05 |
 | $66.00, 30m | 1.90 | 1.90 | 1.05 |
 
 ### 2.6 Sentiment shift, the crowd moving the odds
@@ -169,43 +176,43 @@ Direction, in plain words:
 - Sentiment rising, greed rising, delta positive: the crowd is
   getting more bullish, so Yes gets more likely. p_yes goes up,
   Yes odds shorten, No odds lengthen. A 6 point rise on the worked
-  market below takes Yes from 2.81 to 2.76 and No from 1.44 to 1.45.
+  market below takes Yes from 2.28 to 2.25 and No from 1.64 to 1.65.
 - Sentiment falling, fear deepening, delta negative: the crowd is
   getting more fearful, so Yes gets less likely. p_yes goes down,
   Yes odds lengthen, No odds shorten. Extreme fear falling further
-  is exactly this case. A 6 point fall takes Yes from 2.81 to 2.86
-  and No from 1.44 to 1.43. The move is small, because the weight
+  is exactly this case. A 6 point fall takes Yes from 2.28 to 2.31
+  and No from 1.64 to 1.62. The move is small, because the weight
   is small and the price is still the main driver.
 - A 20 point fall, a real panic in one window, takes Yes from
-  2.81 to 2.99 and No from 1.44 to 1.40. A 50 point swing, the
-  largest possible in one window, takes Yes to 3.30 or 2.45.
+  2.28 to 2.39 and No from 1.64 to 1.58. A 50 point swing, the
+  largest possible in one window, takes Yes to 2.59 or 2.04.
   Sentiment moves odds, it does not set them.
 
 Order of adjustments: base probability from price and time (2.1),
 then money flow (2.3), then sentiment (this section), then the
 5 percent overround and the 1.01 to 50.00 caps (2.4, 2.5). Each
 step clamps p_yes to [0.01, 0.99]. The clamp matters late in a
-market: with 12m 30s left, $64.68 against $66.00, p_yes is already
-0.002, clamped to 0.01, so a further 6 point sentiment fall cannot
-push it any lower and the odds stay 50.00 and 1.01. Sentiment
-cannot break the floor.
+market: with 12m 30s left, $64.68 against $66.00, p_yes is 0.070
+at the new sigma, so a further 6 point sentiment fall takes it
+to 0.064 and the odds move a little, they are no longer pinned
+at the 50.00 and 1.01 caps. Sentiment cannot break the floor.
 
 Worked examples, base market $65.71 against $66.00, 30m left,
-pot empty, p_yes 0.339, offered Yes 2.81, No 1.44:
+pot empty, p_yes 0.418, offered Yes 2.28, No 1.64:
 
 | Sentiment delta | p Yes | Offered Yes | Offered No |
 |---|---|---|---|
-| 0 | 0.339 | 2.81 | 1.44 |
-| -6, fear deepening | 0.333 | 2.86 | 1.43 |
-| +6, greed rising | 0.345 | 2.76 | 1.45 |
-| +10 | 0.349 | 2.73 | 1.46 |
-| -20, panic in the window | 0.319 | 2.99 | 1.40 |
-| -50, largest possible swing | 0.289 | 3.30 | 1.34 |
-| +50, largest possible swing | 0.389 | 2.45 | 1.56 |
+| 0 | 0.418 | 2.28 | 1.64 |
+| -6, fear deepening | 0.412 | 2.31 | 1.62 |
+| +6, greed rising | 0.424 | 2.25 | 1.65 |
+| +10 | 0.428 | 2.23 | 1.66 |
+| -20, panic in the window | 0.398 | 2.39 | 1.58 |
+| -50, largest possible swing | 0.368 | 2.59 | 1.51 |
+| +50, largest possible swing | 0.468 | 2.04 | 1.79 |
 
-With money flow on top, 80 USDC Yes and 20 USDC No, p_yes 0.429,
-offered Yes 2.22, No 1.67: a 6 point sentiment fall takes p_yes
-to 0.423, Yes 2.25, No 1.65.
+With money flow on top, 80 USDC Yes and 20 USDC No, p_yes 0.448,
+offered Yes 2.13, No 1.73: a 6 point sentiment fall takes p_yes
+to 0.442, Yes 2.15, No 1.70.
 
 What sentiment is not: it is not a second market, it is not a
 sentiment bet, and it is not the resolution input. Resolution is
@@ -469,12 +476,13 @@ cashout = stake x locked_odds / current_odds x 0.95
 capped at stake x locked_odds, floor 0
 ```
 
-Worked examples, 5 USDC bet at 2.81x locked:
-- Price moves your way, current Yes odds 1.44x: cash out
-  5 x 2.81 / 1.44 x 0.95 = 9.27 USDC. You lock in a profit
+Worked examples, 5 USDC bet at 2.28x locked, the cash out v2
+market $65.71 against $66.00, 30m left:
+- Price moves your way, current Yes odds 1.64x: cash out
+  5 x 2.28 / 1.64 x 0.95 = 6.60 USDC. You lock in a profit
   before close, the house keeps the rest of the upside.
 - Price moves against you, current Yes odds 5.00x: cash out
-  5 x 2.81 / 5.00 x 0.95 = 2.67 USDC. You cut your loss, you get
+  5 x 2.28 / 5.00 x 0.95 = 2.17 USDC. You cut your loss, you get
   back about half your stake instead of risking all 5.
 - Current odds equal locked odds: cash out 5 x 0.95 = 4.75 USDC,
   the 5 percent cut is the price of exiting early.
@@ -485,6 +493,51 @@ the position's gross liability from the market, and pays from the
 HousePool. If the pool cannot cover the cash out, it fails loudly,
 never partially pays. Cash out is house mode only, parimutuel
 positions cannot cash out, they settle at resolve as before.
+
+### 5.7a Cash out v2, 5 Dec 2026, approved by Superfly
+
+Three changes, all in the program and in the frontend preview,
+so the two agree to the cent.
+
+1. Flow self impact fix. Locked odds are set before the bettor's
+stake lands in the market totals. Current odds for cash out used
+to be priced with that stake in, so the bettor's own bet moved
+the odds their way and cash out paid them for it. Empty market,
+bet 5 USDC Yes at the threshold, locked 1.90x, immediate cash
+out was 6.17 USDC, a 23 percent profit with no price move, and
+the loop could be repeated because cash out removes the stake
+from the totals. Now current odds are priced with the bettor's
+own stake excluded from the totals, in the program and in the
+frontend preview, and with no sentiment shift, because the
+program takes no sentiment input. When nothing moved, locked
+equals current and immediate cash out is 0.95 x stake, 4.75
+USDC on a 5 USDC stake, never more. The same exclusion applies
+per leg on a multi slip: PlaceMultiBet adds the slip stake to
+each leg market total, so cash out subtracts it back per leg.
+
+2. Smoother odds. Sigma_hour 0.030, up from 0.015, flow weight
+0.05, down from 0.15, in the program and in the frontend. This
+changes locked odds for all future bets, not just cash out.
+A 0.5 percent price move for a Yes bet at the threshold used to
+take cash out to 7.89 USDC or 4.45 USDC on a 5 USDC stake. Now
+it takes it to 5.63 USDC or 3.86 USDC. Odds still move, just
+slower and smoother. Overround 1.05, odds clamp 1.01 to 50.00,
+tau floor 30 seconds, cash out multiplier 0.95, and the 100
+USDC payout cap are all unchanged.
+
+3. Multi cash out after some legs win. Cash out used to be
+allowed only while every leg market was still open, so once one
+leg won, the slip could not be cashed out at all. Now a leg
+whose market resolved and won counts 1.00x in current combined
+odds, its win is banked and its locked odds stay in the locked
+combined product, so the cash out value improves as legs win.
+A leg whose market was cancelled is void and counts 1.00x in
+both products, it is removed from the payout maths, exactly as
+on claim. A leg whose market resolved and lost ends the slip,
+no cash out. Example, slip 5 USDC, legs locked 2.00x and 2.00x,
+combined 4.00x, capped payout 20 USDC, one leg won, the other
+open at current 2.00x: current combined is 2.00x, cash out is
+5 x 4.00 / 2.00 x 0.95 = 9.50 USDC.
 
 ### 5.8 Keeper
 
@@ -569,13 +622,14 @@ it bigger, not smaller, which is why this is design only for now.
 
 - New file frontend/src/lib/houseOdds.ts, pure functions, no
   dependencies, same formula as section 2, same constants:
-  sigma_hour 0.015, overround 1.05, flow weight 0.15, min odds
-  1.01, max odds 50.00, tau floor 30 seconds.
+  sigma_hour 0.030, overround 1.05, flow weight 0.05, min odds
+  1.01, max odds 50.00, tau floor 30 seconds, revised 5 Dec 2026
+  in cash out v2, from 0.015 and 0.15.
 - App.tsx bet card shows live house odds beside the bet buttons,
-  Yes 2.81x, No 1.44x, updating with the live price every 10 seconds
+  Yes 2.28x, No 1.64x, updating with the live price every 10 seconds
   and with time left every second. It also shows the potential payout
-  for the entered amount, for example 5 USDC on Yes at 2.81x pays
-  14.05 USDC if Yes wins.
+  for the entered amount, for example 5 USDC on Yes at 2.28x pays
+  11.40 USDC if Yes wins.
 - The display is labelled HOUSE ODDS, PREVIEW, and it says in plain
   text that odds are locked at bet time in v2, and settlement today
   is still parimutuel, winners split the pot. The display must never
@@ -599,12 +653,12 @@ it bigger, not smaller, which is why this is design only for now.
 
 | Live P | Threshold T | Time left | Pot Yes/No | Expected Yes odds | Expected No odds |
 |---|---|---|---|---|---|
-| $65.71 | $66.00 | 30m | 0 / 0 | 2.81 | 1.44 |
-| $64.68 | $66.00 | 12m 30s | 0 / 0 | 50.00 | 1.01 |
-| $67.00 | $66.00 | 30m | 0 / 0 | 1.03 | 12.19 |
+| $65.71 | $66.00 | 30m | 0 / 0 | 2.28 | 1.64 |
+| $64.68 | $66.00 | 12m 30s | 0 / 0 | 13.60 | 1.02 |
+| $67.00 | $66.00 | 30m | 0 / 0 | 1.25 | 3.98 |
 | $66.00 | $66.00 | 30m | 0 / 0 | 1.90 | 1.90 |
-| $65.71 | $66.00 | 60s | 0 / 0 | 50.00 | 1.01 |
-| $65.71 | $66.00 | 30m | 80 / 20 | 2.22 | 1.67 |
+| $65.71 | $66.00 | 60s | 0 / 0 | 7.45 | 1.09 |
+| $65.71 | $66.00 | 30m | 80 / 20 | 2.13 | 1.73 |
 
 Tolerances: odds within 0.02, probabilities within 0.005. The
 normal CDF approximation must be the same in both languages to
@@ -675,7 +729,8 @@ bettors will see one odd and be charged another.
 2. Limits in section 4, max bet 5 USDC, max liability 20 USDC per
    market, max stakes 100 USDC per market, last minute max bet
    1 USDC. Revised 4 Dec 2026 at Superfly's say so.
-3. Volatility constant, sigma_hour 0.015, and flow weight 0.15.
+3. Volatility constant, sigma_hour 0.030, and flow weight 0.05,
+   revised 5 Dec 2026 in cash out v2, from 0.015 and 0.15.
    These are tuning knobs, approve the starting values, expect
    them to change after the first real markets.
 4. Redeploy, same program ID

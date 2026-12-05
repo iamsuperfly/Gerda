@@ -745,8 +745,11 @@ export async function claimMultiIx(
   });
 }
 
-// Cash out a multi bet early, while every leg market is still
-// open. The house buys the whole slip back at the current combined
+// Cash out a multi bet early. Cash out v2, 5 Dec 2026: a slip
+// can be cashed out after some legs have won, not only while
+// every leg market is still open. Won legs count 1.00x, void
+// legs drop out of the payout maths, a lost leg ends the slip.
+// The house buys the whole slip back at the current combined
 // odds, minus a 5 percent cut. Discriminant 9.
 export async function cashOutMultiIx(
   bettor: PublicKey,

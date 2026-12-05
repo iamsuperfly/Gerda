@@ -107,8 +107,8 @@ pub const HOUSE_MAX_PAYOUT_BASE: u64 = 100_000_000; // 100 USDC, the only safety
 pub const HOUSE_MIN_ODDS_MILLI: u32 = 1010; // 1.01x
 pub const HOUSE_MAX_ODDS_MILLI: u32 = 50_000; // 50.00x
 pub const HOUSE_OVERROUND_BPS: u64 = 10500; // 1.05x, 5 percent margin
-pub const HOUSE_SIGMA_HOURLY_BPS: u64 = 150; // 1.5 percent per hour, x10000
-pub const HOUSE_FLOW_WEIGHT_BPS: u64 = 1500; // 0.15, x10000
+pub const HOUSE_SIGMA_HOURLY_BPS: u64 = 300; // 3.0 percent per hour, x10000, cash out v2 5 Dec 2026, was 150
+pub const HOUSE_FLOW_WEIGHT_BPS: u64 = 500; // 0.05, x10000, cash out v2 5 Dec 2026, was 1500
 pub const HOUSE_CASHOUT_FEE_BPS: u64 = 500; // 5 percent house cut on cash out
 
 /// HousePool PDA seed.

@@ -3,9 +3,17 @@
 // odds display and the cash out value; the program locks the odds on
 // chain at bet time. Do not use this file to settle anything.
 
-export const HOUSE_SIGMA_HOURLY = 0.015;
+// Cash out v2, 5 Dec 2026: sigma 0.030, up from 0.015. The old
+// sigma made odds jump on a 0.5 percent price move, so cash out
+// swung by half a stake on noise. Doubling sigma halves that
+// sensitivity. Odds still move, just slower and smoother.
+export const HOUSE_SIGMA_HOURLY = 0.030;
 export const HOUSE_OVERROUND = 1.05;
-export const HOUSE_FLOW_WEIGHT = 0.15;
+// Cash out v2, 5 Dec 2026: flow weight 0.05, down from 0.15.
+// One bettor in a thin market moved the odds a lot, and their
+// own bet then paid them back more than they staked on cash out.
+// At 0.05 the flow shift is a nudge, not a swing.
+export const HOUSE_FLOW_WEIGHT = 0.05;
 // Sentiment shift weight, section 2.6 of HOUSE_ODDS_DESIGN.md.
 // Fear and Greed now minus Fear and Greed at market open, in
 // points, -100 to +100. A 0.10 weight means a 10 point sentiment
@@ -134,7 +142,11 @@ export function isPayoutCapped(stakeUsdc: number, odds: number): boolean {
 // the current odds, with a 5 percent discount. Capped at the full
 // locked payout (stake x locked odds), and at the 100 USDC payout
 // cap, floored at 0. currentOdds is the live odds for the
-// position's side right now, from houseOdds().
+// position's side right now, from houseOdds() with the bettor's
+// own stake excluded from the money flow totals, see App.tsx.
+// Cash out v2, 5 Dec 2026: with the own stake excluded, locked
+// equals current when nothing moved, so immediate cash out is
+// 0.95 x stake, never more than the stake.
 export function cashOutFor(
   stakeUsdc: number,
   lockedOdds: number,

@@ -46,7 +46,6 @@ import { cappedPayoutFor, cashOutFor, formatOdds, houseOdds, isPayoutCapped, pay
 import {
   MULTI_MAX_LEGS,
   MULTI_MAX_PAYOUT_USDC,
-  MULTI_MAX_STAKE_USDC,
   MULTI_MIN_LEGS,
   MULTI_MIN_STAKE_USDC,
   cappedPayoutUsdc,
@@ -1641,11 +1640,28 @@ export default function App() {
   const positionStakeUsdc = position
     ? Number(position.amountYes + position.amountNo) / 1000000
     : 0;
+  // Cash out v2, 5 Dec 2026: current odds for cash out exclude
+  // the bettor's own stake from the money flow totals, and take
+  // no sentiment shift, so the preview matches what the program
+  // pays. The `house` odds above stay as they are for placing
+  // bets and for display. With the own stake excluded, locked
+  // equals current when nothing moved, so immediate cash out is
+  // 0.95 x stake, never more than the stake.
+  const houseCashOut =
+    livePrice && threshold !== null && timeLeft > 0 && market !== null && position !== null
+      ? houseOdds({
+          livePriceUsd: livePrice.priceUsd,
+          thresholdUsd: threshold,
+          timeLeftSecs: timeLeft,
+          totalYesUsdc: Math.max(0, Number(market.totalYes) / 1000000 - (position.side === SIDE_YES ? positionStakeUsdc : 0)),
+          totalNoUsdc: Math.max(0, Number(market.totalNo) / 1000000 - (position.side === SIDE_NO ? positionStakeUsdc : 0)),
+        })
+      : null;
   const positionCurrentOdds =
-    house !== null && position !== null
+    houseCashOut !== null && position !== null
       ? position.side === SIDE_YES
-        ? house.yesOdds
-        : house.noOdds
+        ? houseCashOut.yesOdds
+        : houseCashOut.noOdds
       : null;
   const cashOutValue =
     lockedOdds !== null && positionCurrentOdds !== null
@@ -1699,8 +1715,12 @@ export default function App() {
   const slipCapped = isCapped(multiStakeNum, slipOdds);
   const slipEffective = effectiveOdds(multiStakeNum, slipOdds);
   const slipMaxStake = maxStakeForCap(slipOdds);
+  // Cap the stake in the app at the useful max: 100 divided by
+  // the combined odds, never above the 50 USDC slip limit.
+  // Above this stake a win still only pays 100 USDC, so the
+  // extra stake is wasted. No program change, app only.
   const slipStakeOk =
-    multiStakeNum >= MULTI_MIN_STAKE_USDC && multiStakeNum <= MULTI_MAX_STAKE_USDC;
+    multiStakeNum >= MULTI_MIN_STAKE_USDC && multiStakeNum <= slipMaxStake;
   const canPlaceMulti =
     publicKey !== null &&
     liveSlipLegs.length >= MULTI_MIN_LEGS &&
@@ -1900,15 +1920,25 @@ export default function App() {
               row.payout_usdc !== null && row.payout_usdc !== undefined
                 ? row.payout_usdc
                 : row.capped_payout_usdc;
-            // Cash out, whole slip, while every leg market is still
-            // open. Current combined odds come from the live price
-            // and each leg market, same formula as the program, no
-            // sentiment, because the program does not take it.
-            const multiLockedCombined = row.legs.reduce(
-              (acc, l) => acc * ((l.locked_odds_milli ?? 0) / 1000),
-              1,
-            );
-            const multiCurrentOdds = legs.map(({ leg, market: legMarket }) => {
+            // Cash out v2, 5 Dec 2026: a slip can be cashed out
+            // after some legs have won, not only while every leg
+            // market is still open. A won leg counts 1.00x in
+            // current odds, its locked odds stay in the locked
+            // product. A void leg drops out of both locked and
+            // current, exactly as on claim. A lost leg ends the
+            // slip, no cash out. Only still open legs are priced
+            // live, with the slip's own stake excluded from that
+            // market's money flow totals, the same flow fix as a
+            // single cash out. No sentiment, because the program
+            // does not take it.
+            const multiLockedCashoutOdds = row.legs
+              .filter((_, i) => results[i] !== 'void')
+              .map((l) => (l.locked_odds_milli ?? 0) / 1000);
+            const multiLockedCashoutCombined = combinedOdds(multiLockedCashoutOdds);
+            const multiCashoutCap = cappedPayoutUsdc(row.stake_usdc, multiLockedCashoutOdds);
+            const multiCurrentOdds = legs.map(({ leg, market: legMarket }, i) => {
+              if (results[i] === 'won' || results[i] === 'void') return 1;
+              if (results[i] === 'lost') return null;
               if (!legMarket || !livePrice) return null;
               const timeLeftLeg = Number(legMarket.closeTs) - nowSecs;
               if (timeLeftLeg <= 0) return null;
@@ -1916,8 +1946,8 @@ export default function App() {
                 livePriceUsd: livePrice.priceUsd,
                 thresholdUsd: Number(legMarket.thresholdMicroUsd) / 1000000,
                 timeLeftSecs: timeLeftLeg,
-                totalYesUsdc: Number(legMarket.totalYes) / 1000000,
-                totalNoUsdc: Number(legMarket.totalNo) / 1000000,
+                totalYesUsdc: Math.max(0, Number(legMarket.totalYes) / 1000000 - (leg.side === SIDE_YES ? row.stake_usdc : 0)),
+                totalNoUsdc: Math.max(0, Number(legMarket.totalNo) / 1000000 - (leg.side === SIDE_NO ? row.stake_usdc : 0)),
               });
               return leg.side === SIDE_YES ? o.yesOdds : o.noOdds;
             });
@@ -1925,15 +1955,14 @@ export default function App() {
               ? null
               : combinedOdds(multiCurrentOdds as number[]);
             const multiCashOutValue =
-              multiCurrentCombined !== null && row.capped_payout_usdc !== null && row.capped_payout_usdc !== undefined
-                ? multiCashOutFor(row.stake_usdc, multiLockedCombined, multiCurrentCombined, row.capped_payout_usdc)
+              multiCurrentCombined !== null && multiLockedCashoutCombined > 0
+                ? multiCashOutFor(row.stake_usdc, multiLockedCashoutCombined, multiCurrentCombined, multiCashoutCap)
                 : null;
-            const multiAllOpen = legs.every(
-              ({ market: legMarket }) =>
-                legMarket !== null && legMarket.status === 0 && Number(legMarket.closeTs) > nowSecs,
-            );
             const multiCanCashOut =
-              row.status === 'open' && multiAllOpen && multiCashOutValue !== null && multiCashOutValue > 0;
+              row.status === 'open' &&
+              !results.includes('lost') &&
+              multiLockedCashoutCombined > 0 &&
+              multiCashOutValue !== null && multiCashOutValue > 0;
             return (
               <div key={row.multi_address} style={{ borderTop: '1px solid #333', paddingTop: 12, marginTop: 12 }}>
                 <h3 style={{ marginBottom: 4 }}>Multi bet, {row.legs.length} picks</h3>
@@ -2298,15 +2327,13 @@ export default function App() {
             <p>{displaySlipLegs.length} picks · Total odds {formatOdds(slipCombined)}{slipCapped ? ` · Effective odds ${formatOdds(slipEffective)}` : ''}</p>
             <label>Stake (USDC)</label>
             <input value={multiStake} onChange={(e) => { setMultiStake(e.target.value); setMultiConfirm(false); }} />
+            <p>Max stake for these picks: {slipMaxStake.toFixed(2)} USDC.</p>
             {!slipStakeOk && (
-              <p>Stake is {MULTI_MIN_STAKE_USDC} to {MULTI_MAX_STAKE_USDC} USDC per slip.</p>
+              <p>Stake is {MULTI_MIN_STAKE_USDC} to {slipMaxStake.toFixed(2)} USDC for these picks.</p>
             )}
             <p>You could win {slipPayout.toFixed(2)} USDC if all picks win.</p>
             {slipCapped && (
               <p>Payout capped at {MULTI_MAX_PAYOUT_USDC} USDC (raw payout {(multiStakeNum * slipCombined).toFixed(2)} USDC at {formatOdds(slipCombined)} total odds). You still win {slipPayout.toFixed(2)} USDC if all picks win.</p>
-            )}
-            {!slipCapped && multiStakeNum > 0 && (
-              <p>The cap starts to bind above {slipMaxStake.toFixed(2)} USDC stake for these picks.</p>
             )}
             {!multiConfirm ? (
               <button className="btn green" disabled={!canPlaceMulti} onClick={() => setMultiConfirm(true)}>

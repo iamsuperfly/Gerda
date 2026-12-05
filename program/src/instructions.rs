@@ -892,15 +892,33 @@ fn cash_out(program_id: &Pubkey, accounts: &[AccountInfo]) -> ProgramResult {
     // Current odds, computed on chain from the live Pyth price, time
     // left and money flow, same formula as PlaceBet. The frontend
     // shows the same number, but the program never trusts it.
+    // Cash out v2, 5 Dec 2026: the bettor's own stake is excluded
+    // from the money flow totals before pricing. Locked odds were
+    // set before that stake landed, so pricing current odds with
+    // it in would pay the bettor for moving the market with their
+    // own bet. In an empty market that paid 6.17 USDC back on a
+    // 5 USDC stake at once, with no price move. Excluded, locked
+    // equals current when nothing moved, and immediate cash out
+    // is 0.95 x stake, never more.
     let price_data = price_update.try_borrow_data()?;
     let price = validate_price_update(price_update.owner, &price_data, clock.unix_timestamp)?;
     let time_left = market.close_ts - clock.unix_timestamp;
+    let total_yes_ex = if position.side == SIDE_YES {
+        market.total_yes.saturating_sub(position.stake())
+    } else {
+        market.total_yes
+    };
+    let total_no_ex = if position.side == SIDE_NO {
+        market.total_no.saturating_sub(position.stake())
+    } else {
+        market.total_no
+    };
     let current_odds = house_odds_milli(
         price.price_micro_usd,
         market.threshold_micro_usd,
         time_left,
-        market.total_yes,
-        market.total_no,
+        total_yes_ex,
+        total_no_ex,
         position.side,
     )?;
     let payout = cashout_payout(position.stake(), position.locked_odds_milli, current_odds)?;
@@ -1485,45 +1503,78 @@ fn cash_out_multi(program_id: &Pubkey, accounts: &[AccountInfo]) -> ProgramResul
     let price_data = price_update.try_borrow_data()?;
     let price = validate_price_update(price_update.owner, &price_data, clock.unix_timestamp)?;
 
-    // Cash out only while every leg market is still open. The
-    // current combined odds come from the live Pyth price and
-    // each leg market's own threshold, time left and money flow,
-    // the same formula as placement. The program never trusts
-    // odds the caller sends.
+    // Cash out v2, 5 Dec 2026: cash out is allowed after some legs
+    // have won, not only while every leg market is still open.
+    // A leg whose market resolved and won counts 1.00x in current
+    // odds, its win is banked and its locked odds stay in the
+    // locked combined product. A leg whose market was cancelled
+    // is void and counts 1.00x in both products, it is removed
+    // from the payout maths, exactly as in claim_multi. A leg
+    // whose market resolved and lost ends the slip, no cash out.
+    // Only still open legs are priced live, with the slip's own
+    // stake excluded from that market's money flow totals, the
+    // same flow fix as a single cash out. The program never
+    // trusts odds the caller sends.
     let mut markets: Vec<Market> = Vec::with_capacity(multi.leg_count as usize);
     let mut current_odds: Vec<u32> = Vec::with_capacity(multi.leg_count as usize);
+    let mut locked_cashout_odds: Vec<u32> = Vec::with_capacity(multi.leg_count as usize);
     for (i, leg) in multi.legs().iter().enumerate() {
         if *market_accounts[i].key != leg.market {
             return Err(PredictionMarketError::Unauthorized.into());
         }
         let market = load_market(&market_accounts[i])?;
-        if market.status != STATUS_OPEN || clock.unix_timestamp >= market.close_ts {
-            return Err(PredictionMarketError::MarketNotOpen.into());
+        match market.status {
+            STATUS_RESOLVED => {
+                if market.winning_side == leg.side {
+                    multi.legs[i].result = MULTI_LEG_WON;
+                    current_odds.push(1000);
+                    locked_cashout_odds.push(leg.locked_odds_milli);
+                } else {
+                    return Err(PredictionMarketError::MultiNotClaimable.into());
+                }
+            }
+            STATUS_CANCELLED => {
+                multi.legs[i].result = MULTI_LEG_VOID;
+                current_odds.push(1000);
+            }
+            STATUS_OPEN => {
+                if clock.unix_timestamp >= market.close_ts {
+                    return Err(PredictionMarketError::MarketNotOpen.into());
+                }
+                let time_left = market.close_ts - clock.unix_timestamp;
+                let total_yes_ex = if leg.side == SIDE_YES {
+                    market.total_yes.saturating_sub(multi.stake)
+                } else {
+                    market.total_yes
+                };
+                let total_no_ex = if leg.side == SIDE_NO {
+                    market.total_no.saturating_sub(multi.stake)
+                } else {
+                    market.total_no
+                };
+                let odds = house_odds_milli(
+                    price.price_micro_usd,
+                    market.threshold_micro_usd,
+                    time_left,
+                    total_yes_ex,
+                    total_no_ex,
+                    leg.side,
+                )?;
+                current_odds.push(odds);
+                locked_cashout_odds.push(leg.locked_odds_milli);
+            }
+            _ => return Err(PredictionMarketError::MarketNotOpen.into()),
         }
-        let time_left = market.close_ts - clock.unix_timestamp;
-        let odds = house_odds_milli(
-            price.price_micro_usd,
-            market.threshold_micro_usd,
-            time_left,
-            market.total_yes,
-            market.total_no,
-            leg.side,
-        )?;
-        current_odds.push(odds);
         markets.push(market);
     }
-    let locked_odds: Vec<u32> = multi
-        .legs()
-        .iter()
-        .map(|l| l.locked_odds_milli)
-        .collect();
-    let locked_combined = combined_odds_raw_milli(&locked_odds);
+    let locked_combined = combined_odds_raw_milli(&locked_cashout_odds);
     let current_combined = combined_odds_raw_milli(&current_odds);
+    let capped_cashout = multi_capped_payout(multi.stake, &locked_cashout_odds);
     let payout = multi_cashout_payout(
         multi.stake,
         locked_combined,
         current_combined,
-        multi.capped_payout,
+        capped_cashout,
     )?;
     if payout > token_balance(pool_account)? {
         return Err(PredictionMarketError::PoolInsufficient.into());

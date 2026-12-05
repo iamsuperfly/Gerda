@@ -73,10 +73,16 @@ export function maxStakeForCap(legOdds: number[]): number {
   return Math.min(MULTI_MAX_PAYOUT_USDC / combined, MULTI_MAX_STAKE_USDC);
 }
 
-// Multi cash out: the house buys the whole slip back before any
-// leg closes, at the current combined odds, with a 5 percent cut.
+// Multi cash out: the house buys the whole slip back, at the
+// current combined odds, with a 5 percent cut.
 // cashout = stake x locked_combined / current_combined x 0.95,
 // capped at the capped payout, floor 0.
+// Cash out v2, 5 Dec 2026: a slip can be cashed out after some
+// legs have won. A won leg counts 1.00x in current_combined, its
+// locked odds stay in locked_combined. A void leg counts 1.00x
+// in both, it is removed from the payout maths, exactly as on
+// claim. The caller builds those products, see App.tsx, and the
+// program prices them the same way in cash_out_multi.
 export function multiCashOutFor(
   stakeUsdc: number,
   lockedCombined: number,

@@ -160,14 +160,20 @@ pub fn house_odds_milli(
         return Err(PredictionMarketError::OraclePriceNonPositive);
     }
     let tau = (time_left_secs.max(30) as f64).max(30.0);
-    let sigma = 0.015 * (tau / 3600.0).sqrt();
+    // Cash out v2, 5 Dec 2026: sigma 0.030, flow weight 0.05.
+    // The old 0.015 sigma made odds jump on a 0.5 percent price
+    // move, so cash out swung by half a stake on noise. Doubling
+    // sigma halves that sensitivity. The old 0.15 flow weight let
+    // one bettor move the odds a lot in a thin market, so it is
+    // cut to 0.05. See HOUSE_ODDS_DESIGN.md section 2.
+    let sigma = 0.030 * (tau / 3600.0).sqrt();
     let z = ((price_micro_usd as f64) / (threshold_micro_usd as f64)).ln() / sigma;
     let mut p_yes = norm_cdf(z);
     let pot = total_yes.saturating_add(total_no);
     if pot > 0 {
         let imbalance =
             (total_yes as f64 - total_no as f64) / (pot as f64);
-        p_yes = (p_yes + 0.15 * imbalance).clamp(0.01, 0.99);
+        p_yes = (p_yes + 0.05 * imbalance).clamp(0.01, 0.99);
     }
     let p = if side == crate::state::SIDE_YES {
         p_yes
@@ -308,13 +314,18 @@ pub fn multi_claim_outcome(stake: u64, legs: &[(u32, u8)]) -> MultiClaimOutcome 
     MultiClaimOutcome::Won(multi_capped_payout(stake, &remaining))
 }
 
-/// Multi cash out: the house buys the whole slip back before any
-/// leg closes, at the current combined odds, with a 5 percent cut.
+/// Multi cash out: the house buys the whole slip back, at the
+/// current combined odds, with a 5 percent cut.
 /// cashout = stake x locked_combined / current_combined x 0.95,
 /// capped at the capped payout, floor 0. Same 5 percent discount
 /// as a single cash out. locked and current combined odds are the
 /// raw milli products, u128, so a combined odds over 1000x still
-/// prices the cash out right.
+/// prices the cash out right. Cash out v2, 5 Dec 2026: a leg that
+/// already won counts 1.00x in current_combined, its win is banked
+/// and its locked odds stay in locked_combined. A void leg counts
+/// 1.00x in both, it is removed from the payout maths, exactly as
+/// in multi_claim_outcome. The caller builds those products, this
+/// helper only prices them.
 pub fn multi_cashout_payout(
     stake: u64,
     locked_combined_milli: u128,
@@ -489,22 +500,25 @@ mod tests {
 
     #[test]
     fn house_odds_match_design_vectors() {
-        // Design doc section 7 vectors, odds within 0.02.
+        // Design doc section 7 vectors, cash out v2, 5 Dec 2026:
+        // sigma_hour 0.030, flow weight 0.05, odds within 0.02.
+        // Smoothing halves the old sensitivity: the 64.68 case
+        // was 50.00x Yes at sigma 0.015, now 13.60x.
         let yes = |p: i64, t: u64, tau: i64, y: u64, n: u64| {
             house_odds_milli(p, t, tau, y, n, crate::state::SIDE_YES).unwrap() as f64 / 1000.0
         };
         let no = |p: i64, t: u64, tau: i64, y: u64, n: u64| {
             house_odds_milli(p, t, tau, y, n, crate::state::SIDE_NO).unwrap() as f64 / 1000.0
         };
-        assert!((yes(65_710_000, 66_000_000, 1800, 0, 0) - 2.81).abs() < 0.02);
-        assert!((no(65_710_000, 66_000_000, 1800, 0, 0) - 1.44).abs() < 0.02);
-        assert!((yes(64_680_000, 66_000_000, 750, 0, 0) - 50.0).abs() < 0.02);
-        assert!((no(64_680_000, 66_000_000, 750, 0, 0) - 1.01).abs() < 0.02);
-        assert!((yes(67_000_000, 66_000_000, 1800, 0, 0) - 1.03).abs() < 0.02);
-        assert!((no(67_000_000, 66_000_000, 1800, 0, 0) - 12.19).abs() < 0.02);
+        assert!((yes(65_710_000, 66_000_000, 1800, 0, 0) - 2.28).abs() < 0.02);
+        assert!((no(65_710_000, 66_000_000, 1800, 0, 0) - 1.64).abs() < 0.02);
+        assert!((yes(64_680_000, 66_000_000, 750, 0, 0) - 13.60).abs() < 0.02);
+        assert!((no(64_680_000, 66_000_000, 750, 0, 0) - 1.02).abs() < 0.02);
+        assert!((yes(67_000_000, 66_000_000, 1800, 0, 0) - 1.25).abs() < 0.02);
+        assert!((no(67_000_000, 66_000_000, 1800, 0, 0) - 3.98).abs() < 0.02);
         assert!((yes(66_000_000, 66_000_000, 1800, 0, 0) - 1.90).abs() < 0.02);
-        assert!((yes(65_710_000, 66_000_000, 1800, 80_000_000, 20_000_000) - 2.22).abs() < 0.02);
-        assert!((no(65_710_000, 66_000_000, 1800, 80_000_000, 20_000_000) - 1.67).abs() < 0.02);
+        assert!((yes(65_710_000, 66_000_000, 1800, 80_000_000, 20_000_000) - 2.13).abs() < 0.02);
+        assert!((no(65_710_000, 66_000_000, 1800, 80_000_000, 20_000_000) - 1.73).abs() < 0.02);
     }
 
     #[test]
@@ -657,6 +671,23 @@ mod tests {
         assert_eq!(
             multi_cashout_payout(5_000_000, 4815, 0, 24_076_080),
             Err(PredictionMarketError::ArithmeticOverflow)
+        );
+        // Cash out v2, 5 Dec 2026: one leg already won. Slip 5 USDC,
+        // legs locked 2.00x and 2.00x, combined 4.00x, capped 20.
+        // Won leg counts 1.00x in current, open leg current 2.00x,
+        // so current combined is 2.00x: 5 x 4.00 / 2.00 x 0.95
+        // = 9.50 USDC. The win is banked, the cash out improves.
+        assert_eq!(
+            multi_cashout_payout(5_000_000, 4000, 2000, 20_000_000).unwrap(),
+            9_500_000
+        );
+        // A void leg counts 1.00x in both products, it is removed
+        // from the payout maths. Slip 5 USDC, open leg locked
+        // 2.00x, void leg removed: locked cashout 2.00x, current
+        // 2.00x, capped 10: 5 x 2.00 / 2.00 x 0.95 = 4.75 USDC.
+        assert_eq!(
+            multi_cashout_payout(5_000_000, 2000, 2000, 10_000_000).unwrap(),
+            4_750_000
         );
     }
 
