@@ -1,9 +1,17 @@
 // Vercel serverless function for Gerda share codes.
-// A share code is a short code for one bet. A user places a bet,
-// gets a code, shares the link gerda-gold.vercel.app/bet/<code>,
-// a friend opens it, sees the same bet, and can copy it: the same
-// side and stake, at the current odds. The code expires at market
-// close, after that the link shows the result instead of a live bet.
+// A share code is a short code for one multi bet slip. A user
+// places a slip, gets a code, shares the link
+// gerda-gold.vercel.app/bet/<code>, a friend opens it, sees the
+// same slip, and can copy it: the same picks and stake, at the
+// current odds. The code expires when the last leg closes, after
+// that the link shows the result instead of a live slip.
+//
+// Single bet sharing was removed on 5 Dec 2026, it was of no
+// use. No new single codes are made, and copying a single code
+// is blocked. Existing single rows are kept in the table, never
+// deleted, and resolve still returns them, so the page can say
+// single bet sharing is removed instead of pretending the code
+// never existed.
 //
 // This step is copy only. There is no referral recording here and
 // no referral payout: referred_by is a per-user code given at
@@ -256,24 +264,6 @@ function decodeMarket(dataB64: string): any {
   };
 }
 
-// Position account layout, 94 bytes. Side at 72, claimed at 73,
-// amounts at 74 and 82, locked odds x 1000 at 90.
-function decodePosition(dataB64: string): any {
-  const bytes = base64Decode(dataB64);
-  if (bytes.length < 82) throw new Error('Bad position account');
-  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-  const u64 = (off: number): bigint => view.getBigUint64(off, true);
-  return {
-    market: bytes.slice(8, 40),
-    bettor: bytes.slice(40, 72),
-    side: bytes[72],
-    claimed: bytes[73] !== 0,
-    amountYes: u64(74),
-    amountNo: u64(82),
-    lockedOddsMilli: bytes.length >= 94 ? view.getUint32(90, true) : 0,
-  };
-}
-
 // MultiBet account layout, 290 bytes. Owner at 8, stake at 40,
 // combined odds x 1000 at 48, capped payout at 52, leg count at
 // 60, status at 61, legs from 62, 38 bytes each: market 32, side
@@ -372,50 +362,6 @@ async function findByCode(code: string): Promise<any | null> {
   );
   if (!Array.isArray(rows) || rows.length === 0) return null;
   return rows[0];
-}
-
-// Chain truth first: the bet must have landed on chain, so a code
-// cannot be made for a bet that never happened. Same check as the
-// My bets record path: a landed transaction, or a position account
-// that matches wallet, market, side and stake.
-async function checkBetOnChain(
-  wallet: string,
-  bet: any,
-  txSignature: unknown,
-  positionAddress: unknown,
-): Promise<number | null> {
-  if (!bet || typeof bet !== 'object') throw new Error('Missing bet');
-  const marketAddress = bet.market_address;
-  const side = Number(bet.side);
-  const stake = Number(bet.stake_usdc);
-  if (typeof marketAddress !== 'string' || !marketAddress) throw new Error('Missing market');
-  if (side !== 1 && side !== 2) throw new Error('Bad bet');
-  if (!Number.isFinite(stake) || stake <= 0) throw new Error('Bad bet');
-  let lockedOddsMilli: number | null =
-    bet.locked_odds_milli === undefined || bet.locked_odds_milli === null
-      ? null
-      : Number(bet.locked_odds_milli);
-  if (typeof txSignature === 'string' && txSignature) {
-    const tx = await helius('getTransaction', [txSignature, { encoding: 'jsonParsed', maxSupportedTransactionVersion: 0 }]);
-    if (!tx || tx.meta?.err) throw new Error('Bet transaction did not land');
-    const keys: string[] = (tx.transaction?.message?.accountKeys ?? []).map((k: any) => (typeof k === 'string' ? k : k.pubkey));
-    if (!keys.includes(wallet) || !keys.includes(marketAddress)) {
-      throw new Error('Bet transaction is not for this market');
-    }
-  } else if (typeof positionAddress === 'string' && positionAddress) {
-    const info = await helius('getAccountInfo', [positionAddress, { encoding: 'base64' }]);
-    if (!info?.value?.data?.[0]) throw new Error('Position not found on chain');
-    const pos = decodePosition(info.value.data[0]);
-    if (bytesToBase58(pos.bettor) !== wallet) throw new Error('Position is not yours');
-    if (bytesToBase58(pos.market) !== marketAddress) throw new Error('Position is not for this market');
-    if (pos.side !== side) throw new Error('Position side does not match');
-    const onChainStake = Number(pos.amountYes + pos.amountNo) / 1000000;
-    if (Math.abs(onChainStake - stake) > 0.000001) throw new Error('Position stake does not match');
-    if (pos.lockedOddsMilli > 0) lockedOddsMilli = pos.lockedOddsMilli;
-  } else {
-    throw new Error('Missing transaction or position proof');
-  }
-  return lockedOddsMilli;
 }
 
 async function createShare(wallet: string, bet: any, txSignature: unknown, positionAddress: unknown, betKind?: unknown): Promise<any> {
@@ -520,56 +466,9 @@ async function createShare(wallet: string, bet: any, txSignature: unknown, posit
     }
     throw new Error('Could not make a share code, try again');
   }
-  if (!bet || typeof bet !== 'object') throw new Error('Missing bet');
-  const marketAddress = bet.market_address;
-  const marketId = Number(bet.market_id);
-  const side = Number(bet.side);
-  const stake = Number(bet.stake_usdc);
-  const threshold = Number(bet.threshold_usd);
-  const closeTs = Number(bet.close_ts);
-  if (typeof marketAddress !== 'string' || !marketAddress) throw new Error('Missing market');
-  if (!Number.isFinite(marketId) || (side !== 1 && side !== 2)) throw new Error('Bad bet');
-  if (!Number.isFinite(stake) || stake <= 0 || !Number.isFinite(threshold) || !Number.isFinite(closeTs)) {
-    throw new Error('Bad bet');
-  }
-  const lockedOddsMilli = await checkBetOnChain(wallet, bet, txSignature, positionAddress);
-  // Users row first, the share_codes table references it.
-  await sb('users?on_conflict=wallet_address', 'POST', { wallet_address: wallet }, 'resolution=merge-duplicates');
-  // One code per wallet and market: a wallet has one position per
-  // market on chain, so one shared bet per wallet and market.
-  // Making a code twice returns the first code, it never makes a second.
-  // Only single bet rows count here: a multi share holds its first
-  // leg in market_address as a summary, and it must never be
-  // returned as the code for a single bet on that market.
-  const existing = await sb(
-    `share_codes?wallet_address=eq.${encodeURIComponent(wallet)}&market_address=eq.${encodeURIComponent(marketAddress)}&is_multi=eq.false&limit=1`,
-    'GET',
-  );
-  if (Array.isArray(existing) && existing.length > 0) return publicShare(existing[0]);
-  // Random code, retry on collision. Six chars from a 32 char
-  // alphabet is over a billion codes, a collision is rare, and
-  // the retry makes it safe when one happens.
-  for (let attempt = 0; attempt < 5; attempt += 1) {
-    const code = makeCode();
-    if (await findByCode(code)) continue;
-    const row = {
-      code,
-      wallet_address: wallet,
-      market_address: marketAddress,
-      market_id: marketId,
-      side,
-      stake_usdc: stake,
-      locked_odds_milli: lockedOddsMilli,
-      threshold_usd: threshold,
-      close_ts: closeTs,
-      expires_at: new Date(closeTs * 1000).toISOString(),
-      copied_count: 0,
-    };
-    const saved = await sb('share_codes', 'POST', row);
-    const savedRow = Array.isArray(saved) ? saved[0] ?? row : row;
-    return publicShare(savedRow);
-  }
-  throw new Error('Could not make a share code, try again');
+  // Single bet sharing is removed. Share codes are only for
+  // multi bet slips now, so no new single code is ever made.
+  throw new Error('Single bet sharing is removed. Share codes are only for multi bet slips.');
 }
 
 async function resolveShare(codeRaw: unknown): Promise<any> {
@@ -607,6 +506,9 @@ async function copyShare(codeRaw: unknown): Promise<any> {
   const code = cleanCode(codeRaw);
   const row = await findByCode(code);
   if (!row) throw new Error('Share code not found');
+  // Single bet sharing is removed, so a single code cannot be
+  // copied any more, even though its row is still in the table.
+  if (row.is_multi !== true) throw new Error('Share code not found');
   const next = Number(row.copied_count ?? 0) + 1;
   await sb(`share_codes?code=eq.${encodeURIComponent(code)}`, 'PATCH', { copied_count: next });
   return { code, copied_count: next };

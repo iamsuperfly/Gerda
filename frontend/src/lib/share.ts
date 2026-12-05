@@ -6,14 +6,15 @@
 // a shared bet holds nothing private: market, side, stake, odds
 // and threshold are all public on chain anyway.
 //
-// A share code is for copying one bet, nothing else. There is no
+// A share code is for copying one multi bet slip, nothing else.
+// Single bet sharing was removed on 5 Dec 2026. There is no
 // referral recording here: referred_by is a per-user code given
 // at sign-up, in the user registration step, and there is no
 // incentive on either code for now.
 //
 // On localhost there is no Vercel function, so these calls return
 // null and the page carries on without share codes.
-import type { BetInput, MultiBetInput, ServerAuth } from './mybets';
+import type { MultiBetInput, ServerAuth } from './mybets';
 
 export interface ShareRow {
   code: string;
@@ -92,23 +93,6 @@ export async function callShareDetailed(
   }
 }
 
-export async function createShare(
-  auth: ServerAuth,
-  bet: BetInput,
-  txSignature?: string,
-  positionAddress?: string,
-): Promise<ShareRow | null> {
-  const data = await callShare({
-    action: 'create',
-    ...auth,
-    bet,
-    tx_signature: txSignature ?? null,
-    position_address: positionAddress ?? null,
-  });
-  if (!data || !data.share) return null;
-  return data.share as ShareRow;
-}
-
 // Share a whole multi bet slip with one code. The link is the
 // same shape, /bet/<code>, and Copy this slip fills the whole
 // slip, not one bet. No referral recording here either: a share
@@ -179,10 +163,4 @@ export async function copyShare(code: string): Promise<number | null> {
   const data = await callShare({ action: 'copy', code });
   if (!data || typeof data.copied_count !== 'number') return null;
   return data.copied_count;
-}
-
-export async function listMyShares(auth: ServerAuth): Promise<ShareRow[] | null> {
-  const data = await callShare({ action: 'list', ...auth });
-  if (!data || !Array.isArray(data.shares)) return null;
-  return data.shares as ShareRow[];
 }

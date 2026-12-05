@@ -92,9 +92,7 @@ import {
 import {
   copyShare,
   createMultiShareDetailed,
-  createShare,
   extractShareCode,
-  listMyShares,
   resolveShare,
   type ShareRow,
 } from './lib/share';
@@ -106,18 +104,6 @@ import {
   type Session,
   type SignedIn,
 } from './lib/auth';
-
-// A market id is a series base plus an epoch count: 1000000 is
-// 30m, 2000000 is 1h, 3000000 is 4h, 4000000 is 1d, parimutuel,
-// and 5000000 to 8000000 are the same four series, house mode.
-// A shared bet only carries its market id, so this finds which
-// series its market belongs to, so Copy this bet can switch the
-// bet card to that series.
-function seriesIndexForMarketId(marketId: number): number {
-  const base = Math.floor(marketId / 1000000) * 1000000;
-  const idx = base >= 5000000 ? (base - 5000000) / 1000000 : (base - 1000000) / 1000000;
-  return Math.min(3, Math.max(0, idx));
-}
 
 // All eight series the keeper creates, house and parimutuel,
 // 30m, 1h, 4h, 1d. The picker only shows the four house series,
@@ -282,6 +268,9 @@ export default function App() {
     { row: BetRow; market: ReturnType<typeof decodeMarket>; position: ReturnType<typeof decodePosition> }[]
   >([]);
   const myBetsInFlight = useRef(false);
+  // My bets filter: All bets, Single bets or Multi bets.
+  // Default All, so single bets and multi slips show together.
+  const [betsFilter, setBetsFilter] = useState<'all' | 'single' | 'multi'>('all');
   // The full repair scan runs once per wallet per page session,
   // not on every 30 second reload, because it reads all eight
   // series. The selected series diff below runs every load.
@@ -310,14 +299,19 @@ export default function App() {
     const m = window.location.pathname.match(/^\/bet\/([A-Za-z0-9]{6,10})\/?$/);
     return m ? m[1].toUpperCase() : null;
   });
+  // /profile is a profile-only page, like /bet/<code> is a shared-bet
+  // page. On /profile the profile shows even with no wallet, with
+  // the connect prompt. On / the profile stays hidden until a
+  // wallet is connected.
+  const [isProfilePage] = useState(() => {
+    if (typeof window === 'undefined') return false;
+    return /^\/profile\/?$/.test(window.location.pathname);
+  });
   const [pasteInput, setPasteInput] = useState('');
   const [pasteError, setPasteError] = useState(false);
   const [sharedBet, setSharedBet] = useState<ShareRow | null>(null);
   const [sharedBetMissing, setSharedBetMissing] = useState(false);
-  const [sharedMarket, setSharedMarket] = useState<ReturnType<typeof decodeMarket> | null>(null);
   const [copiedShared, setCopiedShared] = useState(false);
-  const [shareForCurrent, setShareForCurrent] = useState<ShareRow | null>(null);
-  const [shareByMarket, setShareByMarket] = useState<Record<string, ShareRow>>({});
   const [shareBusy, setShareBusy] = useState(false);
   // Multi bet slip. One slip, several picks, one stake, combined
   // odds multiply, max payout 100 USDC. Tapping Add to slip on a
@@ -974,7 +968,6 @@ export default function App() {
     if (!sharedCode) return;
     let stop = false;
     setSharedBet(null);
-    setSharedMarket(null);
     setSharedBetMissing(false);
     resolveShare(sharedCode)
       .then(async (shared) => {
@@ -984,14 +977,6 @@ export default function App() {
           return;
         }
         setSharedBet(shared);
-        try {
-          const conn = makeConnection();
-          const addr = new PublicKey(shared.market_address);
-          const info = await fetchAccountInfoWithRetry(conn, addr, 1);
-          if (!stop && info) setSharedMarket(decodeMarket(addr, info.data));
-        } catch {
-          // Keep the saved bet, the page shows it anyway.
-        }
       })
       .catch(() => {
         if (!stop) setSharedBetMissing(true);
@@ -1000,6 +985,22 @@ export default function App() {
       stop = true;
     };
   }, [sharedCode]);
+
+  // A shared multi slip is done once its own slip is claimed,
+  // cashed out, refunded or lost. The shared card then only shows
+  // an old slip, so clear it. My bets keep the slip, only the
+  // shared view goes. A slip that is not yours never matches a
+  // row here, so it is never cleared this way.
+  useEffect(() => {
+    if (!sharedBet?.is_multi || !sharedBet.multi_address) return;
+    const mine = myMultis.find((m) => m.row.multi_address === sharedBet.multi_address);
+    if (mine && ['claimed', 'cashed_out', 'refunded', 'lost'].includes(mine.row.status)) {
+      clearSharedBet();
+    }
+    // clearSharedBet is left out of the deps on purpose: it is
+    // rebuilt every render, and this only needs to run when the
+    // shared bet or My multi bets change.
+  }, [myMultis, sharedBet]);
 
   // Save a bet that just landed, so My bets can show it from
   // Supabase next time, with no chain scan. The odds are read
@@ -1035,91 +1036,6 @@ export default function App() {
     }
   }
 
-  // Make a share code for the bet on the current market. The
-  // server checks the position on chain first, so a code cannot
-  // be made for a bet that never landed. One code per wallet and
-  // market, making one twice returns the first code.
-  async function shareCurrentBet(): Promise<void> {
-    if (!publicKey || !market || !position) {
-      setNotice('Connect a wallet first.');
-      return;
-    }
-    const auth = await getAuth();
-    if (!auth) {
-      setNotice('Connect a wallet first.');
-      return;
-    }
-    setShareBusy(true);
-    try {
-      const [posAddr] = positionPda(market.address, publicKey);
-      const bet: BetInput = {
-        market_address: market.address.toBase58(),
-        market_id: Number(marketId),
-        series: series.label,
-        mode: market.mode,
-        side: position.side,
-        stake_usdc: positionStakeUsdc,
-        locked_odds_milli: position.lockedOddsMilli > 0 ? position.lockedOddsMilli : null,
-        threshold_usd: Number(market.thresholdMicroUsd) / 1000000,
-        close_ts: Number(market.closeTs),
-      };
-      const shared = await createShare(auth, bet, undefined, posAddr.toBase58());
-      if (shared) setShareForCurrent(shared);
-      else setNotice('Could not make a share link, try again.');
-    } finally {
-      setShareBusy(false);
-    }
-  }
-
-  // Make a share code for one of My bets. An existing code for
-  // that market is reused, so the same bet never gets two codes.
-  async function shareMyBet(row: BetRow): Promise<void> {
-    if (!publicKey) return;
-    const auth = await getAuth();
-    if (!auth) return;
-    setShareBusy(true);
-    try {
-      const existing = await listMyShares(auth);
-      const found = existing?.find((s) => s.market_address === row.market_address && !s.is_multi);
-      if (found) {
-        setShareByMarket((prev) => ({ ...prev, [row.market_address]: found }));
-        return;
-      }
-      const [posAddr] = positionPda(new PublicKey(row.market_address), publicKey);
-      const bet: BetInput = {
-        market_address: row.market_address,
-        market_id: row.market_id,
-        series: row.series,
-        mode: row.mode,
-        side: row.side,
-        stake_usdc: row.stake_usdc,
-        locked_odds_milli: row.locked_odds_milli,
-        threshold_usd: row.threshold_usd,
-        close_ts: row.close_ts,
-      };
-      const shared = await createShare(auth, bet, undefined, posAddr.toBase58());
-      if (shared) setShareByMarket((prev) => ({ ...prev, [row.market_address]: shared }));
-      else setNotice('Could not make a share link, try again.');
-    } finally {
-      setShareBusy(false);
-    }
-  }
-
-  // Copy a shared bet into the bet card: same side, same stake,
-  // and the bet card switched to the shared bet's series, so the
-  // copy lands on the same market. The odds are the current odds,
-  // not the odds the sharer got, and the page says so when they
-  // have moved. The copy is counted on the server.
-  async function copySharedBet(): Promise<void> {
-    if (!sharedBet) return;
-    await copyShare(sharedBet.code);
-    setCopiedShared(true);
-    setBetSide(sharedBet.side);
-    setBetAmount(String(sharedBet.stake_usdc));
-    setDuration(seriesIndexForMarketId(sharedBet.market_id));
-    document.getElementById('bet')?.scrollIntoView({ behavior: 'smooth' });
-  }
-
   // Copy a shared multi bet slip into the slip: every leg whose
   // market is still open, at the odds the slip was shared at.
   // The odds lock again when the slip is placed, at the current
@@ -1150,6 +1066,24 @@ export default function App() {
       setNotice('Some picks in this slip had already closed, so only the open ones were copied.');
     }
     document.getElementById('slip')?.scrollIntoView({ behavior: 'smooth' });
+  }
+
+  // Clear the shared bet view: the shared card goes away, the
+  // paste box is emptied, and the address goes back to / (or
+  // /profile on the profile page), with no reload. My bets are
+  // never touched, only the shared / pasted code view. This is
+  // also what clears the view once a shared slip is done: placed,
+  // claimed, cashed out or finished.
+  function clearSharedBet(): void {
+    setSharedBet(null);
+    setSharedBetMissing(false);
+    setSharedCode(null);
+    setCopiedShared(false);
+    setPasteInput('');
+    setPasteError(false);
+    if (typeof window !== 'undefined') {
+      window.history.pushState(null, '', isProfilePage ? '/profile' : '/');
+    }
   }
 
   // Add the current market to the slip, at the live house odds
@@ -1440,18 +1374,23 @@ export default function App() {
         await recordJustPlacedMulti(sig);
         setSlipLegs([]);
         setMultiConfirm(false);
+        // The slip came from a shared code, so the shared card
+        // is done now that the bet is placed.
+        if (copiedShared) clearSharedBet();
       }
       if (label === 'Cash out' && market) await recordCashOutNow(cashOutValue);
       if (label === 'Cash out multi' && targetMultiAddress) {
         const row = myMultis.find((m) => m.row.multi_address === targetMultiAddress)?.row;
         if (row) await recordMultiCashOutNow(row, multiCashOutValue ?? null);
         setMultiCashOutConfirm(null);
+        if (sharedBet?.multi_address === targetMultiAddress) clearSharedBet();
       }
       if (label === 'Claim' && targetMarket) await refreshSavedBet(targetMarket);
       if (label === 'Claim' && !targetMarket && market) await refreshSavedBet(market);
       if (label === 'Claim multi' && targetMultiAddress) {
         const auth = await getAuth();
         if (auth) await refreshMultiBet(auth, targetMultiAddress);
+        if (sharedBet?.multi_address === targetMultiAddress) clearSharedBet();
       }
       await loadMarket();
       await loadMyBets();
@@ -1635,6 +1574,332 @@ export default function App() {
     ? `SOL $${livePrice.priceUsd.toFixed(2)}${pctText ? ` (${pctText})` : ''}  |  YES ${yesOdds}%  |  NO ${noOdds}%  |  THRESHOLD $${threshold !== null ? threshold.toFixed(2) : '?'}  |  CLOSES IN ${formatTimeLeft(timeLeft)}  |  `
     : `${priceError || 'LOADING LIVE SOL PRICE'}  |  `;
 
+  // Your profile and My bets, kept together. On /
+  // they show only once a wallet is connected. On /profile they
+  // show always, with the connect prompt when no wallet is there.
+  const profileGroup = (
+    <>
+      {(isProfilePage || publicKey) && (
+      <section className="card" id="profile">
+        <h2>Your profile</h2>
+        {!publicKey && (
+          <div>
+            <p>Connect your wallet to see your profile.</p>
+            <p>Your profile shows your bets, wins, and USDC balance. Connect to view them.</p>
+          </div>
+        )}
+        {publicKey && !signedIn && (
+          <div>
+            <p>Sign in to Gerda to save your bets and get your referral code. Sign a message to show this wallet is yours. No password, no email, no gas, nothing to pay.</p>
+            <label>Referral code (optional)</label>
+            <input
+              value={referralInput}
+              onChange={(e) => setReferralInput(e.target.value.toUpperCase())}
+              placeholder="Code from a friend, if you have one"
+            />
+            <button className="btn green" disabled={!!accountBusy} onClick={signInNow}>
+              {accountBusy ? 'Working' : 'Sign in to Gerda'}
+            </button>
+            <p>Your referral code is given at sign-up, once, and it stays yours. It is not a share code, and there is no reward on it for now.</p>
+          </div>
+        )}
+        {publicKey && signedIn && (
+          <div>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 12, marginBottom: 16 }}>
+              <div className="logo" style={{ flexShrink: 0 }}>GERDA</div>
+              <div style={{ minWidth: 0 }}>
+                <p className="mono" style={{ margin: 0 }}>Wallet</p>
+                <p className="mono" style={{ margin: 0, overflowWrap: 'anywhere', color: '#000', fontWeight: 700 }}>
+                  {signedIn.profile.wallet_address}
+                </p>
+              </div>
+            </div>
+            {profileLoading && (
+              <p>Updating your profile...</p>
+            )}
+            <div className="counters">
+              <div className="counter">
+                <div className="big">{signedIn.profile.total_bets}</div>
+                <div className="lbl">Bets</div>
+              </div>
+              <div className="counter">
+                <div className="big">{signedIn.profile.total_wins}</div>
+                <div className="lbl">Won</div>
+              </div>
+              <div className="counter">
+                <div className="big">{signedIn.profile.total_losses}</div>
+                <div className="lbl">Lost</div>
+              </div>
+              <div className="counter">
+                <div className="big">{signedIn.profile.total_cashed_out}</div>
+                <div className="lbl">Cashed out</div>
+              </div>
+              <div className="counter">
+                <div className="big">{signedIn.profile.total_volume_usdc.toFixed(2)}</div>
+                <div className="lbl">USDC staked</div>
+              </div>
+              <div className="counter">
+                <div className="big">{signedIn.profile.total_won_usdc.toFixed(2)}</div>
+                <div className="lbl">USDC won</div>
+              </div>
+              <div className="counter">
+                <div className="big">{walletUsdcKnown ? (walletUsdc !== null ? walletUsdc.toFixed(2) : 'Not found') : 'Loading'}</div>
+                <div className="lbl">Wallet balance (USDC)</div>
+              </div>
+              <div className="counter">
+                <div className="big">
+                  {signedIn.profile.total_wins + signedIn.profile.total_losses > 0
+                    ? `${Math.round((signedIn.profile.total_wins / (signedIn.profile.total_wins + signedIn.profile.total_losses)) * 100)}%`
+                    : 'No bets yet'}
+                </div>
+                <div className="lbl">Win rate</div>
+              </div>
+            </div>
+            <p>Your referral code: {signedIn.profile.referral_code ?? 'Not set yet'}{' '}
+              {signedIn.profile.referral_code && (
+                <button className="btn" type="button" onClick={() => copyCode(signedIn.profile.referral_code as string)}>Copy code</button>
+              )}
+            </p>
+            {signedIn.profile.referred_by && (
+              <p>Signed up with a referral code.</p>
+            )}
+            <button className="btn" type="button" onClick={refreshProfile}>Refresh</button>{' '}
+            <button className="btn" type="button" onClick={signOutNow}>Sign out</button>
+            <p className="mono">Stats are counted from your saved bets in Gerda, not from the chain, so they load fast. USDC won is what your winning bets paid. Wallet balance is your USDC balance on Solana devnet.</p>
+          </div>
+        )}
+      </section>
+      )}
+      {publicKey && (myBets.length > 0 || myMultis.length > 0) && (
+        <section className="card" id="mybets">
+          <h2>My bets</h2>
+          <p>All your bets, newest first. Claim your winnings here, even after the next market has started.</p>
+          <label>Show</label>
+          <select value={betsFilter} onChange={(e) => setBetsFilter(e.target.value as 'all' | 'single' | 'multi')} aria-label="Show bets">
+            <option value="all">All bets</option>
+            <option value="single">Single bets</option>
+            <option value="multi">Multi bets</option>
+          </select>
+          {betsFilter !== 'multi' && (
+            <>
+              {myBets.length === 0 && (<p>No single bets yet.</p>)}
+          {myBets.map(({ row, market: prev, position: prevPos }) => {
+            const prevStake = Number(prevPos.amountYes + prevPos.amountNo) / 1000000;
+            const prevOdds = prevPos.lockedOddsMilli > 0 ? prevPos.lockedOddsMilli / 1000 : null;
+            const prevWon = prev.status === 1 && prev.winningSide === prevPos.side;
+            const prevCashedOut = row.status === 'cashed_out';
+            const prevNoWinner = prev.mode !== MODE_HOUSE && prev.status === 1 &&
+              ((prev.winningSide === SIDE_YES && prev.totalYes === 0n) ||
+                (prev.winningSide === SIDE_NO && prev.totalNo === 0n));
+            // House payout is capped at 100 USDC, the only safety.
+            // Parimutuel winners split the pot, no cap there.
+            const prevPayout = row.payout_usdc !== null
+              ? (prev.mode === MODE_HOUSE ? Math.min(row.payout_usdc, HOUSE_MAX_PAYOUT_USDC) : row.payout_usdc)
+              : prevWon && prevOdds !== null ? (prev.mode === MODE_HOUSE ? cappedPayoutFor(prevStake, prevOdds) : payoutFor(prevStake, prevOdds)) : null;
+            const prevCanSettle = prev.status === 0 && nowSecs >= Number(prev.closeTs) &&
+              nowSecs <= Number(prev.closeTs) + RESOLVE_WINDOW;
+            // Claim only pays a winner, or a refund when no one bet
+            // on the winning side. A lost bet claims nothing, so
+            // its Claim button stays disabled and never sends a
+            // claim transaction. A saved row that already says lost
+            // or claimed is never a refund, even though a saved
+            // stub market has zero totals on both sides.
+            const prevIsRefund = !prevWon && prevNoWinner &&
+              row.status !== 'lost' && row.status !== 'claimed';
+            const prevCanClaim = prev.status === 1 && !prevPos.claimed &&
+              (prevWon || prevIsRefund);
+            return (
+              <div key={prev.address.toBase58()} style={{ borderTop: '1px solid #333', paddingTop: 12, marginTop: 12 }}>
+                <h3 style={{ marginBottom: 4 }}>{prev.question}</h3>
+                <p>Closed: {new Date(Number(prev.closeTs) * 1000).toLocaleString()} · Threshold: {microUsdToUsd(prev.thresholdMicroUsd)}</p>
+                <p>Your bet: {prevPos.side === SIDE_YES ? 'Yes' : 'No'} {prevStake.toFixed(2)} USDC{prevOdds !== null ? ` at ${formatOdds(prevOdds)}` : ''}</p>
+                {prevCashedOut ? (
+                  <p>Result: you cashed out{row.cashout_usdc !== null && row.cashout_usdc !== undefined ? ` for ${row.cashout_usdc.toFixed(2)} USDC` : ''}.</p>
+                ) : prev.status === 1 ? (
+                  <p>Result: {prev.winningSide === SIDE_YES ? 'Yes' : 'No'} won at {microUsdToUsd(prev.resolvedPriceMicroUsd)}. {prevIsRefund ? 'No one bet on the winning side, so you get a full refund.' : prevWon ? (prevPayout !== null ? `You won ${prevPayout.toFixed(2)} USDC.` : 'You won.') : 'You lost.'}{prevPos.claimed ? ' Claimed.' : ''}</p>
+                ) : null}
+                {!prevCashedOut && prev.status === 0 && (
+                  <p>Result: waiting to settle.</p>
+                )}
+                <button className="btn" disabled={!publicKey || !!busy || !prevCanSettle} onClick={() => resolveMarket(prev)}>Settle</button>{' '}
+                <button className="btn green" disabled={!publicKey || !!busy || !prevCanClaim} onClick={() => { if (!prevCanClaim) return; run('Claim', async () => { return new Transaction().add(await claimIx(publicKey!, prev.address, prev.mode)); }, prev); }}>{prevIsRefund ? 'Claim refund' : 'Claim winnings'}</button>{' '}
+              </div>
+            );
+          })}
+            </>
+          )}
+          {betsFilter !== 'single' && (
+            <>
+              <h3>Multi bets</h3>
+              {myMultis.length === 0 && (<p>No multi bets yet.</p>)}
+          {myMultis.map(({ row, legs }) => {
+            const results = legs.map(({ leg, market: legMarket }) =>
+              legMarket
+                ? legResult(legMarket.status, legMarket.winningSide, leg.side)
+                : (leg.result as 'pending' | 'won' | 'lost' | 'void'),
+            );
+            const progress = multiProgress(results);
+            const multiCanClaim =
+              progress.allWon && !row.claimed && row.status !== 'claimed' && row.status !== 'cashed_out';
+            const multiPayout =
+              row.payout_usdc !== null && row.payout_usdc !== undefined
+                ? row.payout_usdc
+                : row.capped_payout_usdc;
+            // Cash out, whole slip, while every leg market is still
+            // open. Current combined odds come from the live price
+            // and each leg market, same formula as the program, no
+            // sentiment, because the program does not take it.
+            const multiLockedCombined = row.legs.reduce(
+              (acc, l) => acc * ((l.locked_odds_milli ?? 0) / 1000),
+              1,
+            );
+            const multiCurrentOdds = legs.map(({ leg, market: legMarket }) => {
+              if (!legMarket || !livePrice) return null;
+              const timeLeftLeg = Number(legMarket.closeTs) - nowSecs;
+              if (timeLeftLeg <= 0) return null;
+              const o = houseOdds({
+                livePriceUsd: livePrice.priceUsd,
+                thresholdUsd: Number(legMarket.thresholdMicroUsd) / 1000000,
+                timeLeftSecs: timeLeftLeg,
+                totalYesUsdc: Number(legMarket.totalYes) / 1000000,
+                totalNoUsdc: Number(legMarket.totalNo) / 1000000,
+              });
+              return leg.side === SIDE_YES ? o.yesOdds : o.noOdds;
+            });
+            const multiCurrentCombined = multiCurrentOdds.some((o) => o === null)
+              ? null
+              : combinedOdds(multiCurrentOdds as number[]);
+            const multiCashOutValue =
+              multiCurrentCombined !== null && row.capped_payout_usdc !== null && row.capped_payout_usdc !== undefined
+                ? multiCashOutFor(row.stake_usdc, multiLockedCombined, multiCurrentCombined, row.capped_payout_usdc)
+                : null;
+            const multiAllOpen = legs.every(
+              ({ market: legMarket }) =>
+                legMarket !== null && legMarket.status === 0 && Number(legMarket.closeTs) > nowSecs,
+            );
+            const multiCanCashOut =
+              row.status === 'open' && multiAllOpen && multiCashOutValue !== null && multiCashOutValue > 0;
+            return (
+              <div key={row.multi_address} style={{ borderTop: '1px solid #333', paddingTop: 12, marginTop: 12 }}>
+                <h3 style={{ marginBottom: 4 }}>Multi bet, {row.legs.length} picks</h3>
+                <p>Stake {row.stake_usdc.toFixed(2)} USDC{row.combined_odds_milli !== null && row.combined_odds_milli !== undefined ? ` · Total odds ${formatOdds(row.combined_odds_milli / 1000)}` : ''}{row.capped_payout_usdc !== null && row.capped_payout_usdc !== undefined ? ` · You could win ${row.capped_payout_usdc.toFixed(2)} USDC` : ''}</p>
+                {legs.map(({ leg, market: legMarket }, i) => {
+                  const legCanSettle =
+                    legMarket !== null && legMarket.status === 0 &&
+                    nowSecs >= Number(legMarket.closeTs) &&
+                    nowSecs <= Number(legMarket.closeTs) + RESOLVE_WINDOW;
+                  return (
+                    <div key={leg.market_address}>
+                      <p>Will SOL close above ${leg.threshold_usd.toFixed(2)} in {leg.series}? {leg.side === SIDE_YES ? 'Yes' : 'No'} {leg.locked_odds_milli !== null && leg.locked_odds_milli !== undefined ? formatOdds(leg.locked_odds_milli / 1000) : ''} · {results[i] === 'won' ? 'Won' : results[i] === 'lost' ? 'Lost' : results[i] === 'void' ? 'Void, market cancelled' : 'Waiting for result'}</p>
+                      {legCanSettle && legMarket && (
+                        <button className="btn" disabled={!publicKey || !!busy} onClick={() => resolveMarket(legMarket)}>Settle</button>
+                      )}
+                    </div>
+                  );
+                })}
+                {row.status === 'claimed' ? (
+                  <p>Result: claimed{multiPayout !== null && multiPayout !== undefined ? ` ${multiPayout.toFixed(2)} USDC` : ''}.</p>
+                ) : row.status === 'cashed_out' ? (
+                  <p>Result: you cashed out{row.cashout_usdc !== null && row.cashout_usdc !== undefined ? ` for ${row.cashout_usdc.toFixed(2)} USDC` : ''}.</p>
+                ) : row.status === 'refunded' ? (
+                  <p>Result: all picks were void, so you got your stake back.</p>
+                ) : row.status === 'lost' ? (
+                  <p>Result: {progressText(progress)}</p>
+                ) : (
+                  <p>Result: {progressText(progress)}</p>
+                )}
+                {multiCanCashOut && multiCashOutValue !== null && (
+                  <div>
+                    {!multiCashOutConfirm || multiCashOutConfirm !== row.multi_address ? (
+                      <button className="btn" disabled={!publicKey || !!busy} onClick={() => setMultiCashOutConfirm(row.multi_address)}>
+                        Cash out for {multiCashOutValue.toFixed(2)} USDC
+                      </button>
+                    ) : (
+                      <div>
+                        <p>Confirm cash out for {multiCashOutValue.toFixed(2)} USDC? Cash out now and that is it, you cannot claim later.</p>
+                        <button
+                          className="btn amber"
+                          disabled={!publicKey || !!busy}
+                          onClick={() => {
+                            run(
+                              'Cash out multi',
+                              async () => {
+                                const tx = new Transaction().add(
+                                  await cashOutMultiIx(
+                                    publicKey!,
+                                    new PublicKey(row.multi_address),
+                                    row.legs.map((l) => new PublicKey(l.market_address)),
+                                  ),
+                                );
+                                return tx;
+                              },
+                              undefined,
+                              row.multi_address,
+                              multiCashOutValue,
+                            );
+                          }}
+                        >
+                          {busy === 'Cash out multi' ? 'Working' : 'Yes, cash out now'}
+                        </button>{' '}
+                        <button className="btn" type="button" disabled={!!busy} onClick={() => setMultiCashOutConfirm(null)}>Keep my slip</button>
+                      </div>
+                    )}
+                  </div>
+                )}{' '}
+                <button
+                  className="btn green"
+                  disabled={!publicKey || !!busy || !multiCanClaim}
+                  onClick={() => {
+                    if (!multiCanClaim) return;
+                    run(
+                      'Claim multi',
+                      async () => {
+                        const tx = new Transaction().add(
+                          await claimMultiIx(
+                            publicKey!,
+                            new PublicKey(row.multi_address),
+                            row.legs.map((l) => new PublicKey(l.market_address)),
+                          ),
+                        );
+                        return tx;
+                      },
+                      undefined,
+                      row.multi_address,
+                    );
+                  }}
+                >
+                  Claim winnings
+                </button>{' '}
+                <button className="btn" disabled={!publicKey || !!shareBusy} onClick={() => shareMyMulti(row)}>Share</button>
+                {multiShareByAddress[row.multi_address] && (
+                  <p>Share link: {multiShareByAddress[row.multi_address].link} <button className="btn" type="button" onClick={() => copyLink(multiShareByAddress[row.multi_address].link)}>Copy link</button></p>
+                )}
+              </div>
+            );
+          })}
+            </>
+          )}
+        </section>
+      )}
+    </>
+  );
+
+  // /profile is a profile-only page: header with the wallet connect
+  // button, a way back to betting, then Your profile and My bets.
+  // Nothing else from the betting page is shown.
+  if (isProfilePage) {
+    return (
+      <div className="page">
+        <header className="topbar">
+          <div className="logo">GERDA<small>SOLANA PREDICTION MARKET</small></div>
+          <div className="walletbtn"><WalletMultiButton /></div>
+        </header>
+        <p style={{ marginTop: 16 }}><a href="/">Back to betting</a></p>
+        {profileGroup}
+      </div>
+    );
+  }
+
   return (
     <div className="page">
       <header className="topbar">
@@ -1667,21 +1932,14 @@ export default function App() {
         <section className="card" id="shared">
           <h2>Shared bet</h2>
           <p>That code was not found, check it and try again.</p>
+          <button className="btn" type="button" onClick={clearSharedBet}>Close</button>
         </section>
       )}
 
       {sharedBet && (() => {
-        const sharedSeries = SERIES[seriesIndexForMarketId(sharedBet.market_id)];
-        const sharedExpired = sharedBet.expired ?? nowSecs >= sharedBet.close_ts;
-        const sharedResolved = sharedBet.market_status === 1 || sharedMarket?.status === 1;
-        const sharedWinningSide = sharedBet.winning_side ?? sharedMarket?.winningSide ?? null;
-        const sharedResolvedPrice = sharedBet.resolved_price_usd ?? (sharedMarket ? Number(sharedMarket.resolvedPriceMicroUsd) / 1000000 : null);
-        const sharedIsCurrentMarket = market !== null && market.address.toBase58() === sharedBet.market_address;
-        const sharedCurrentOdds = sharedIsCurrentMarket && house !== null
-          ? sharedBet.side === SIDE_YES ? house.yesOdds : house.noOdds
-          : null;
-        const sharedOddsMoved = sharedBet.locked_odds_milli !== null && sharedBet.locked_odds_milli !== undefined &&
-          sharedCurrentOdds !== null && Math.abs(sharedCurrentOdds - sharedBet.locked_odds_milli / 1000) >= 0.01;
+        // Single bet sharing is removed, so the only shared bet
+        // shown here is a multi slip. Its legs carry everything
+        // the copy needs, no market or odds read is needed here.
         if (sharedBet.is_multi && sharedBet.legs) {
           const lastClose = Math.max(...sharedBet.legs.map((l) => l.close_ts));
           const sharedMultiExpired = sharedBet.expired ?? nowSecs >= lastClose;
@@ -1692,6 +1950,7 @@ export default function App() {
               {sharedBet.legs.map((l) => (
                 <p key={l.market_address}>Will SOL close above ${l.threshold_usd.toFixed(2)} in {l.series}? {l.side === SIDE_YES ? 'Yes' : 'No'} {l.locked_odds_milli !== null && l.locked_odds_milli !== undefined ? formatOdds(l.locked_odds_milli / 1000) : ''} · Closes {new Date(l.close_ts * 1000).toLocaleString()}</p>
               ))}
+              <button className="btn" type="button" onClick={clearSharedBet}>Close</button>
               {!sharedMultiExpired && (
                 <div>
                   <button className="btn green" disabled={!!busy} onClick={copySharedMulti}>
@@ -1707,7 +1966,7 @@ export default function App() {
                 </div>
               )}
               {sharedMultiExpired && (
-                <p>This slip has closed. The result will show under My multi bets once it settles.</p>
+                <p>This slip has closed. The result will show under My bets once it settles.</p>
               )}
             </section>
           );
@@ -1715,41 +1974,15 @@ export default function App() {
         return (
           <section className="card" id="shared">
             <h2>Shared bet</h2>
-            <h3 style={{ marginBottom: 4 }}>Will SOL close above ${sharedBet.threshold_usd.toFixed(2)} in {sharedSeries.label}?</h3>
-            <p>{sharedBet.side === SIDE_YES ? 'Yes' : 'No'} {sharedBet.stake_usdc.toFixed(2)} USDC{sharedBet.locked_odds_milli !== null && sharedBet.locked_odds_milli !== undefined ? ` at ${formatOdds(sharedBet.locked_odds_milli / 1000)}` : ''} · Threshold: ${sharedBet.threshold_usd.toFixed(2)} · Closes: {new Date(sharedBet.close_ts * 1000).toLocaleString()}</p>
-            {!sharedExpired && !sharedResolved && (
-              <p>Time left: {formatTimeLeft(sharedBet.close_ts - nowSecs)} · Shared {sharedBet.copied_count} {sharedBet.copied_count === 1 ? 'time' : 'times'}.</p>
-            )}
-            {sharedResolved && sharedWinningSide !== null && (
-              <p>Result: {sharedWinningSide === SIDE_YES ? 'Yes' : 'No'} won{sharedResolvedPrice !== null ? ` at $${sharedResolvedPrice.toFixed(2)}` : ''}. {sharedWinningSide === sharedBet.side ? 'This shared bet won.' : 'This shared bet lost.'}</p>
-            )}
-            {sharedExpired && !sharedResolved && (
-              <p>This market has closed. The result will show here once it settles.</p>
-            )}
-            {!sharedExpired && !sharedResolved && (
-              <div>
-                <button className="btn green" disabled={!!busy} onClick={copySharedBet}>
-                  Copy this bet
-                </button>
-                <p>Copy this bet fills in the same side and stake, {sharedBet.stake_usdc.toFixed(2)} USDC on {sharedBet.side === SIDE_YES ? 'Yes' : 'No'}, at the current odds.</p>
-                {sharedOddsMoved && sharedCurrentOdds !== null && sharedBet.locked_odds_milli !== null && (
-                  <p>The odds have moved since this bet was shared. It was {formatOdds(sharedBet.locked_odds_milli / 1000)}, now it is {formatOdds(sharedCurrentOdds)}.</p>
-                )}
-                {copiedShared && (
-                  <p>Copied. Your bet card is filled in with the same side and stake, at the current odds.</p>
-                )}
-                {!publicKey && (
-                  <p>Connect a wallet to place this bet.</p>
-                )}
-              </div>
-            )}
+            <p>Single bet sharing is removed. Share codes now only work for multi bet slips.</p>
+            <button className="btn" type="button" onClick={clearSharedBet}>Close</button>
           </section>
         );
       })()}
 
       <section className="card" id="paste-code">
         <h2>Paste a code</h2>
-        <p>Got a shared bet? Paste the code, or the whole link, and the bet loads here.</p>
+        <p>Got a shared multi bet slip? Paste the code, or the whole link, and the slip loads here.</p>
         <input
           value={pasteInput}
           onChange={(e) => { setPasteInput(e.target.value); setPasteError(false); }}
@@ -1801,6 +2034,9 @@ export default function App() {
         <p className="meta">{livePrice ? `Source: ${livePrice.source}, updated ${livePrice.ageSeconds}s ago` : (priceError || 'Loading live price, retrying every 10 seconds.')}</p>
         <p style={{ fontFamily: 'Georgia, serif', margin: '10px 0 0' }}>{displayQuestion}{threshold !== null ? ` Threshold $${threshold.toFixed(2)}, strictly above means Yes wins.` : ''}</p>
       </section>
+      {profileGroup}
+
+
       </div>
       <div className="col-side">
       <section className="card" id="market">
@@ -1832,16 +2068,6 @@ export default function App() {
             )}
             {position && (
               <p>Your bet: {position.side === SIDE_YES ? 'Yes' : 'No'} {baseUnitsToUsdc(position.amountYes + position.amountNo)} USDC{isHouse && lockedOdds !== null ? ` at ${formatOdds(lockedOdds)}, pays ${cappedPayoutFor(positionStakeUsdc, lockedOdds).toFixed(2)} USDC if ${position.side === SIDE_YES ? 'Yes' : 'No'} wins${isPayoutCapped(positionStakeUsdc, lockedOdds) ? ` (payout capped at ${HOUSE_MAX_PAYOUT_USDC} USDC)` : ''}` : ''}{position.claimed ? ' · Claimed' : ''}</p>
-            )}
-            {position && (
-              <div>
-                <button className="btn" disabled={!publicKey || !!shareBusy} onClick={shareCurrentBet}>
-                  {shareBusy ? 'Working' : 'Share this bet'}
-                </button>
-                {shareForCurrent && shareForCurrent.market_address === market.address.toBase58() && (
-                  <p>Share link: {shareForCurrent.link} <button className="btn" type="button" onClick={() => copyLink(shareForCurrent.link)}>Copy link</button></p>
-                )}
-              </div>
             )}
           </div>
         )}
@@ -2022,302 +2248,6 @@ export default function App() {
         </section>
       )}
 
-      <section className="card" id="profile">
-        <h2>Your profile</h2>
-        {!publicKey && (
-          <div>
-            <p>Connect your wallet to see your profile.</p>
-            <p>Your profile shows your bets, wins, and USDC balance. Connect to view them.</p>
-          </div>
-        )}
-        {publicKey && !signedIn && (
-          <div>
-            <p>Sign in to Gerda to save your bets and get your referral code. Sign a message to show this wallet is yours. No password, no email, no gas, nothing to pay.</p>
-            <label>Referral code (optional)</label>
-            <input
-              value={referralInput}
-              onChange={(e) => setReferralInput(e.target.value.toUpperCase())}
-              placeholder="Code from a friend, if you have one"
-            />
-            <button className="btn green" disabled={!!accountBusy} onClick={signInNow}>
-              {accountBusy ? 'Working' : 'Sign in to Gerda'}
-            </button>
-            <p>Your referral code is given at sign-up, once, and it stays yours. It is not a share code, and there is no reward on it for now.</p>
-          </div>
-        )}
-        {publicKey && signedIn && (
-          <div>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 12, marginBottom: 16 }}>
-              <div className="logo" style={{ flexShrink: 0 }}>GERDA</div>
-              <div style={{ minWidth: 0 }}>
-                <p className="mono" style={{ margin: 0 }}>Wallet</p>
-                <p className="mono" style={{ margin: 0, overflowWrap: 'anywhere', color: '#000', fontWeight: 700 }}>
-                  {signedIn.profile.wallet_address}
-                </p>
-              </div>
-            </div>
-            {profileLoading && (
-              <p>Updating your profile...</p>
-            )}
-            <div className="counters">
-              <div className="counter">
-                <div className="big">{signedIn.profile.total_bets}</div>
-                <div className="lbl">Bets</div>
-              </div>
-              <div className="counter">
-                <div className="big">{signedIn.profile.total_wins}</div>
-                <div className="lbl">Won</div>
-              </div>
-              <div className="counter">
-                <div className="big">{signedIn.profile.total_losses}</div>
-                <div className="lbl">Lost</div>
-              </div>
-              <div className="counter">
-                <div className="big">{signedIn.profile.total_cashed_out}</div>
-                <div className="lbl">Cashed out</div>
-              </div>
-              <div className="counter">
-                <div className="big">{signedIn.profile.total_volume_usdc.toFixed(2)}</div>
-                <div className="lbl">USDC staked</div>
-              </div>
-              <div className="counter">
-                <div className="big">{signedIn.profile.total_won_usdc.toFixed(2)}</div>
-                <div className="lbl">USDC won</div>
-              </div>
-              <div className="counter">
-                <div className="big">{walletUsdcKnown ? (walletUsdc !== null ? walletUsdc.toFixed(2) : 'Not found') : 'Loading'}</div>
-                <div className="lbl">Wallet balance (USDC)</div>
-              </div>
-              <div className="counter">
-                <div className="big">
-                  {signedIn.profile.total_wins + signedIn.profile.total_losses > 0
-                    ? `${Math.round((signedIn.profile.total_wins / (signedIn.profile.total_wins + signedIn.profile.total_losses)) * 100)}%`
-                    : 'No bets yet'}
-                </div>
-                <div className="lbl">Win rate</div>
-              </div>
-            </div>
-            <p>Your referral code: {signedIn.profile.referral_code ?? 'Not set yet'}{' '}
-              {signedIn.profile.referral_code && (
-                <button className="btn" type="button" onClick={() => copyCode(signedIn.profile.referral_code as string)}>Copy code</button>
-              )}
-            </p>
-            {signedIn.profile.referred_by && (
-              <p>Signed up with a referral code.</p>
-            )}
-            <button className="btn" type="button" onClick={refreshProfile}>Refresh</button>{' '}
-            <button className="btn" type="button" onClick={signOutNow}>Sign out</button>
-            <p className="mono">Stats are counted from your saved bets in Gerda, not from the chain, so they load fast. USDC won is what your winning bets paid. Wallet balance is your USDC balance on Solana devnet.</p>
-          </div>
-        )}
-      </section>
-
-      {publicKey && myBets.length > 0 && (
-        <section className="card" id="mybets">
-          <h2>My bets</h2>
-          <p>All your bets, newest first. Claim your winnings here, even after the next market has started.</p>
-          {myBets.map(({ row, market: prev, position: prevPos }) => {
-            const prevStake = Number(prevPos.amountYes + prevPos.amountNo) / 1000000;
-            const prevOdds = prevPos.lockedOddsMilli > 0 ? prevPos.lockedOddsMilli / 1000 : null;
-            const prevWon = prev.status === 1 && prev.winningSide === prevPos.side;
-            const prevCashedOut = row.status === 'cashed_out';
-            const prevNoWinner = prev.mode !== MODE_HOUSE && prev.status === 1 &&
-              ((prev.winningSide === SIDE_YES && prev.totalYes === 0n) ||
-                (prev.winningSide === SIDE_NO && prev.totalNo === 0n));
-            // House payout is capped at 100 USDC, the only safety.
-            // Parimutuel winners split the pot, no cap there.
-            const prevPayout = row.payout_usdc !== null
-              ? (prev.mode === MODE_HOUSE ? Math.min(row.payout_usdc, HOUSE_MAX_PAYOUT_USDC) : row.payout_usdc)
-              : prevWon && prevOdds !== null ? (prev.mode === MODE_HOUSE ? cappedPayoutFor(prevStake, prevOdds) : payoutFor(prevStake, prevOdds)) : null;
-            const prevCanSettle = prev.status === 0 && nowSecs >= Number(prev.closeTs) &&
-              nowSecs <= Number(prev.closeTs) + RESOLVE_WINDOW;
-            // Claim only pays a winner, or a refund when no one bet
-            // on the winning side. A lost bet claims nothing, so
-            // its Claim button stays disabled and never sends a
-            // claim transaction. A saved row that already says lost
-            // or claimed is never a refund, even though a saved
-            // stub market has zero totals on both sides.
-            const prevIsRefund = !prevWon && prevNoWinner &&
-              row.status !== 'lost' && row.status !== 'claimed';
-            const prevCanClaim = prev.status === 1 && !prevPos.claimed &&
-              (prevWon || prevIsRefund);
-            return (
-              <div key={prev.address.toBase58()} style={{ borderTop: '1px solid #333', paddingTop: 12, marginTop: 12 }}>
-                <h3 style={{ marginBottom: 4 }}>{prev.question}</h3>
-                <p>Closed: {new Date(Number(prev.closeTs) * 1000).toLocaleString()} · Threshold: {microUsdToUsd(prev.thresholdMicroUsd)}</p>
-                <p>Your bet: {prevPos.side === SIDE_YES ? 'Yes' : 'No'} {prevStake.toFixed(2)} USDC{prevOdds !== null ? ` at ${formatOdds(prevOdds)}` : ''}</p>
-                {prevCashedOut ? (
-                  <p>Result: you cashed out{row.cashout_usdc !== null && row.cashout_usdc !== undefined ? ` for ${row.cashout_usdc.toFixed(2)} USDC` : ''}.</p>
-                ) : prev.status === 1 ? (
-                  <p>Result: {prev.winningSide === SIDE_YES ? 'Yes' : 'No'} won at {microUsdToUsd(prev.resolvedPriceMicroUsd)}. {prevIsRefund ? 'No one bet on the winning side, so you get a full refund.' : prevWon ? (prevPayout !== null ? `You won ${prevPayout.toFixed(2)} USDC.` : 'You won.') : 'You lost.'}{prevPos.claimed ? ' Claimed.' : ''}</p>
-                ) : null}
-                {!prevCashedOut && prev.status === 0 && (
-                  <p>Result: waiting to settle.</p>
-                )}
-                <button className="btn" disabled={!publicKey || !!busy || !prevCanSettle} onClick={() => resolveMarket(prev)}>Settle</button>{' '}
-                <button className="btn green" disabled={!publicKey || !!busy || !prevCanClaim} onClick={() => { if (!prevCanClaim) return; run('Claim', async () => { return new Transaction().add(await claimIx(publicKey!, prev.address, prev.mode)); }, prev); }}>{prevIsRefund ? 'Claim refund' : 'Claim winnings'}</button>{' '}
-                <button className="btn" disabled={!publicKey || !!shareBusy} onClick={() => shareMyBet(row)}>Share</button>
-                {shareByMarket[row.market_address] && (
-                  <p>Share link: {shareByMarket[row.market_address].link} <button className="btn" type="button" onClick={() => copyLink(shareByMarket[row.market_address].link)}>Copy link</button></p>
-                )}
-              </div>
-            );
-          })}
-        </section>
-      )}
-
-      {publicKey && myMultis.length > 0 && (
-        <section className="card" id="mymultis">
-          <h2>My multi bets</h2>
-          <p>All your multi bet slips, newest first. One slip, one stake, all picks must win.</p>
-          {myMultis.map(({ row, legs }) => {
-            const results = legs.map(({ leg, market: legMarket }) =>
-              legMarket
-                ? legResult(legMarket.status, legMarket.winningSide, leg.side)
-                : (leg.result as 'pending' | 'won' | 'lost' | 'void'),
-            );
-            const progress = multiProgress(results);
-            const multiCanClaim =
-              progress.allWon && !row.claimed && row.status !== 'claimed' && row.status !== 'cashed_out';
-            const multiPayout =
-              row.payout_usdc !== null && row.payout_usdc !== undefined
-                ? row.payout_usdc
-                : row.capped_payout_usdc;
-            // Cash out, whole slip, while every leg market is still
-            // open. Current combined odds come from the live price
-            // and each leg market, same formula as the program, no
-            // sentiment, because the program does not take it.
-            const multiLockedCombined = row.legs.reduce(
-              (acc, l) => acc * ((l.locked_odds_milli ?? 0) / 1000),
-              1,
-            );
-            const multiCurrentOdds = legs.map(({ leg, market: legMarket }) => {
-              if (!legMarket || !livePrice) return null;
-              const timeLeftLeg = Number(legMarket.closeTs) - nowSecs;
-              if (timeLeftLeg <= 0) return null;
-              const o = houseOdds({
-                livePriceUsd: livePrice.priceUsd,
-                thresholdUsd: Number(legMarket.thresholdMicroUsd) / 1000000,
-                timeLeftSecs: timeLeftLeg,
-                totalYesUsdc: Number(legMarket.totalYes) / 1000000,
-                totalNoUsdc: Number(legMarket.totalNo) / 1000000,
-              });
-              return leg.side === SIDE_YES ? o.yesOdds : o.noOdds;
-            });
-            const multiCurrentCombined = multiCurrentOdds.some((o) => o === null)
-              ? null
-              : combinedOdds(multiCurrentOdds as number[]);
-            const multiCashOutValue =
-              multiCurrentCombined !== null && row.capped_payout_usdc !== null && row.capped_payout_usdc !== undefined
-                ? multiCashOutFor(row.stake_usdc, multiLockedCombined, multiCurrentCombined, row.capped_payout_usdc)
-                : null;
-            const multiAllOpen = legs.every(
-              ({ market: legMarket }) =>
-                legMarket !== null && legMarket.status === 0 && Number(legMarket.closeTs) > nowSecs,
-            );
-            const multiCanCashOut =
-              row.status === 'open' && multiAllOpen && multiCashOutValue !== null && multiCashOutValue > 0;
-            return (
-              <div key={row.multi_address} style={{ borderTop: '1px solid #333', paddingTop: 12, marginTop: 12 }}>
-                <h3 style={{ marginBottom: 4 }}>Multi bet, {row.legs.length} picks</h3>
-                <p>Stake {row.stake_usdc.toFixed(2)} USDC{row.combined_odds_milli !== null && row.combined_odds_milli !== undefined ? ` · Total odds ${formatOdds(row.combined_odds_milli / 1000)}` : ''}{row.capped_payout_usdc !== null && row.capped_payout_usdc !== undefined ? ` · You could win ${row.capped_payout_usdc.toFixed(2)} USDC` : ''}</p>
-                {legs.map(({ leg, market: legMarket }, i) => {
-                  const legCanSettle =
-                    legMarket !== null && legMarket.status === 0 &&
-                    nowSecs >= Number(legMarket.closeTs) &&
-                    nowSecs <= Number(legMarket.closeTs) + RESOLVE_WINDOW;
-                  return (
-                    <div key={leg.market_address}>
-                      <p>Will SOL close above ${leg.threshold_usd.toFixed(2)} in {leg.series}? {leg.side === SIDE_YES ? 'Yes' : 'No'} {leg.locked_odds_milli !== null && leg.locked_odds_milli !== undefined ? formatOdds(leg.locked_odds_milli / 1000) : ''} · {results[i] === 'won' ? 'Won' : results[i] === 'lost' ? 'Lost' : results[i] === 'void' ? 'Void, market cancelled' : 'Waiting for result'}</p>
-                      {legCanSettle && legMarket && (
-                        <button className="btn" disabled={!publicKey || !!busy} onClick={() => resolveMarket(legMarket)}>Settle</button>
-                      )}
-                    </div>
-                  );
-                })}
-                {row.status === 'claimed' ? (
-                  <p>Result: claimed{multiPayout !== null && multiPayout !== undefined ? ` ${multiPayout.toFixed(2)} USDC` : ''}.</p>
-                ) : row.status === 'cashed_out' ? (
-                  <p>Result: you cashed out{row.cashout_usdc !== null && row.cashout_usdc !== undefined ? ` for ${row.cashout_usdc.toFixed(2)} USDC` : ''}.</p>
-                ) : row.status === 'refunded' ? (
-                  <p>Result: all picks were void, so you got your stake back.</p>
-                ) : row.status === 'lost' ? (
-                  <p>Result: {progressText(progress)}</p>
-                ) : (
-                  <p>Result: {progressText(progress)}</p>
-                )}
-                {multiCanCashOut && multiCashOutValue !== null && (
-                  <div>
-                    {!multiCashOutConfirm || multiCashOutConfirm !== row.multi_address ? (
-                      <button className="btn" disabled={!publicKey || !!busy} onClick={() => setMultiCashOutConfirm(row.multi_address)}>
-                        Cash out for {multiCashOutValue.toFixed(2)} USDC
-                      </button>
-                    ) : (
-                      <div>
-                        <p>Confirm cash out for {multiCashOutValue.toFixed(2)} USDC? Cash out now and that is it, you cannot claim later.</p>
-                        <button
-                          className="btn amber"
-                          disabled={!publicKey || !!busy}
-                          onClick={() => {
-                            run(
-                              'Cash out multi',
-                              async () => {
-                                const tx = new Transaction().add(
-                                  await cashOutMultiIx(
-                                    publicKey!,
-                                    new PublicKey(row.multi_address),
-                                    row.legs.map((l) => new PublicKey(l.market_address)),
-                                  ),
-                                );
-                                return tx;
-                              },
-                              undefined,
-                              row.multi_address,
-                              multiCashOutValue,
-                            );
-                          }}
-                        >
-                          {busy === 'Cash out multi' ? 'Working' : 'Yes, cash out now'}
-                        </button>{' '}
-                        <button className="btn" type="button" disabled={!!busy} onClick={() => setMultiCashOutConfirm(null)}>Keep my slip</button>
-                      </div>
-                    )}
-                  </div>
-                )}{' '}
-                <button
-                  className="btn green"
-                  disabled={!publicKey || !!busy || !multiCanClaim}
-                  onClick={() => {
-                    if (!multiCanClaim) return;
-                    run(
-                      'Claim multi',
-                      async () => {
-                        const tx = new Transaction().add(
-                          await claimMultiIx(
-                            publicKey!,
-                            new PublicKey(row.multi_address),
-                            row.legs.map((l) => new PublicKey(l.market_address)),
-                          ),
-                        );
-                        return tx;
-                      },
-                      undefined,
-                      row.multi_address,
-                    );
-                  }}
-                >
-                  Claim winnings
-                </button>{' '}
-                <button className="btn" disabled={!publicKey || !!shareBusy} onClick={() => shareMyMulti(row)}>Share</button>
-                {multiShareByAddress[row.multi_address] && (
-                  <p>Share link: {multiShareByAddress[row.multi_address].link} <button className="btn" type="button" onClick={() => copyLink(multiShareByAddress[row.multi_address].link)}>Copy link</button></p>
-                )}
-              </div>
-            );
-          })}
-        </section>
-      )}
-
       </div>
       </div>
       {busy && <p>Working: {busy}</p>}
@@ -2331,7 +2261,7 @@ export default function App() {
               <a className="footer-brand" href="#pick">GERDA</a>
               <span>Built by <a href="https://x.com/iamsuperflly" target="_blank" rel="noopener">Superfly</a>.</span>
             </div>
-            <nav aria-label="Footer navigation"><a href="#pick">Pick a time</a><a href="#market">Market</a><a href="#bet">Bet</a></nav>
+            <nav aria-label="Footer navigation"><a href="#pick">Pick a time</a><a href="#market">Market</a><a href="#bet">Bet</a><a href="/profile">Profile</a></nav>
           </div>
           <p className="footer-note">Pick a time. Bet Yes or No. Winners are paid their stake times the odds they bet at. No real money is involved.</p>
         </div>
