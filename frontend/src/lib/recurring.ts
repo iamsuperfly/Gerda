@@ -28,14 +28,11 @@ export interface Series {
 }
 
 export const SERIES: Series[] = [
-  // House mode series. The keeper creates these markets, base ids
+  // House odds series. The keeper creates these markets, base ids
   // 5000000 to 8000000 for SOL, 15000000 to 18000000 for ETH and
-  // 25000000 to 28000000 for BTC, with HOUSE_ENABLED true.
-  // Parimutuel series 1000000 to 4000000 for SOL, 11000000 to
-  // 14000000 for ETH and 21000000 to 24000000 for BTC still exist
-  // on chain but are not shown here. The bases are the asset
-  // identity too: the program picks the Pyth feed id from the
-  // market id, same ranges, feed_id_for_market_id in state.rs.
+  // 25000000 to 28000000 for BTC. The bases are the asset identity
+  // too: the program picks the Pyth feed id from the market id,
+  // same ranges, feed_id_for_market_id in state.rs.
   { label: '30m', seconds: 1800, baseId: 5000000, asset: 'SOL' },
   { label: '1h', seconds: 3600, baseId: 6000000, asset: 'SOL' },
   { label: '4h', seconds: 14400, baseId: 7000000, asset: 'SOL' },

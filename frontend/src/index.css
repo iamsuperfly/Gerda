@@ -1,4 +1,4 @@
-body { margin: 0; font-family: "Arial Black", Arial, Helvetica, sans-serif; background: #050505; color: #f5f5f0; }
+body { margin: 0; font-family: "Arial Black", Arial, Helvetica, sans-serif; background: #050505; color: #f5f5f0; overflow-x: clip; }
 * { box-sizing: border-box; }
 a { color: #ffd400; }
 button { cursor: pointer; font-family: inherit; }
@@ -13,12 +13,11 @@ input, select { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
 .walletbtn button { background: #fff !important; color: #000 !important; border: 3px solid #000 !important; box-shadow: 4px 4px 0 #ffd400 !important; border-radius: 0 !important; font-weight: 800 !important; }
 .profile-top-btn { display: inline-block; background: #ffd400; color: #000; border: 3px solid #000; box-shadow: 4px 4px 0 #ffd400; padding: 10px 16px; font-size: 16px; font-weight: 900; text-decoration: none; border-radius: 0; }
 .bets-filters { display: flex; gap: 12px; flex-wrap: wrap; }
-.bets-filter { position: relative; margin-top: 12px; }
-.bets-filter-btn { display: inline-block; border: 3px solid #000; background: #0d0d0d; color: #ffd400; padding: 10px 14px; font-size: 14px; font-weight: 900; box-shadow: 4px 4px 0 #ffd400; border-radius: 0; font-family: ui-monospace, monospace; }
+.bets-filter { position: relative; margin-top: 12px; max-width: 100%; }
+.bets-filter-btn { display: inline-block; border: 3px solid #000; background: #0d0d0d; color: #ffd400; padding: 10px 14px; font-size: 14px; font-weight: 900; box-shadow: 4px 4px 0 #ffd400; border-radius: 0; font-family: ui-monospace, monospace; max-width: 100%; white-space: nowrap; }
 .bets-filter-backdrop { position: fixed; inset: 0; background: transparent; border: 0; padding: 0; cursor: default; z-index: 40; }
-.bets-filter-menu { position: absolute; left: 0; top: calc(100% + 8px); z-index: 50; background: #0d0d0d; border: 3px solid #ffd400; box-shadow: 6px 6px 0 #000; min-width: 220px; }
-.bets-filters .bets-filter:last-child .bets-filter-menu { left: auto; right: 0; }
-.bets-filter-option { display: block; width: 100%; text-align: left; background: #0d0d0d; color: #f5f5f0; border: 0; border-bottom: 3px solid #000; padding: 12px 14px; font-size: 14px; font-weight: 700; font-family: ui-monospace, monospace; }
+.bets-filter-menu { position: absolute; left: 0; right: auto; top: calc(100% + 8px); z-index: 50; background: #0d0d0d; border: 3px solid #ffd400; box-shadow: 6px 6px 0 #000; width: 100%; min-width: 0; max-width: calc(100vw - 32px); }
+.bets-filter-option { display: block; width: 100%; text-align: left; background: #0d0d0d; color: #f5f5f0; border: 0; border-bottom: 3px solid #000; padding: 12px 14px; font-size: 14px; font-weight: 700; font-family: ui-monospace, monospace; white-space: nowrap; }
 .bets-filter-option:last-child { border-bottom: 0; }
 .bets-filter-option.selected { background: #ffd400; color: #000; }
 .evidence { margin-top: 16px; border: 3px solid #ffd400; background: #0d0d0d; padding: 12px; font-family: ui-monospace, monospace; font-size: 12px; line-height: 1.7; color: #bdbdbd; overflow-wrap: anywhere; }
@@ -33,7 +32,7 @@ h1.hero em { font-family: Georgia, serif; font-style: italic; text-transform: no
 .step .num { font-family: ui-monospace, monospace; color: #666; font-size: 12px; }
 .step .t { font-size: 16px; margin-top: 4px; }
 .step p { font-family: Georgia, serif; font-size: 14px; margin: 4px 0 0; color: #333; }
-.tape { margin: 20px -16px; background: #ffd400; color: #000; border-top: 3px solid #000; border-bottom: 3px solid #000; overflow: hidden; white-space: nowrap; transform: rotate(-1deg); font-family: ui-monospace, monospace; font-size: 13px; font-weight: 700; padding: 8px 0; }
+.tape { margin: 20px 0; background: #ffd400; color: #000; border-top: 3px solid #000; border-bottom: 3px solid #000; overflow: hidden; white-space: nowrap; transform: rotate(-1deg); font-family: ui-monospace, monospace; font-size: 13px; font-weight: 700; padding: 8px 0; }
 .tape span { display: inline-block; padding-left: 24px; animation: scroll 22s linear infinite; }
 @keyframes scroll { from { transform: translateX(0); } to { transform: translateX(-50%); } }
 .counters { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin: 16px 0; }
@@ -42,7 +41,8 @@ h1.hero em { font-family: Georgia, serif; font-style: italic; text-transform: no
 .counter .lbl { font-family: ui-monospace, monospace; font-size: 11px; letter-spacing: 0.1em; color: #bdbdbd; text-transform: uppercase; margin-top: 6px; }
 .pricecard { border: 3px solid #000; background: #ffd400; color: #000; padding: 16px; box-shadow: 8px 8px 0 #fff; margin: 16px 0; }
 .pricecard .lbl { font-family: ui-monospace, monospace; font-size: 12px; letter-spacing: 0.12em; }
-.price { font-size: 56px; line-height: 1; margin: 8px 0 4px; letter-spacing: -0.03em; }
+.price { font-size: clamp(32px, 12vw, 56px); line-height: 1; margin: 8px 0 4px; letter-spacing: -0.03em; }
+.price.price-loading { font-size: 28px; letter-spacing: 0; }
 .price .pct-up, .price .pct-down { font-size: 0.35em; vertical-align: middle; font-family: ui-monospace, monospace; font-weight: 700; }
 .pct-up { color: #4ade80; font-weight: 700; }
 .pct-down { color: #f87171; font-weight: 700; }
@@ -63,6 +63,7 @@ h1.hero em { font-family: Georgia, serif; font-style: italic; text-transform: no
 .stake-row input { flex: 1 1 auto; min-width: 0; width: auto; }
 .btn.max { margin-top: 0; padding: 10px 14px; flex-shrink: 0; }
 .sidegrid { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin: 12px 0; }
+.sidegrid.three { grid-template-columns: repeat(3, 1fr); }
 .side { border: 3px solid #000; padding: 14px; font-size: 20px; font-weight: 900; box-shadow: 4px 4px 0 #000; }
 .side.yes { background: #22c55e; color: #000; }
 .side.no { background: #ffb300; color: #000; }
@@ -96,7 +97,7 @@ footer nav a:hover { text-decoration: underline; }
   h1.hero { font-size: 68px; }
   .steps { grid-template-columns: 1fr 1fr 1fr; }
   .counters { grid-template-columns: repeat(4, 1fr); }
-  .price { font-size: 72px; }
+  .price { font-size: clamp(44px, 10vw, 72px); }
 }
 @media (min-width: 1024px) {
   .page { max-width: 1200px; padding: 24px 32px 64px; }
@@ -108,9 +109,10 @@ footer nav a:hover { text-decoration: underline; }
   .counters { grid-template-columns: repeat(4, 1fr); gap: 12px; }
   .counter .big { font-size: 36px; }
   .pricecard { position: sticky; top: 16px; }
-  .price { font-size: 84px; }
+  .price { font-size: 72px; }
   .card { padding: 20px; }
   .sidegrid { grid-template-columns: repeat(4, 1fr); }
+  .sidegrid.three { grid-template-columns: repeat(3, 1fr); }
 }
 @media (prefers-reduced-motion: reduce) {
   .dot, .tape span { animation: none; }

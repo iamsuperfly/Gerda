@@ -416,49 +416,6 @@ pub fn multi_cashout_payout(
         .saturating_div(10000);
     Ok(std::cmp::min(value, std::cmp::min(capped_payout as u128, won_cap)) as u64)
 }
-pub fn parimutuel_share(
-    amount: u64,
-    total_winning: u64,
-    pot: u64,
-) -> Result<u64, PredictionMarketError> {
-    if total_winning == 0 {
-        return Err(PredictionMarketError::ArithmeticOverflow);
-    }
-    let share = (amount as u128)
-        .checked_mul(pot as u128)
-        .and_then(|v| v.checked_div(total_winning as u128))
-        .ok_or(PredictionMarketError::ArithmeticOverflow)?;
-    u64::try_from(share).map_err(|_| PredictionMarketError::ArithmeticOverflow)
-}
-
-/// Claim payout for one position, in USDC base units.
-/// Resolved with no bets on the winning side: full refund of stake, so the
-/// pot can never get stuck in the vault with nobody to pay it to.
-/// Resolved with winners: winners split the pot parimutuel, losers get 0.
-/// Cancelled: full stake refund. Anything else is NotResolved.
-pub fn claim_payout(
-    status: u8,
-    position_side: u8,
-    winning_side: u8,
-    stake: u64,
-    total_winning: u64,
-    pot: u64,
-) -> Result<u64, PredictionMarketError> {
-    match status {
-        crate::state::STATUS_CANCELLED => Ok(stake),
-        crate::state::STATUS_RESOLVED => {
-            if total_winning == 0 {
-                Ok(stake)
-            } else if position_side == winning_side {
-                parimutuel_share(stake, total_winning, pot)
-            } else {
-                Ok(0)
-            }
-        }
-        _ => Err(PredictionMarketError::NotResolved),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -547,46 +504,6 @@ mod tests {
         assert_eq!(
             parse_price_update(&data, &crate::state::sol_usd_feed_id()),
             Err(PredictionMarketError::OracleExponentOutOfRange)
-        );
-    }
-
-    #[test]
-    fn parimutuel_splits_the_pot() {
-        // Pot 100 USDC, winning side total 60, winner staked 30 -> 50.
-        assert_eq!(parimutuel_share(30_000_000, 60_000_000, 100_000_000).unwrap(), 50_000_000);
-        // Losing side gets nothing; handled by caller, share math still works.
-        assert_eq!(parimutuel_share(0, 60_000_000, 100_000_000).unwrap(), 0);
-        assert_eq!(
-            parimutuel_share(10, 0, 100),
-            Err(PredictionMarketError::ArithmeticOverflow)
-        );
-    }
-
-    #[test]
-    fn claim_payout_refunds_when_no_winner() {
-        // Resolved, winning side has zero bets: every bettor gets a full refund.
-        assert_eq!(
-            claim_payout(crate::state::STATUS_RESOLVED, crate::state::SIDE_NO, crate::state::SIDE_YES, 5_000_000, 0, 5_000_000).unwrap(),
-            5_000_000
-        );
-        // Resolved with winners: winner splits the pot, loser gets 0.
-        assert_eq!(
-            claim_payout(crate::state::STATUS_RESOLVED, crate::state::SIDE_YES, crate::state::SIDE_YES, 30_000_000, 60_000_000, 100_000_000).unwrap(),
-            50_000_000
-        );
-        assert_eq!(
-            claim_payout(crate::state::STATUS_RESOLVED, crate::state::SIDE_NO, crate::state::SIDE_YES, 40_000_000, 60_000_000, 100_000_000).unwrap(),
-            0
-        );
-        // Cancelled: full stake refund.
-        assert_eq!(
-            claim_payout(crate::state::STATUS_CANCELLED, crate::state::SIDE_NO, 0, 5_000_000, 0, 5_000_000).unwrap(),
-            5_000_000
-        );
-        // Open: not claimable yet.
-        assert_eq!(
-            claim_payout(crate::state::STATUS_OPEN, crate::state::SIDE_YES, 0, 5_000_000, 0, 5_000_000),
-            Err(PredictionMarketError::NotResolved)
         );
     }
 

@@ -1,6 +1,6 @@
 //! Account layouts, seeds and verified constants.
 //!
-//! Layouts are sized to the spec: Market is 343 bytes, Position is 90 bytes
+//! Layouts are sized to the spec: Market is 343 bytes, Position is 94 bytes
 //! (Borsh serialised size, no padding, fixed-size fields only).
 //!
 //! Verified live on Solana devnet 4 Dec 2026 (see SPEC.md):
@@ -23,11 +23,8 @@ pub const POSITION_SEED: &[u8] = b"position";
 
 /// Borsh size of a Market account. See the field table in SPEC.md.
 pub const MARKET_LEN: usize = 343;
-/// Borsh size of a Position account, house mode (94 bytes, locked odds).
-/// Old parimutuel positions are 90 bytes and have no locked odds.
+/// Borsh size of a Position account (94 bytes, locked odds).
 pub const POSITION_LEN: usize = 94;
-/// Borsh size of a parimutuel Position account, before house mode.
-pub const POSITION_LEN_V1: usize = 90;
 
 /// Question text is stored fixed-size, UTF-8, zero padded.
 pub const MAX_QUESTION_LEN: usize = 160;
@@ -93,8 +90,8 @@ fn feed_id_from_hex(hex: &str) -> [u8; 32] {
 
 /// The feed id a market id belongs to. Market ids are base +
 /// epoch, and the base is the asset identity: SOL series use
-/// bases 1000000 to 8000000, ETH series use bases 11000000 to
-/// 18000000, BTC series use bases 21000000 to 28000000. The feed id
+/// bases 5000000 to 8000000, ETH series use bases 15000000 to
+/// 18000000, BTC series use bases 25000000 to 28000000. The feed id
 /// is stored on the market at creation, and every price check
 /// after that reads it from the market, never from a fixed
 /// value, so this mapping only runs once, at creation. Unknown
@@ -190,8 +187,10 @@ pub const STATUS_OPEN: u8 = 0;
 pub const STATUS_RESOLVED: u8 = 1;
 pub const STATUS_CANCELLED: u8 = 2;
 
-/// Market mode, stored in reserved[8]. 0 parimutuel, 1 house odds.
-pub const MODE_PARIMUTUEL: u8 = 0;
+/// Market mode, stored in reserved[8]. Every market is house
+/// odds, mode 1. The byte stays in the instruction data and on
+/// the account so the wire format does not change; any other
+/// value is rejected at creation.
 pub const MODE_HOUSE: u8 = 1;
 
 /// House odds limits, revised 4 Dec 2026, 23:13 WAT, at Superfly's
@@ -334,28 +333,14 @@ impl Market {
         std::str::from_utf8(&self.question[..end]).unwrap_or("")
     }
 
-    pub fn total_pot(&self) -> u64 {
-        self.total_yes.saturating_add(self.total_no)
-    }
-
-    pub fn total_winning(&self) -> u64 {
-        match self.winning_side {
-            SIDE_YES => self.total_yes,
-            SIDE_NO => self.total_no,
-            _ => 0,
-        }
-    }
-
-    /// Market mode, reserved[8]: 0 parimutuel, 1 house odds.
-    pub fn mode(&self) -> u8 {
-        self.reserved[8]
-    }
-
+    /// Market mode, reserved[8]. Every market is house odds,
+    /// mode 1, written at creation and never read for branching:
+    /// there is only one mode now, so no code checks it.
     pub fn set_mode(&mut self, mode: u8) {
         self.reserved[8] = mode;
     }
 
-    /// Gross payout owed if Yes wins, reserved[9..17], house mode only.
+    /// Gross payout owed if Yes wins, reserved[9..17].
     /// This is the capped payout owed, at most 100 USDC per bet, so
     /// the sum on a side is what the pool must cover if that side wins.
     pub fn yes_liability(&self) -> u64 {
@@ -366,7 +351,7 @@ impl Market {
         self.reserved[9..17].copy_from_slice(&v.to_le_bytes());
     }
 
-    /// Gross payout owed if No wins, reserved[17..25], house mode only.
+    /// Gross payout owed if No wins, reserved[17..25].
     pub fn no_liability(&self) -> u64 {
         u64::from_le_bytes(self.reserved[17..25].try_into().unwrap())
     }
@@ -375,34 +360,15 @@ impl Market {
         self.reserved[17..25].copy_from_slice(&v.to_le_bytes());
     }
 
-    /// Net loss helper, kept for bookkeeping only. There is no cap
-    /// on it any more: the only safety is the 100 USDC payout cap.
-    pub fn net_loss_if_wins(&self, side: u8, amount: u64, odds_milli: u32) -> u64 {
-        let liability = match side {
-            SIDE_YES => self.yes_liability(),
-            SIDE_NO => self.no_liability(),
-            _ => 0,
-        };
-        let new_liability = liability.saturating_add(
-            (amount as u128)
-                .saturating_mul(odds_milli as u128)
-                .saturating_div(1000) as u64,
-        );
-        let pot = self
-            .total_pot()
-            .saturating_add(amount);
-        new_liability.saturating_sub(pot)
-    }
 }
 
-/// Position account, 94 bytes Borsh, house mode.
+/// Position account, 94 bytes Borsh.
 ///
 /// Field sizes: discriminator 8, market 32, bettor 32, side 1, claimed 1,
 /// amount_yes 8, amount_no 8, locked_odds_milli 4. Total: 94. Only one of
 /// amount_yes / amount_no is non-zero: one position per bettor per market,
 /// one side. locked_odds_milli is the fixed odds locked at bet time,
-/// odds x 1000, for example 2810 for 2.81x. House mode only; old
-/// parimutuel positions are 90 bytes with no locked odds field.
+/// odds x 1000, for example 2810 for 2.81x.
 #[derive(BorshSerialize, BorshDeserialize, Debug, Clone, PartialEq, Eq)]
 pub struct Position {
     pub discriminator: [u8; 8],
@@ -526,7 +492,7 @@ impl MultiBet {
         &self.legs[..self.leg_count as usize]
     }
 
-    /// Gross payout if the slip wins in full, house mode:
+    /// Gross payout if the slip wins in full:
     /// the capped payout agreed at placement.
     pub fn payout(&self) -> u64 {
         self.capped_payout
@@ -550,7 +516,7 @@ mod tests {
         );
         let bytes = borsh::to_vec(&m).unwrap();
         assert_eq!(bytes.len(), MARKET_LEN, "Market must be 343 bytes");
-        assert_eq!(m.total_pot(), 0);
+        assert_eq!(m.total_yes + m.total_no, 0);
         assert_eq!(m.question_str(), "Will SOL close above $70 by Friday?");
         assert_eq!(m.settle_deadline, m.close_ts + SETTLEMENT_WINDOW_SECS);
         assert_eq!(m.grace_deadline, m.close_ts + GRACE_PERIOD_SECS);
@@ -607,11 +573,11 @@ mod tests {
         assert_eq!(feed_id_for_market_id(1998031), sol_usd_feed_id());
         assert_eq!(feed_id_for_market_id(5998031), sol_usd_feed_id());
         assert_eq!(feed_id_for_market_id(8020792), sol_usd_feed_id());
-        // ETH series, parimutuel 11 to 14M, house 15 to 18M.
+        // ETH series 11 to 18M.
         assert_eq!(feed_id_for_market_id(11999999), eth_usd_feed_id());
         assert_eq!(feed_id_for_market_id(15999999), eth_usd_feed_id());
         assert_eq!(feed_id_for_market_id(18000000), eth_usd_feed_id());
-        // BTC series, parimutuel 21 to 24M, house 25 to 28M.
+        // BTC series 21 to 28M.
         assert_eq!(feed_id_for_market_id(21999999), btc_usd_feed_id());
         assert_eq!(feed_id_for_market_id(25999999), btc_usd_feed_id());
         assert_eq!(feed_id_for_market_id(28000000), btc_usd_feed_id());

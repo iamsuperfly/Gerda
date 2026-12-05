@@ -61,7 +61,7 @@ pub enum PredictionMarketError {
     HouseLiabilityExceeded = 21,
     /// The house pool cannot cover a payout.
     PoolInsufficient = 22,
-    /// Market mode is not 0 parimutuel or 1 house.
+    /// Market mode is not house (1). Every market is house odds.
     InvalidMode = 23,
     /// Bet amount is over the max bet for this market and time left.
     MaxBetExceeded = 24,

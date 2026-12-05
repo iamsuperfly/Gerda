@@ -1,11 +1,14 @@
 # Gerda house odds, v2 design
 
-Status: built, 4 Dec 2026, program implemented and tested, NOT deployed,
-NOT pushed, no funds moved. Max bet is now 5 USDC, revised 4 Dec 2026, down from 10 USDC at Superfly's say so
-at Superfly's say so, because we are on devnet and the liquidity pool
-is small. Settlement on the live site today is still parimutuel,
-winners split the pot, until the program is redeployed and the keeper
-creates house series markets.
+Status: built 4 Dec 2026, deployed and live. Parimutuel was fully
+removed 5 Dec 2026 at Superfly's say so: no parimutuel code is left
+in the program, keeper, frontend or APIs, and no parimutuel market
+is created any more. Every market is house odds, mode 1. This doc
+is the v2 design record; the passages below that describe
+parimutuel as the live behaviour are the migration plan as it was
+written on 4 Dec, before the removal. Max bet is 5 USDC, revised
+4 Dec 2026, down from 10 USDC at Superfly's say so, because we are
+on devnet and the liquidity pool is small.
 
 ## 1. What changes, in one paragraph
 
@@ -17,9 +20,11 @@ pays the winning payouts out of its pool, and keeps a 5 percent margin
 (the overround) so that, over many markets, a balanced book pays the
 house even when it loses individual markets.
 
-Parimutuel code is NOT deleted. Every v2 change below is additive, and
-each market carries a mode flag, 0 parimutuel, 1 house, so old markets
-settle the old way and we can revert by flipping the keeper back to
+This was the migration plan as written on 4 Dec: every v2 change
+was additive, and each market carried a mode flag, 0 parimutuel,
+1 house, so old markets settled the old way. On 5 Dec 2026
+parimutuel was fully removed instead: the mode flag is always 1,
+no parimutuel market is created, and there is no revert to
 parimutuel series ids.
 
 ## 2. The odds formula
@@ -420,12 +425,13 @@ section 4 and the funding in section 3.2.
 
 ### 5.2 Market layout change, mode flag
 
-Market is 343 bytes with 35 reserved bytes. Use reserved[8] as mode:
-0 parimutuel, 1 house. Use reserved[9..13] for house odds at creation
-if needed, or compute odds at bet time and do not store them in the
-market at all. Mode 0 markets settle parimutuel exactly as today,
-including the no winner refund. Mode 1 markets settle house odds.
-This is the fallback and the revert path.
+Market is 343 bytes with 35 reserved bytes. Reserved[8] is the mode
+byte: it is always 1, house odds. No mode 0 market is created any
+more, and the program rejects any other mode at creation. The mode
+byte stays in the instruction data and on the account so the wire
+format does not change. Use reserved[9..13] for house odds at
+creation if needed, or compute odds at bet time and do not store
+them in the market at all.
 
 ### 5.3 Position layout change, locked odds
 
@@ -434,8 +440,9 @@ u32, odds x 1000, for example 2810 for 2.81, at the end, making the
 position 94 bytes. Old 90 byte positions will not deserialize into
 the new struct, so v2 markets must be new markets, created after the
 redeploy, with new series base ids, proposed 5000000 for 30m, 6000000
-for 1h, 7000000 for 4h, 8000000 for 1d. Old parimutuel series wind
-down and settle first. Do not mix modes in one series.
+for 1h, 7000000 for 4h, 8000000 for 1d. The old parimutuel series
+wound down and settled first, and parimutuel was then fully removed
+on 5 Dec 2026. Do not mix modes in one series.
 
 ### 5.4 PlaceBet, v2
 
@@ -459,10 +466,10 @@ down and settle first. Do not mix modes in one series.
 
 - Resolved, house mode: payout = stake x locked_odds, paid from
   HousePool, not from the market vault. Losers get 0.
-- Resolved, house mode, no winner is impossible in the parimutuel
-  sense, because the house pays, not the pot. If nobody bet Yes and
-  Yes wins, the house pays nobody and keeps every stake. That is
-  the house edge case, and it is a profit, not a stuck pot.
+- Resolved, house mode: there is no no-winner refund, because
+  the house pays, not the pot. If nobody bet Yes and Yes wins,
+  the house pays nobody and keeps every stake. That is the house
+  edge case, and it is a profit, not a stuck pot.
 - Cancelled: full stake refund from HousePool.
 - If HousePool cannot cover a payout, Claim must fail loudly, never
   partially pay. The liability cap in PlaceBet is what prevents this
@@ -505,8 +512,7 @@ Cash out marks the position claimed, so it cannot be claimed again
 at resolve, removes the stake from the market totals and removes
 the position's gross liability from the market, and pays from the
 HousePool. If the pool cannot cover the cash out, it fails loudly,
-never partially pays. Cash out is house mode only, parimutuel
-positions cannot cash out, they settle at resolve as before.
+never partially pays. Cash out is house only.
 
 ### 5.7a Cash out v2, 5 Dec 2026, approved by Superfly
 
@@ -571,7 +577,7 @@ account, it reads resolved markets only, so it is unchanged.
 ETH sigma 0.010 per hour, SOL stays 0.030, picked from the
 feed id in both the program and the frontend preview. ETH
 thresholds round to 2 decimals, same as SOL. Keeper creates
-ETH series 11M to 14M parimutuel and 15M to 18M house, same
+ETH series 15M to 18M house only, same
 timing rule, create only if 10 minutes or more are left, and
 resolves with the ETH price account. If the ETH price is
 unavailable, the keeper skips the ETH series only, SOL markets
@@ -603,8 +609,8 @@ The BTC push feed account is
 on devnet 5 Dec 2026, Step 0: BTC $43746.95, 47 seconds old,
 confidence 0.08 percent, owner the Pyth receiver, feed id
 e62df6c8b4a85fe1a67db44dc12de5db330f7ac66b72dc658afedf0f4a415b43.
-Keeper creates BTC series 21M to 24M parimutuel and 25M to
-28M house, same timing rule, create only if 10 minutes or
+Keeper creates BTC series 25M to 28M house only, same timing
+rule, create only if 10 minutes or
 more are left, and resolves with the BTC price account. If
 the BTC price is unavailable, the keeper skips the BTC series
 only, SOL and ETH markets keep running. Linked picks stay OFF.
@@ -717,8 +723,8 @@ No new instruction is needed to create a house market, CreateMarket
 already takes id, question, threshold and close. The keeper needs
 a mode flag per series, and new base ids for house series, section
 5.3. It must not create house markets before the program redeploy,
-because the old program would settle them parimutuel and the odds
-display would be a lie.
+because the old program could not settle house markets and the
+odds display would be a lie.
 
 ### 5.9 Sentiment on chain, design only, NOT implemented
 
@@ -777,10 +783,9 @@ preference. None is built yet.
 Until option 1 is built, the rule is: sentiment moves the
 frontend preview odds only, and the program locks odds without
 sentiment. The frontend note, "Odds move with sentiment: down 6
-in this 30m", must say preview in parimutuel mode, and in house
-mode the program is the authority, so if the two disagree, the
-program wins and the frontend must show the locked odds from the
-position, which it already does. The cash out formula has the
+in this 30m", must say preview, and the program is the authority,
+so if the two disagree, the program wins and the frontend must
+show the locked odds from the position, which it already does. The cash out formula has the
 same split: the frontend previews cash out with sentiment
 adjusted current odds, the program computes cash out from its
 own odds, without sentiment, until option 1 lands. The 1 base
@@ -803,11 +808,10 @@ it bigger, not smaller, which is why this is design only for now.
   for the entered amount, for example 5 USDC on Yes at 2.28x pays
   11.40 USDC if Yes wins.
 - The display is labelled HOUSE ODDS, PREVIEW, and it says in plain
-  text that odds are locked at bet time in v2, and settlement today
-  is still parimutuel, winners split the pot. The display must never
-  claim a payout the program does not yet pay.
-- Parimutuel percentages, Yes 50 percent, No 50 percent, pot, and
-  the Claim button are untouched.
+  text that odds are locked at bet time. The display must never
+  claim a payout the program does not pay.
+- The Yes and No stake percentages, pot, and the Claim button are
+  untouched.
 
 ### 6.2 Still to do, when the program lands
 
@@ -866,8 +870,8 @@ bettors will see one odd and be charged another.
    keeps the stakes and the pool grows.
 5. Liability test, try to place a bet that would break the cap,
    check it is rejected with a plain reason.
-6. Old parimutuel market, created before the redeploy, still
-   settles parimutuel, winners split the pot.
+6. No parimutuel market is created any more. The keeper creates
+   house series only, and CreateMarket rejects any mode but 1.
 
 ### 7.4 Frontend tests
 
@@ -879,11 +883,10 @@ bettors will see one odd and be charged another.
 
 ## 8. Fallback and revert
 
-- Parimutuel code stays in the program and in the frontend. No
-  file that implements parimutuel is deleted or rewritten, only
-  branched on by the mode flag.
-- To revert, the keeper stops creating house series markets and
-  goes back to parimutuel series ids, 1000000 to 4000000. House
+- This section was the v2 migration fallback as written on 4 Dec.
+  On 5 Dec 2026 parimutuel was fully removed at Superfly's say
+  so, so there is no revert to parimutuel series ids any more.
+  The only revert now is to stop the keeper creating new markets;
   markets already open settle house odds, because their positions
   already locked odds, and the pool pays them. No market is ever
   switched mid flight.
@@ -920,8 +923,8 @@ bettors will see one odd and be charged another.
   4 x 20 USDC worst case maths in section 4 depends on it.
 - Should odds be shown as decimal, 2.81x, or as implied probability,
   35 percent? This design shows decimal, SportyBet style, with the
-  parimutuel percent kept alongside it for now, so the two are not
-  confused.
+  Yes/No stake percent kept alongside it for now, so the two are
+  not confused.
 - Should the keeper set the opening odds, or should the first bet
   set them? This design computes odds at bet time from the live
   price, so there is no opening odds to set, the first bettor gets

@@ -22,10 +22,8 @@ import { ed25519 } from '@noble/curves/ed25519';
 // time the keeper runs, and a second run can never create a duplicate.
 //
 // Id layout, per series:
-//   30m: base 1000000, 1h: base 2000000, 4h: base 3000000, 1d: base 4000000
-//   House mode, mode 1: 30m base 5000000, 1h base 6000000,
-//   4h base 7000000, 1d base 8000000. House series are off until
-//   HOUSE_ENABLED flips after the v2 program redeploy.
+//   House odds, mode 1: 30m base 5000000, 1h base 6000000,
+//   4h base 7000000, 1d base 8000000.
 //   id = base + floor(now / duration)
 //   close = (epoch + 1) * duration
 //   question = Will SOL close above $X in 30m / 1h / 4h / 1d?
@@ -61,33 +59,14 @@ const PYTH_BTC_FEED_ID_HEX = 'e62df6c8b4a85fe1a67db44dc12de5db330f7ac66b72dc658a
 const SETTLE_WINDOW_SECS = 600;
 const SITE_URL = process.env.GERDA_SITE_URL || 'https://gerda-gold.vercel.app';
 
-// ETH series, 5 Dec 2026, step 6, ETH first. ETH parimutuel
-// bases 11000000 to 14000000, ETH house bases 15000000 to
-// 18000000, same ranges as the program, feed_id_for_market_id
+// ETH series, 5 Dec 2026, step 6, ETH first. ETH bases 15000000
+// to 18000000, same ranges as the program, feed_id_for_market_id
 // in state.rs. BTC series, 5 Dec 2026, step 6, BTC after ETH:
-// BTC parimutuel bases 21000000 to 24000000, BTC house bases
-// 25000000 to 28000000. One shared pool for all three assets.
-// Rounding is 2 decimals for ETH, same as SOL, whole dollars
-// for BTC.
+// BTC bases 25000000 to 28000000. One shared pool for all three
+// assets. Rounding is 2 decimals for ETH, same as SOL, whole
+// dollars for BTC. Every series is house odds, mode 1.
+// Every series is house odds, mode 1.
 const SERIES = [
-  { label: '30m', seconds: 1800, baseId: 1000000, mode: 0, asset: 'SOL', feedAccount: PYTH_FEED_ACCOUNT, feedIdHex: PYTH_FEED_ID_HEX },
-  { label: '1h', seconds: 3600, baseId: 2000000, mode: 0, asset: 'SOL', feedAccount: PYTH_FEED_ACCOUNT, feedIdHex: PYTH_FEED_ID_HEX },
-  { label: '4h', seconds: 14400, baseId: 3000000, mode: 0, asset: 'SOL', feedAccount: PYTH_FEED_ACCOUNT, feedIdHex: PYTH_FEED_ID_HEX },
-  { label: '1d', seconds: 86400, baseId: 4000000, mode: 0, asset: 'SOL', feedAccount: PYTH_FEED_ACCOUNT, feedIdHex: PYTH_FEED_ID_HEX },
-  { label: '30m', seconds: 1800, baseId: 11000000, mode: 0, asset: 'ETH', feedAccount: PYTH_ETH_FEED_ACCOUNT, feedIdHex: PYTH_ETH_FEED_ID_HEX },
-  { label: '1h', seconds: 3600, baseId: 12000000, mode: 0, asset: 'ETH', feedAccount: PYTH_ETH_FEED_ACCOUNT, feedIdHex: PYTH_ETH_FEED_ID_HEX },
-  { label: '4h', seconds: 14400, baseId: 13000000, mode: 0, asset: 'ETH', feedAccount: PYTH_ETH_FEED_ACCOUNT, feedIdHex: PYTH_ETH_FEED_ID_HEX },
-  { label: '1d', seconds: 86400, baseId: 14000000, mode: 0, asset: 'ETH', feedAccount: PYTH_ETH_FEED_ACCOUNT, feedIdHex: PYTH_ETH_FEED_ID_HEX },
-  { label: '30m', seconds: 1800, baseId: 21000000, mode: 0, asset: 'BTC', feedAccount: PYTH_BTC_FEED_ACCOUNT, feedIdHex: PYTH_BTC_FEED_ID_HEX },
-  { label: '1h', seconds: 3600, baseId: 22000000, mode: 0, asset: 'BTC', feedAccount: PYTH_BTC_FEED_ACCOUNT, feedIdHex: PYTH_BTC_FEED_ID_HEX },
-  { label: '4h', seconds: 14400, baseId: 23000000, mode: 0, asset: 'BTC', feedAccount: PYTH_BTC_FEED_ACCOUNT, feedIdHex: PYTH_BTC_FEED_ID_HEX },
-  { label: '1d', seconds: 86400, baseId: 24000000, mode: 0, asset: 'BTC', feedAccount: PYTH_BTC_FEED_ACCOUNT, feedIdHex: PYTH_BTC_FEED_ID_HEX },
-];
-
-// House mode series, mode 1. Same durations, separate base ids so a
-// market is never mixed mode mid flight, and old parimutuel markets
-// settle parimutuel.
-const HOUSE_SERIES = [
   { label: '30m', seconds: 1800, baseId: 5000000, mode: 1, asset: 'SOL', feedAccount: PYTH_FEED_ACCOUNT, feedIdHex: PYTH_FEED_ID_HEX },
   { label: '1h', seconds: 3600, baseId: 6000000, mode: 1, asset: 'SOL', feedAccount: PYTH_FEED_ACCOUNT, feedIdHex: PYTH_FEED_ID_HEX },
   { label: '4h', seconds: 14400, baseId: 7000000, mode: 1, asset: 'SOL', feedAccount: PYTH_FEED_ACCOUNT, feedIdHex: PYTH_FEED_ID_HEX },
@@ -101,11 +80,6 @@ const HOUSE_SERIES = [
   { label: '4h', seconds: 14400, baseId: 27000000, mode: 1, asset: 'BTC', feedAccount: PYTH_BTC_FEED_ACCOUNT, feedIdHex: PYTH_BTC_FEED_ID_HEX },
   { label: '1d', seconds: 86400, baseId: 28000000, mode: 1, asset: 'BTC', feedAccount: PYTH_BTC_FEED_ACCOUNT, feedIdHex: PYTH_BTC_FEED_ID_HEX },
 ];
-
-// Do not create house markets before the program redeploy. The old
-// program would settle them parimutuel and the house odds display
-// would be a lie. Flip to true only after the v2 program is live.
-const HOUSE_ENABLED = true;
 
 // Threshold from the live price: 2 decimals for SOL and ETH,
 // whole dollars for BTC.
@@ -177,13 +151,11 @@ function instructionData(discriminant, ...parts) {
   return Buffer.from(concatParts([disc, ...parts]));
 }
 
-function createMarketIx(creator, id, question, thresholdMicroUsd, closeTs, mode = 0) {
+function createMarketIx(creator, id, question, thresholdMicroUsd, closeTs, mode = 1) {
   const [market] = marketPda(creator, id);
   const [vault] = vaultPda(market);
-  // v2 program on chain requires the trailing mode byte for both
-  // modes, 0 parimutuel, 1 house. Omitting it fails with invalid
-  // instruction data. The v1 no mode byte form was only for the old
-  // program, which was replaced by the v2 redeploy on 4 Dec 2026.
+  // The program requires the trailing mode byte, always 1,
+  // house odds. Omitting it fails with invalid instruction data.
   const parts = [borshU64(id), borshString(question), borshU64(thresholdMicroUsd), borshI64(closeTs), new Uint8Array([mode])];
   return new TransactionInstruction({
     programId: PROGRAM_ID,
@@ -366,10 +338,8 @@ async function main() {
   log({ livePriceUsd: live.priceUsd, thresholdUsd: thresholdForAsset('SOL', live.priceUsd), publishTime: live.publishTime });
   if (ethLive) log({ asset: 'ETH', livePriceUsd: ethLive.priceUsd, thresholdUsd: thresholdForAsset('ETH', ethLive.priceUsd), publishTime: ethLive.publishTime });
   if (btcLive) log({ asset: 'BTC', livePriceUsd: btcLive.priceUsd, thresholdUsd: thresholdForAsset('BTC', btcLive.priceUsd), publishTime: btcLive.publishTime });
-  // House markets stay off until HOUSE_ENABLED flips after the v2
-  // program redeploy. Until then only the parimutuel series run.
-  const activeSeries = HOUSE_ENABLED ? [...SERIES, ...HOUSE_SERIES] : SERIES;
-  log({ houseEnabled: HOUSE_ENABLED, series: activeSeries.map((s) => `${s.label}:${s.baseId}:mode${s.mode}:${s.asset}`) });
+  const activeSeries = SERIES;
+  log({ series: activeSeries.map((s) => `${s.label}:${s.baseId}:mode${s.mode}:${s.asset}`) });
 
   for (const series of activeSeries) {
     const assetLive = prices[series.asset];

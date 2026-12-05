@@ -63,7 +63,7 @@ on 4 Dec 2026. Anything not verified is marked as such.
 | 1 | PlaceBet | bettor (signer) | Bets devnet USDC on Yes (1) or No (2). Creates the position PDA on first bet. Fails after close or if the market is not open. |
 | 2 | Resolve | anyone (signer) | Reads the Pyth price update account, checks owner/feed/verification/confidence/freshness/settlement window, sets the winning side from price vs threshold. |
 | 3 | CancelStale | anyone (signer) | After the 7-day grace period, cancels an unresolved market. Bettors claim refunds. |
-| 4 | Claim | bettor (signer) | Resolved: winners split the pot parimutuel, in proportion to stake; losers get 0. If nobody bet on the winning side, every bettor gets a full stake refund instead, so the pot can never get stuck in the vault. Cancelled: full stake refund. Marks the position claimed first, then pays. |
+| 4 | Claim | bettor (signer) | Resolved: winners are paid stake times locked odds from the HousePool, capped at 100 USDC; losers get 0. If nobody bet on the winning side, the house pays nobody and keeps every stake. Cancelled: full stake refund from the HousePool. Marks the position claimed first, then pays. |
 | 5 | CashOut | bettor (signer) | House mode only. Sells a position back to the house before close, at the current odds, minus a 5 percent cut. Marks the position claimed, pays from the HousePool. |
 | 6 | FundPool | funder (signer) | Creates the HousePool token account, owned by the house PDA. |
 | 7 | PlaceMultiBet | bettor (signer) | Places a multi bet (accumulator). Args: slip id (u64), stake, legs as a list of (market, side). One slip, one stake, combined odds multiply, max payout 100 USDC. |
@@ -181,13 +181,11 @@ full payout too. There is no per market net liability cap and no per
 market total stakes cap any more, removed the same day. The pool
 must still cover the capped payout, that is the only other check.
 
-Parimutuel: winner's share = `stake * pot / total_winning_side`,
-integer division. A few base units of dust can remain in the vault after
-everyone claims; that is by design, not a bug. Losers claim 0 (their
-position is still marked claimed so it cannot be replayed). If nobody bet
-on the winning side, every bettor claims a full refund of their stake
-instead, so the pot can never get stuck in the vault with nobody to pay
-it to.
+House odds: winner's payout = `stake * locked_odds`, capped at
+100 USDC, paid from the HousePool. Losers claim 0 (their position is
+still marked claimed so it cannot be replayed). If nobody bet on the
+winning side, the house pays nobody and keeps every stake, that is
+house profit, not a stuck pot.
 
 ## Multi bets
 
@@ -261,7 +259,7 @@ open house markets.
 | 20 | InvalidMint | Token mint is not the devnet USDC mint. |
 | 21 | HouseLiabilityExceeded | Retained for compatibility, no longer returned. The 20 USDC per market net liability cap was removed 4 Dec 2026. |
 | 22 | PoolInsufficient | The house pool cannot cover a payout. |
-| 23 | InvalidMode | Market mode is not 0 parimutuel or 1 house. |
+| 23 | InvalidMode | Market mode is not house (1). Every market is house odds. |
 | 24 | MaxBetExceeded | Bet amount is over the max bet for this market and time left. |
 | 25 | InvalidLegCount | A multi bet needs 2 to 6 legs. |
 | 26 | DuplicateMarket | The same market appears twice in one multi bet slip. |

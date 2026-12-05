@@ -6,10 +6,9 @@
 //! documented in SPEC.md and in the frontend
 //! (`frontend/src/lib/solana.ts` builds the same order).
 //!
-//! House mode (mode 1): fixed odds locked at bet time, payout from
-//! the HousePool, losing stakes stay in the pool and fund future
-//! payouts. Parimutuel mode (mode 0) is unchanged, winners split the
-//! pot from the market vault.
+//! Every market is house odds (mode 1): fixed odds locked at bet
+//! time, payout from the HousePool, losing stakes stay in the pool
+//! and fund future payouts. There is no other mode.
 
 use borsh::{BorshDeserialize, BorshSerialize};
 use solana_program::{
@@ -28,7 +27,7 @@ use solana_program::{
 
 use crate::errors::PredictionMarketError;
 use crate::oracle::{
-    cashout_payout, claim_payout, combined_odds_milli, combined_odds_raw_milli,
+    cashout_payout, combined_odds_milli, combined_odds_raw_milli,
     house_claim_payout, house_odds_milli, multi_capped_payout, multi_cashout_payout,
     multi_claim_outcome, validate_price_update, validate_price_update_with_max_age,
     MultiClaimOutcome,
@@ -37,20 +36,22 @@ use crate::state::{
     Market, MultiBet, MultiLeg, Position, HOUSE_LAST_MIN_SECS, HOUSE_MAX_BET_BASE,
     HOUSE_MAX_BET_LAST_MIN_BASE, HOUSE_MAX_PAYOUT_BASE,
     HOUSE_SEED, MARKET_LEN, MARKET_SEED, MAX_CASHOUT_PRICE_AGE_SECS,
-    MAX_QUESTION_LEN, MODE_HOUSE, MODE_PARIMUTUEL,
+    MAX_QUESTION_LEN, MODE_HOUSE,
     MULTI_BET_LEN, MULTI_LEG_LOST, MULTI_LEG_VOID, MULTI_LEG_WON,
     MULTI_MAX_LEGS, MULTI_MAX_STAKE_BASE, MULTI_MIN_LEGS,
     MULTI_MIN_STAKE_BASE, MULTI_SEED, MULTI_STATUS_CASHED_OUT, MULTI_STATUS_CLAIMED,
     feed_id_for_market_id,
     MULTI_STATUS_LOST, MULTI_STATUS_OPEN, MULTI_STATUS_REFUNDED, POSITION_LEN,
-    POSITION_LEN_V1, POSITION_SEED, SETTLEMENT_WINDOW_SECS, SIDE_NO, SIDE_YES,
+    POSITION_SEED, SETTLEMENT_WINDOW_SECS, SIDE_NO, SIDE_YES,
     STATUS_CANCELLED, STATUS_OPEN, STATUS_RESOLVED, VAULT_SEED,
 };
 
 #[derive(BorshSerialize, BorshDeserialize, Debug)]
 pub enum PredictionMarketInstruction {
     /// Create a market. Args: market id (u64), question, threshold in
-    /// micro USD, close unix time, mode (0 parimutuel, 1 house).
+    /// micro USD, close unix time, mode, always 1 (house odds). The mode
+    /// byte stays in the instruction data so the wire format does not
+    /// change; any other value is rejected.
     CreateMarket {
         id: u64,
         question: String,
@@ -195,20 +196,11 @@ fn save_market(account: &AccountInfo, market: &Market) -> ProgramResult {
 
 fn load_position(account: &AccountInfo) -> Result<Position, ProgramError> {
     let data = account.try_borrow_data()?;
-    if data.len() < POSITION_LEN_V1 {
+    if data.len() < POSITION_LEN {
         return Err(ProgramError::InvalidAccountData);
     }
-    // Old parimutuel positions are 90 bytes with no locked odds field.
-    // Pad them to 94 bytes with zeros so they deserialize as a v2
-    // position with locked_odds_milli 0.
-    let position = if data.len() < POSITION_LEN {
-        let mut padded = vec![0u8; POSITION_LEN];
-        padded[..data.len()].copy_from_slice(&data);
-        Position::try_from_slice(&padded).map_err(|_| ProgramError::InvalidAccountData)?
-    } else {
-        Position::try_from_slice(&data[..POSITION_LEN])
-            .map_err(|_| ProgramError::InvalidAccountData)?
-    };
+    let position = Position::try_from_slice(&data[..POSITION_LEN])
+        .map_err(|_| ProgramError::InvalidAccountData)?;
     if position.discriminator != Position::DISCRIMINATOR {
         return Err(ProgramError::UninitializedAccount);
     }
@@ -217,11 +209,12 @@ fn load_position(account: &AccountInfo) -> Result<Position, ProgramError> {
 
 fn save_position(account: &AccountInfo, position: &Position) -> ProgramResult {
     let mut data = account.try_borrow_mut_data()?;
-    let bytes = borsh::to_vec(position).map_err(|_| ProgramError::InvalidAccountData)?;
-    // Old 90 byte accounts can only hold the first 90 bytes, which is
-    // the whole parimutuel layout. New accounts hold all 94.
-    let n = std::cmp::min(data.len(), bytes.len());
-    data[..n].copy_from_slice(&bytes[..n]);
+    if data.len() < POSITION_LEN {
+        return Err(ProgramError::InvalidAccountData);
+    }
+    position
+        .serialize(&mut &mut data[..POSITION_LEN])
+        .map_err(|_| ProgramError::InvalidAccountData)?;
     Ok(())
 }
 
@@ -336,7 +329,7 @@ fn create_market(
     if threshold_micro_usd == 0 {
         return Err(PredictionMarketError::InvalidThreshold.into());
     }
-    if mode != MODE_PARIMUTUEL && mode != MODE_HOUSE {
+    if mode != MODE_HOUSE {
         return Err(PredictionMarketError::InvalidMode.into());
     }
     let clock = Clock::get()?;
@@ -473,67 +466,59 @@ fn place_bet(
     check_token_mint(bettor_token_account, &crate::state::usdc_mint_devnet())?;
     check_token_mint(vault_account, &crate::state::usdc_mint_devnet())?;
 
-    // House mode: max bet, on chain odds, pool solvency. Parimutuel
-    // mode skips all of this, exactly as before. The only safety is
+    // Max bet, on chain odds, pool solvency. The only safety is
     // the 100 USDC payout cap, decided 4 Dec 2026: there is no per
     // market net liability cap and no per market total stakes cap.
     // A bet is refused only if the pool cannot cover its capped
     // payout after the stake lands in the pool.
-    let mut locked_odds_milli: u32 = 0;
-    let mut pool_account: Option<&AccountInfo> = None;
-    if market.mode() == MODE_HOUSE {
-        let time_left = market.close_ts - clock.unix_timestamp;
-        let max_bet = if time_left < HOUSE_LAST_MIN_SECS {
-            HOUSE_MAX_BET_LAST_MIN_BASE
-        } else {
-            HOUSE_MAX_BET_BASE
-        };
-        if amount > max_bet {
-            return Err(PredictionMarketError::MaxBetExceeded.into());
-        }
-        let price_account = price_update.ok_or(PredictionMarketError::OracleFeedMismatch)?;
-        let pool = house_pool.ok_or(PredictionMarketError::PoolInsufficient)?;
-        let (house_pda, _bump) = house_pda(program_id);
-        if *pool.key != house_pda {
-            return Err(PredictionMarketError::Unauthorized.into());
-        }
-        check_token_mint(pool, &crate::state::usdc_mint_devnet())?;
-        let price_data = price_account.try_borrow_data()?;
-        let price = validate_price_update(price_account.owner, &price_data, clock.unix_timestamp, &market.feed_id)?;
-        let odds = house_odds_milli(
-            price.price_micro_usd,
-            market.threshold_micro_usd,
-            time_left,
-            market.total_yes,
-            market.total_no,
-            side,
-            &market.feed_id,
-        )?;
-        locked_odds_milli = odds;
-        // Pool solvency, on the capped payout only: after this stake
-        // lands in the pool, the pool must cover the capped payouts
-        // owed on the winning side. A 5 USDC bet at 50x owes 100
-        // capped, not 250, so that is what the pool must cover.
-        let capped_payout = std::cmp::min(
-            (amount as u128)
-                .saturating_mul(odds as u128)
-                .saturating_div(1000) as u64,
-            HOUSE_MAX_PAYOUT_BASE,
-        );
-        let new_liability = match side {
-            SIDE_YES => market.yes_liability(),
-            SIDE_NO => market.no_liability(),
-            _ => 0,
-        }
-        .saturating_add(capped_payout);
-        let pool_balance = token_balance(pool)?;
-        if new_liability > pool_balance.saturating_add(amount) {
-            return Err(PredictionMarketError::PoolInsufficient.into());
-        }
-        pool_account = Some(pool);
-    } else if market.mode() != MODE_PARIMUTUEL {
-        return Err(PredictionMarketError::InvalidMode.into());
+    let time_left = market.close_ts - clock.unix_timestamp;
+    let max_bet = if time_left < HOUSE_LAST_MIN_SECS {
+        HOUSE_MAX_BET_LAST_MIN_BASE
+    } else {
+        HOUSE_MAX_BET_BASE
+    };
+    if amount > max_bet {
+        return Err(PredictionMarketError::MaxBetExceeded.into());
     }
+    let price_account = price_update.ok_or(PredictionMarketError::OracleFeedMismatch)?;
+    let pool = house_pool.ok_or(PredictionMarketError::PoolInsufficient)?;
+    let (house_pda, _bump) = house_pda(program_id);
+    if *pool.key != house_pda {
+        return Err(PredictionMarketError::Unauthorized.into());
+    }
+    check_token_mint(pool, &crate::state::usdc_mint_devnet())?;
+    let price_data = price_account.try_borrow_data()?;
+    let price = validate_price_update(price_account.owner, &price_data, clock.unix_timestamp, &market.feed_id)?;
+    let locked_odds_milli = house_odds_milli(
+        price.price_micro_usd,
+        market.threshold_micro_usd,
+        time_left,
+        market.total_yes,
+        market.total_no,
+        side,
+        &market.feed_id,
+    )?;
+    // Pool solvency, on the capped payout only: after this stake
+    // lands in the pool, the pool must cover the capped payouts
+    // owed on the winning side. A 5 USDC bet at 50x owes 100
+    // capped, not 250, so that is what the pool must cover.
+    let capped_payout = std::cmp::min(
+        (amount as u128)
+            .saturating_mul(locked_odds_milli as u128)
+            .saturating_div(1000) as u64,
+        HOUSE_MAX_PAYOUT_BASE,
+    );
+    let new_liability = match side {
+        SIDE_YES => market.yes_liability(),
+        SIDE_NO => market.no_liability(),
+        _ => 0,
+    }
+    .saturating_add(capped_payout);
+    let pool_balance = token_balance(pool)?;
+    if new_liability > pool_balance.saturating_add(amount) {
+        return Err(PredictionMarketError::PoolInsufficient.into());
+    }
+    let pool_account = pool;
 
     let (position_pda, position_bump) = Pubkey::find_program_address(
         &[
@@ -576,15 +561,9 @@ fn place_bet(
         p
     };
 
-    // In house mode the stake goes to the HousePool. Losing stakes
-    // stay in the pool and fund future winner payouts and house
-    // profit. In parimutuel mode the stake goes to the market vault
-    // and winners split the pot, exactly as before.
-    let stake_destination = if market.mode() == MODE_HOUSE {
-        pool_account.ok_or(PredictionMarketError::PoolInsufficient)?
-    } else {
-        vault_account
-    };
+    // The stake goes to the HousePool. Losing stakes stay in the
+    // pool and fund future winner payouts and house profit.
+    let stake_destination = pool_account;
     // transfer_checked needs a mint account, which PlaceBet does not pass
     // in, and the old code passed the token program as the authority.
     // Use plain transfer instead. The mint is already checked above
@@ -614,20 +593,18 @@ fn place_bet(
             .amount_yes
             .checked_add(amount)
             .ok_or(PredictionMarketError::ArithmeticOverflow)?;
-        if market.mode() == MODE_HOUSE {
-            let payout = std::cmp::min(
-                (amount as u128)
-                    .saturating_mul(locked_odds_milli as u128)
-                    .saturating_div(1000) as u64,
-                HOUSE_MAX_PAYOUT_BASE,
-            );
-            market.set_yes_liability(
-                market
-                    .yes_liability()
-                    .checked_add(payout)
-                    .ok_or(PredictionMarketError::ArithmeticOverflow)?,
-            );
-        }
+        let payout = std::cmp::min(
+            (amount as u128)
+                .saturating_mul(locked_odds_milli as u128)
+                .saturating_div(1000) as u64,
+            HOUSE_MAX_PAYOUT_BASE,
+        );
+        market.set_yes_liability(
+            market
+                .yes_liability()
+                .checked_add(payout)
+                .ok_or(PredictionMarketError::ArithmeticOverflow)?,
+        );
     } else {
         market.total_no = market
             .total_no
@@ -637,36 +614,32 @@ fn place_bet(
             .amount_no
             .checked_add(amount)
             .ok_or(PredictionMarketError::ArithmeticOverflow)?;
-        if market.mode() == MODE_HOUSE {
-            let payout = std::cmp::min(
-                (amount as u128)
-                    .saturating_mul(locked_odds_milli as u128)
-                    .saturating_div(1000) as u64,
-                HOUSE_MAX_PAYOUT_BASE,
-            );
-            market.set_no_liability(
-                market
-                    .no_liability()
-                    .checked_add(payout)
-                    .ok_or(PredictionMarketError::ArithmeticOverflow)?,
-            );
-        }
+        let payout = std::cmp::min(
+            (amount as u128)
+                .saturating_mul(locked_odds_milli as u128)
+                .saturating_div(1000) as u64,
+            HOUSE_MAX_PAYOUT_BASE,
+        );
+        market.set_no_liability(
+            market
+                .no_liability()
+                .checked_add(payout)
+                .ok_or(PredictionMarketError::ArithmeticOverflow)?,
+        );
     }
-    if market.mode() == MODE_HOUSE {
-        // Lock the odds, weighted average if adding to an existing
-        // position placed at different odds, so the payout is always
-        // total stake x average locked odds.
-        let old_stake = position.stake().saturating_sub(amount);
-        let new_locked = if old_stake == 0 {
-            locked_odds_milli
-        } else {
-            ((old_stake as u128)
-                .saturating_mul(position.locked_odds_milli as u128)
-                .saturating_add((amount as u128).saturating_mul(locked_odds_milli as u128))
-                .saturating_div(position.stake() as u128)) as u32
-        };
-        position.locked_odds_milli = new_locked;
-    }
+    // Lock the odds, weighted average if adding to an existing
+    // position placed at different odds, so the payout is always
+    // total stake x average locked odds.
+    let old_stake = position.stake().saturating_sub(amount);
+    let new_locked = if old_stake == 0 {
+        locked_odds_milli
+    } else {
+        ((old_stake as u128)
+            .saturating_mul(position.locked_odds_milli as u128)
+            .saturating_add((amount as u128).saturating_mul(locked_odds_milli as u128))
+            .saturating_div(position.stake() as u128)) as u32
+    };
+    position.locked_odds_milli = new_locked;
     save_market(market_account, &market)?;
     save_position(position_account, &position)?;
     msg!(
@@ -778,88 +751,48 @@ fn claim(program_id: &Pubkey, accounts: &[AccountInfo]) -> ProgramResult {
     check_token_mint(bettor_token_account, &crate::state::usdc_mint_devnet())?;
     check_token_mint(vault_account, &crate::state::usdc_mint_devnet())?;
 
-    // House mode: payout is stake x locked odds from the pool, loser
-    // gets 0. Losing stakes stay in the pool, they fund future winner
+    // Payout is stake x locked odds from the pool, loser gets 0.
+    // Losing stakes stay in the pool, they fund future winner
     // payouts and house profit. A market with no bets on the winning
     // side is a house profit, not a stuck pot: the house pays nobody
     // and keeps every stake already in the pool.
-    // Parimutuel mode: winners split the pot from the vault, and a
-    // resolved market with no bets on the winning side refunds every
-    // bettor in full, so the pot can never get stuck.
-    let payout = if market.mode() == MODE_HOUSE {
-        let payout = house_claim_payout(
-            market.status,
-            position.side,
-            market.winning_side,
-            position.stake(),
-            position.locked_odds_milli,
-        )?;
-        let pool = house_pool.ok_or(PredictionMarketError::PoolInsufficient)?;
-        let (house_pda, _house_bump) = house_pda(program_id);
-        if *pool.key != house_pda {
-            return Err(PredictionMarketError::Unauthorized.into());
-        }
-        check_token_mint(pool, &crate::state::usdc_mint_devnet())?;
-        if payout > token_balance(pool)? {
-            return Err(PredictionMarketError::PoolInsufficient.into());
-        }
-        payout
-    } else {
-        claim_payout(
-            market.status,
-            position.side,
-            market.winning_side,
-            position.stake(),
-            market.total_winning(),
-            market.total_pot(),
-        )?
-    };
+    let payout = house_claim_payout(
+        market.status,
+        position.side,
+        market.winning_side,
+        position.stake(),
+        position.locked_odds_milli,
+    )?;
+    let pool = house_pool.ok_or(PredictionMarketError::PoolInsufficient)?;
+    let (house_pda, house_bump) = house_pda(program_id);
+    if *pool.key != house_pda {
+        return Err(PredictionMarketError::Unauthorized.into());
+    }
+    check_token_mint(pool, &crate::state::usdc_mint_devnet())?;
+    if payout > token_balance(pool)? {
+        return Err(PredictionMarketError::PoolInsufficient.into());
+    }
 
     position.claimed = 1;
     if payout > 0 {
-        if market.mode() == MODE_HOUSE {
-            let pool = house_pool.ok_or(PredictionMarketError::PoolInsufficient)?;
-            let (_house_pda, house_bump) = house_pda(program_id);
-            let bump = [house_bump];
-            let seeds = house_signer_seeds(&bump);
-            invoke_signed(
-                &spl_token::instruction::transfer(
-                    &spl_token::id(),
-                    pool.key,
-                    bettor_token_account.key,
-                    pool.key,
-                    &[],
-                    payout,
-                )?,
-                &[
-                    pool.clone(),
-                    bettor_token_account.clone(),
-                    pool.clone(),
-                ],
-                &[&seeds[..]],
-            )?;
-        } else {
-            let id = market.market_id();
-            let id_bytes = id.to_le_bytes();
-            let bump = [market.market_bump];
-            let seeds = market_signer_seeds(&market.creator, &id_bytes, &bump);
-            invoke_signed(
-                &spl_token::instruction::transfer(
-                    &spl_token::id(),
-                    vault_account.key,
-                    bettor_token_account.key,
-                    market_account.key,
-                    &[],
-                    payout,
-                )?,
-                &[
-                    vault_account.clone(),
-                    bettor_token_account.clone(),
-                    market_account.clone(),
-                ],
-                &[&seeds[..]],
-            )?;
-        }
+        let bump = [house_bump];
+        let seeds = house_signer_seeds(&bump);
+        invoke_signed(
+            &spl_token::instruction::transfer(
+                &spl_token::id(),
+                pool.key,
+                bettor_token_account.key,
+                pool.key,
+                &[],
+                payout,
+            )?,
+            &[
+                pool.clone(),
+                bettor_token_account.clone(),
+                pool.clone(),
+            ],
+            &[&seeds[..]],
+        )?;
         market.total_claimed = market
             .total_claimed
             .checked_add(payout)
@@ -885,9 +818,6 @@ fn cash_out(program_id: &Pubkey, accounts: &[AccountInfo]) -> ProgramResult {
         return Err(PredictionMarketError::Unauthorized.into());
     }
     let mut market = load_market(market_account)?;
-    if market.mode() != MODE_HOUSE {
-        return Err(PredictionMarketError::InvalidMode.into());
-    }
     let mut position = load_position(position_account)?;
     if position.bettor != *bettor.key || position.market != *market_account.key {
         return Err(PredictionMarketError::Unauthorized.into());
@@ -1246,9 +1176,6 @@ fn place_multi_bet(
             return Err(PredictionMarketError::Unauthorized.into());
         }
         let market = load_market(&market_accounts[i])?;
-        if market.mode() != MODE_HOUSE {
-            return Err(PredictionMarketError::InvalidMode.into());
-        }
         if market.status != STATUS_OPEN || clock.unix_timestamp >= market.close_ts {
             return Err(PredictionMarketError::MarketNotOpen.into());
         }

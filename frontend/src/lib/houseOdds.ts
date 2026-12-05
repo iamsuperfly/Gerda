@@ -146,10 +146,6 @@ export function formatOdds(odds: number): string {
   return `${odds.toFixed(2)}x`;
 }
 
-export function payoutFor(stakeUsdc: number, odds: number): number {
-  return stakeUsdc * odds;
-}
-
 // Final payout for a single house bet: stake x odds, capped at
 // 100 USDC, the only safety, no matter the stake and the odds.
 // 1 USDC at 50x pays 50, 5 USDC at 50x would pay 250 so it pays

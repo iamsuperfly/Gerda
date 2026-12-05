@@ -21,6 +21,9 @@ export interface BetRow {
   // the asset column existed, which are all SOL.
   asset?: string | null;
   series: string;
+  // Mode as stored in Supabase: 1 on every new bet, 0 on old
+  // parimutuel rows from before the removal. The frontend never
+  // branches on it any more, it is only the stored value.
   mode: number;
   side: number;
   stake_usdc: number;
@@ -113,7 +116,6 @@ export interface BetInput {
   market_id: number;
   asset?: string;
   series: string;
-  mode: number;
   side: number;
   stake_usdc: number;
   locked_odds_milli: number | null;

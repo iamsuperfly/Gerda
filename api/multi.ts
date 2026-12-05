@@ -271,7 +271,7 @@ async function helius(method: string, params: unknown[]): Promise<any> {
 }
 
 // Market account layout, 343 bytes. Status at 288, winning side at
-// 289, totals at 264 and 272, resolved price at 290, mode at 316.
+// 289, totals at 264 and 272, resolved price at 290.
 function decodeMarket(dataB64: string): any {
   const bytes = base64Decode(dataB64);
   if (bytes.length < 333) throw new Error('Bad market account');
@@ -284,11 +284,10 @@ function decodeMarket(dataB64: string): any {
     status: bytes[288],
     winningSide: bytes[289],
     resolvedPriceMicroUsd: i64(290),
-    mode: bytes[316],
     thresholdMicroUsd: u64(200),
     closeTs: i64(240),
     // Market id lives in reserved[0..8], which starts at
-    // offset 308, and the mode byte is reserved[8] at 316.
+    // offset 308.
     marketId: u64(308),
   };
 }
@@ -469,19 +468,15 @@ async function ensureLegDetails(
 }
 
 // Series label for a market id. Market ids are base + epoch
-// slot, with bases 1000000 to 4000000 for parimutuel 30m, 1h,
-// 4h, 1d, and 5000000 to 8000000 for the same four series in
-// house mode. Multi legs are house only, so a 30m leg id is
-// near 5998000, not 1998000. Used only to backfill legs from
-// the chain, where the series was never stored on chain.
+// slot, with bases 5000000 to 8000000 for SOL, 15000000 to
+// 18000000 for ETH and 25000000 to 28000000 for BTC, all house
+// odds. Used only to backfill legs from the chain, where the
+// series was never stored on chain.
 function seriesForMarketId(marketId: number): string {
   const base = Math.floor(marketId / 1000000) * 1000000;
   const labels: Record<number, string> = {
-    1000000: '30m', 2000000: '1h', 3000000: '4h', 4000000: '1d',
     5000000: '30m', 6000000: '1h', 7000000: '4h', 8000000: '1d',
-    11000000: '30m', 12000000: '1h', 13000000: '4h', 14000000: '1d',
     15000000: '30m', 16000000: '1h', 17000000: '4h', 18000000: '1d',
-    21000000: '30m', 22000000: '1h', 23000000: '4h', 24000000: '1d',
     25000000: '30m', 26000000: '1h', 27000000: '4h', 28000000: '1d',
   };
   return labels[base] ?? '';

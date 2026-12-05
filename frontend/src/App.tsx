@@ -9,7 +9,6 @@ import {
   HOUSE_MAX_BET_LAST_MIN_USDC,
   HOUSE_MAX_BET_USDC,
   HOUSE_MAX_PAYOUT_USDC,
-  MODE_HOUSE,
   baseUnitsToUsdc,
   assetForFeedIdHex,
   feedIdHexForAsset,
@@ -47,7 +46,7 @@ import {
   seriesForAsset,
 } from './lib/recurring';
 import { fetchLiveBtcPrice, fetchLiveEthPrice, fetchLivePrice, fetchPythFeedAge, fetchPythFeedPrice, type LivePrice } from './lib/pyth';
-import { cappedPayoutFor, cashOutFor, formatOdds, houseOdds, payoutFor, sigmaForAsset } from './lib/houseOdds';
+import { cappedPayoutFor, cashOutFor, formatOdds, houseOdds, sigmaForAsset } from './lib/houseOdds';
 import {
   MULTI_MAX_LEGS,
   MULTI_MAX_PAYOUT_USDC,
@@ -115,35 +114,22 @@ import {
 // 68 percent. Same limit as the program, MAX_CASHOUT_PRICE_AGE_SECS.
 const CASHOUT_MAX_PRICE_AGE_SECS = 120;
 
-// All twenty four series the keeper creates, house and parimutuel,
+// All twelve series the keeper creates, house odds only,
 // 30m, 1h, 4h, 1d, SOL, ETH and BTC. The picker only shows the four
-// house series of the picked asset, but a wallet can have bets
-// in any of the twenty four, so the repair scan below walks all of
-// them. ETH series, 5 Dec 2026, step 6, ETH first: parimutuel
-// 11000000 to 14000000, house 15000000 to 18000000. BTC series,
-// 5 Dec 2026, step 6, BTC after ETH: parimutuel 21000000 to
-// 24000000, house 25000000 to 28000000.
+// series of the picked asset, but a wallet can have bets in any of
+// the twelve, so the repair scan below walks all of them. Old
+// parimutuel markets are not scanned any more: every parimutuel
+// position is settled and claimed, and the old rows already saved
+// in Supabase still show in My bets.
 const ALL_SERIES: { label: string; seconds: number; baseId: number; asset: string }[] = [
-  { label: '30m', seconds: 1800, baseId: 1000000, asset: 'SOL' },
-  { label: '1h', seconds: 3600, baseId: 2000000, asset: 'SOL' },
-  { label: '4h', seconds: 14400, baseId: 3000000, asset: 'SOL' },
-  { label: '1d', seconds: 86400, baseId: 4000000, asset: 'SOL' },
   { label: '30m', seconds: 1800, baseId: 5000000, asset: 'SOL' },
   { label: '1h', seconds: 3600, baseId: 6000000, asset: 'SOL' },
   { label: '4h', seconds: 14400, baseId: 7000000, asset: 'SOL' },
   { label: '1d', seconds: 86400, baseId: 8000000, asset: 'SOL' },
-  { label: '30m', seconds: 1800, baseId: 11000000, asset: 'ETH' },
-  { label: '1h', seconds: 3600, baseId: 12000000, asset: 'ETH' },
-  { label: '4h', seconds: 14400, baseId: 13000000, asset: 'ETH' },
-  { label: '1d', seconds: 86400, baseId: 14000000, asset: 'ETH' },
   { label: '30m', seconds: 1800, baseId: 15000000, asset: 'ETH' },
   { label: '1h', seconds: 3600, baseId: 16000000, asset: 'ETH' },
   { label: '4h', seconds: 14400, baseId: 17000000, asset: 'ETH' },
   { label: '1d', seconds: 86400, baseId: 18000000, asset: 'ETH' },
-  { label: '30m', seconds: 1800, baseId: 21000000, asset: 'BTC' },
-  { label: '1h', seconds: 3600, baseId: 22000000, asset: 'BTC' },
-  { label: '4h', seconds: 14400, baseId: 23000000, asset: 'BTC' },
-  { label: '1d', seconds: 86400, baseId: 24000000, asset: 'BTC' },
   { label: '30m', seconds: 1800, baseId: 25000000, asset: 'BTC' },
   { label: '1h', seconds: 3600, baseId: 26000000, asset: 'BTC' },
   { label: '4h', seconds: 14400, baseId: 27000000, asset: 'BTC' },
@@ -263,7 +249,6 @@ function betInputFor(found: FoundBet): BetInput {
     market_id: found.marketId,
     asset: assetForMarketId(found.marketId),
     series: labelForMarketId(found.marketId),
-    mode: found.market.mode,
     side: found.position.side,
     stake_usdc: Number(found.position.amountYes + found.position.amountNo) / 1000000,
     locked_odds_milli: found.position.lockedOddsMilli > 0 ? found.position.lockedOddsMilli : null,
@@ -448,6 +433,7 @@ export default function App() {
   const [betAmount, setBetAmount] = useState('5');
   const [busy, setBusy] = useState('');
   const [notice, setNotice] = useState('');
+  const [slipFull, setSlipFull] = useState(false);
   const [nowSecs, setNowSecs] = useState(Math.floor(Date.now() / 1000));
   const loadInFlight = useRef(false);
 
@@ -842,7 +828,7 @@ export default function App() {
           // The chain read failed for this bet. Show the saved
           // row anyway, with the saved result, rather than
           // dropping the bet from the list. Settle and Claim
-          // still work from the saved address and mode.
+          // still work from the saved address.
           const stubMarket = {
             address: addr,
             creator: KEEPER_CREATOR,
@@ -858,7 +844,6 @@ export default function App() {
             winningSide: row.status === 'won' ? row.side : row.side === SIDE_YES ? SIDE_NO : SIDE_YES,
             resolvedPriceMicroUsd: BigInt(Math.round(row.threshold_usd * 1000000)),
             resolvedAt: BigInt(row.close_ts),
-            mode: row.mode,
             yesLiability: 0n,
             noLiability: 0n,
           };
@@ -921,7 +906,6 @@ export default function App() {
                     market_id: item.row.market_id,
                     asset: item.row.asset ?? 'SOL',
                     series: item.row.series,
-                    mode: item.row.mode,
                     side: item.row.side,
                     stake_usdc: item.row.stake_usdc,
                     locked_odds_milli: item.row.locked_odds_milli,
@@ -956,8 +940,8 @@ export default function App() {
       // any bet it finds missing, so a failed save is retried on
       // the next load instead of being lost silently.
       // The full repair runs once per wallet per page session: all
-      // eight series, house and parimutuel, both creators, last 50
-      // markets each. Every load after that diffs only the
+      // twelve series, both creators, last 50 markets each. Every
+      // load after that diffs only the
       // selected series, last 10 markets, both creators, which is
       // cheap because the reads are cached.
       // A bet found on chain but missing from Supabase is recorded
@@ -1060,7 +1044,9 @@ export default function App() {
               market_address: item.address.toBase58(),
               market_id: item.marketId,
               series: series.label,
-              mode: item.market.mode,
+              // Every market scanned now is house odds, mode 1.
+              // Parimutuel markets are not scanned any more.
+              mode: 1,
               side: item.position.side,
               stake_usdc: stake,
               locked_odds_milli: item.position.lockedOddsMilli > 0 ? item.position.lockedOddsMilli : null,
@@ -1287,7 +1273,6 @@ export default function App() {
         market_id: Number(marketId),
         asset: market ? assetForFeedIdHex(market.feedIdHex) : asset,
         series: series.label,
-        mode: market.mode,
         side: betSide,
         stake_usdc: betAmountNum,
         locked_odds_milli: pos && pos.lockedOddsMilli > 0 ? pos.lockedOddsMilli : null,
@@ -1329,6 +1314,7 @@ export default function App() {
       question: `Will ${l.asset ?? 'SOL'} close above ${formatThresholdUsd(l.asset ?? 'SOL', l.threshold_usd)} in ${l.series}?`,
     }));
     setSlipLegs(legs);
+    setSlipFull(false);
     setMultiStake(String(sharedBet.stake_usdc));
     setMultiConfirm(false);
     if (openLegs.length < sharedBet.legs.length) {
@@ -1358,8 +1344,7 @@ export default function App() {
   // Add the current market to the slip, at the live house odds
   // shown now. Tapping the same pick again removes it, tapping
   // the opposite side swaps it. One pick per market, at most 6
-  // picks per slip. Multi bets are house mode only, so the
-  // buttons only show on a house market.
+  // picks per slip. Multi bets are house only.
   function addToSlip(side: number): void {
     if (!market || !house) return;
     const odds = side === SIDE_YES ? house.yesOdds : house.noOdds;
@@ -1374,6 +1359,18 @@ export default function App() {
       closeTs: Number(market.closeTs),
       question: market.question,
     };
+    // A tap on a pick already in the slip removes it or swaps its
+    // side, so it never counts as a new pick and never hits the
+    // limit. A tap on a new pick when the slip already holds 6
+    // picks shows the warning and adds nothing.
+    const existingLeg = slipLegs.find((l) => l.marketAddress === leg.marketAddress);
+    if (!existingLeg && slipLegs.length >= MULTI_MAX_LEGS) {
+      setSlipFull(true);
+      setMultiConfirm(false);
+      setSlipReprice(null);
+      return;
+    }
+    setSlipFull(false);
     setSlipLegs((prev) => {
       const existing = prev.find((l) => l.marketAddress === leg.marketAddress);
       if (existing && existing.side === side) {
@@ -1391,6 +1388,7 @@ export default function App() {
 
   function removeSlipLeg(marketAddress: string): void {
     setSlipLegs((prev) => prev.filter((l) => l.marketAddress !== marketAddress));
+    setSlipFull(false);
     setMultiConfirm(false);
     setSlipReprice(null);
   }
@@ -1503,7 +1501,6 @@ export default function App() {
         market_id: Number(marketId),
         asset: assetForFeedIdHex(market.feedIdHex),
         series: series.label,
-        mode: market.mode,
         side: position.side,
         stake_usdc: positionStakeUsdc,
         locked_odds_milli: position.lockedOddsMilli > 0 ? position.lockedOddsMilli : null,
@@ -1709,6 +1706,7 @@ export default function App() {
       if (label === 'Place multi bet') {
         await recordJustPlacedMulti(sig);
         setSlipLegs([]);
+        setSlipFull(false);
         setMultiConfirm(false);
         // The slip came from a shared code, so the shared card
         // is done now that the bet is placed.
@@ -1785,9 +1783,6 @@ export default function App() {
   }
 
   const pot = market ? market.totalYes + market.totalNo : 0n;
-  const noWinner = market !== null && market.mode !== MODE_HOUSE && market.status === 1 &&
-    ((market.winningSide === SIDE_YES && market.totalYes === 0n) ||
-      (market.winningSide === SIDE_NO && market.totalNo === 0n));
   const yesOdds =
     market && pot > 0n ? Number((market.totalYes * 100n) / pot) : 50;
   const noOdds = 100 - yesOdds;
@@ -1832,9 +1827,8 @@ export default function App() {
       })
     : null;
   const betAmountNum = Number.parseFloat(betAmount) || 0;
-  const isHouse = market !== null && market.mode === MODE_HOUSE;
   // Odds on the ticket, from the position the program wrote
-  // at bet time. Null on parimutuel markets and old positions.
+  // at bet time. Null on old positions with no locked odds.
   const lockedOdds =
     position !== null && position.lockedOddsMilli > 0
       ? position.lockedOddsMilli / 1000
@@ -1882,7 +1876,6 @@ export default function App() {
       ? cashOutFor(positionStakeUsdc, lockedOdds, positionCurrentOdds)
       : null;
   const canCashOut =
-    isHouse &&
     market !== null &&
     market.status === 0 &&
     timeLeft > 0 &&
@@ -1895,7 +1888,6 @@ export default function App() {
   // than no figure: on 5 Dec 2026 a stale ETH price made a
   // multi preview wrong by 68 percent.
   const cashOutPaused =
-    isHouse &&
     market !== null &&
     market.status === 0 &&
     timeLeft > 0 &&
@@ -1907,7 +1899,7 @@ export default function App() {
     timeLeft < HOUSE_LAST_MIN_SECS
       ? HOUSE_MAX_BET_LAST_MIN_USDC
       : HOUSE_MAX_BET_USDC;
-  const overHouseMaxBet = isHouse && betAmountNum > houseMaxBet;
+  const overHouseMaxBet = betAmountNum > houseMaxBet;
   const canResolve =
     market !== null &&
     market.status === 0 &&
@@ -1921,7 +1913,7 @@ export default function App() {
     position.side === market.winningSide;
   const canClaim =
     market !== null && market.status === 1 && position !== null &&
-    !position.claimed && (wonCurrent || noWinner);
+    !position.claimed && wonCurrent;
   // Bet slip, multi bet. Picks whose markets closed while the
   // slip was being built are dropped, with a plain note. A leg on
   // the market shown now uses the live house odds, other legs
@@ -2064,14 +2056,14 @@ export default function App() {
                 <div className="lbl">USDC won</div>
               </div>
               <div className="counter">
-                <div className="big">{walletUsdcKnown ? (walletUsdc !== null ? walletUsdc.toFixed(2) : 'Not found') : 'Loading'}</div>
+                <div className="big">{walletUsdcKnown ? (walletUsdc !== null ? walletUsdc.toFixed(2) : '-') : 'Loading'}</div>
                 <div className="lbl">Wallet balance (USDC)</div>
               </div>
               <div className="counter">
                 <div className="big">
                   {signedIn.profile.total_wins + signedIn.profile.total_losses > 0
                     ? `${Math.round((signedIn.profile.total_wins / (signedIn.profile.total_wins + signedIn.profile.total_losses)) * 100)}%`
-                    : 'No bets yet'}
+                    : '0%'}
                 </div>
                 <div className="lbl">Win rate</div>
               </div>
@@ -2141,26 +2133,19 @@ export default function App() {
             const prevOdds = prevPos.lockedOddsMilli > 0 ? prevPos.lockedOddsMilli / 1000 : null;
             const prevWon = prev.status === 1 && prev.winningSide === prevPos.side;
             const prevCashedOut = row.status === 'cashed_out';
-            const prevNoWinner = prev.mode !== MODE_HOUSE && prev.status === 1 &&
-              ((prev.winningSide === SIDE_YES && prev.totalYes === 0n) ||
-                (prev.winningSide === SIDE_NO && prev.totalNo === 0n));
             // House payout is capped at 100 USDC, the only safety.
-            // Parimutuel winners split the pot, no cap there.
+            // An old parimutuel row has no locked odds, so its saved
+            // payout is shown as it is, the cap only applies to
+            // house rows, which always have locked odds.
             const prevPayout = row.payout_usdc !== null
-              ? (prev.mode === MODE_HOUSE ? Math.min(row.payout_usdc, HOUSE_MAX_PAYOUT_USDC) : row.payout_usdc)
-              : prevWon && prevOdds !== null ? (prev.mode === MODE_HOUSE ? cappedPayoutFor(prevStake, prevOdds) : payoutFor(prevStake, prevOdds)) : null;
+              ? (row.locked_odds_milli !== null ? Math.min(row.payout_usdc, HOUSE_MAX_PAYOUT_USDC) : row.payout_usdc)
+              : prevWon && prevOdds !== null ? cappedPayoutFor(prevStake, prevOdds) : null;
             const prevCanSettle = prev.status === 0 && nowSecs >= Number(prev.closeTs) &&
               nowSecs <= Number(prev.closeTs) + RESOLVE_WINDOW;
-            // Claim only pays a winner, or a refund when no one bet
-            // on the winning side. A lost bet claims nothing, so
-            // its Claim button stays disabled and never sends a
-            // claim transaction. A saved row that already says lost
-            // or claimed is never a refund, even though a saved
-            // stub market has zero totals on both sides.
-            const prevIsRefund = !prevWon && prevNoWinner &&
-              row.status !== 'lost' && row.status !== 'claimed';
-            const prevCanClaim = prev.status === 1 && !prevPos.claimed &&
-              (prevWon || prevIsRefund);
+            // Claim only pays a winner. A lost bet claims nothing,
+            // so its Claim button stays disabled and never sends a
+            // claim transaction.
+            const prevCanClaim = prev.status === 1 && !prevPos.claimed && prevWon;
             return (
               <div key={prev.address.toBase58()} style={{ borderTop: '1px solid #333', paddingTop: 12, marginTop: 12 }}>
                 <h3 style={{ marginBottom: 4 }}>{prev.question}</h3>
@@ -2169,13 +2154,17 @@ export default function App() {
                 {prevCashedOut ? (
                   <p>Result: you cashed out{row.cashout_usdc !== null && row.cashout_usdc !== undefined ? ` for ${row.cashout_usdc.toFixed(2)} USDC` : ''}.</p>
                 ) : prev.status === 1 ? (
-                  <p>Result: {prev.winningSide === SIDE_YES ? 'Yes' : 'No'} won at {microUsdToUsd(prev.resolvedPriceMicroUsd)}. {prevIsRefund ? 'No one bet on the winning side, so you get a full refund.' : prevWon ? (prevPayout !== null ? `You won ${prevPayout.toFixed(2)} USDC.` : 'You won.') : 'You lost.'}{prevPos.claimed ? ' Claimed.' : ''}</p>
+                  <p>Result: {prev.winningSide === SIDE_YES ? 'Yes' : 'No'} won at {microUsdToUsd(prev.resolvedPriceMicroUsd)}. {prevWon ? (prevPayout !== null ? `You won ${prevPayout.toFixed(2)} USDC.` : 'You won.') : 'You lost.'}{prevPos.claimed ? ' Claimed.' : ''}</p>
                 ) : null}
                 {!prevCashedOut && prev.status === 0 && (
                   <p>Result: waiting to settle.</p>
                 )}
-                <button className="btn" disabled={!publicKey || !!busy || !prevCanSettle} onClick={() => resolveMarket(prev)}>Settle</button>{' '}
-                <button className="btn green" disabled={!publicKey || !!busy || !prevCanClaim} onClick={() => { if (!prevCanClaim) return; run('Claim', async () => { return new Transaction().add(await claimIx(publicKey!, prev.address, prev.mode)); }, prev); }}>{prevIsRefund ? 'Claim refund' : 'Claim winnings'}</button>{' '}
+                {prevCanSettle && (
+                  <button className="btn" disabled={!publicKey || !!busy} onClick={() => resolveMarket(prev)}>Settle</button>
+                )}{' '}
+                {prevCanClaim && (
+                  <button className="btn green" disabled={!publicKey || !!busy} onClick={() => { if (!prevCanClaim) return; run('Claim', async () => { return new Transaction().add(await claimIx(publicKey!, prev.address)); }, prev); }}>Claim winnings</button>
+                )}{' '}
               </div>
             );
           })}
@@ -2341,9 +2330,10 @@ export default function App() {
                     )}
                   </div>
                 )}{' '}
+                {multiCanClaim && (
                 <button
                   className="btn green"
-                  disabled={!publicKey || !!busy || !multiCanClaim}
+                  disabled={!publicKey || !!busy}
                   onClick={() => {
                     if (!multiCanClaim) return;
                     run(
@@ -2364,7 +2354,8 @@ export default function App() {
                   }}
                 >
                   Claim winnings
-                </button>{' '}
+                </button>
+                )}{' '}
                 <button className="btn" disabled={!publicKey || !!shareBusy} onClick={() => shareMyMulti(row)}>Share</button>
                 {multiShareByAddress[row.multi_address] && (
                   <p>Share link: {multiShareByAddress[row.multi_address].link} <button className="btn" type="button" onClick={() => copyLink(multiShareByAddress[row.multi_address].link)}>Copy link</button></p>
@@ -2389,6 +2380,8 @@ export default function App() {
           <div className="logo">GERDA<small>SOLANA PREDICTION MARKET</small></div>
           <div className="walletbtn"><WalletMultiButton /></div>
         </header>
+        {busy && <p className="notice" role="status">Working: {busy}</p>}
+        {notice && <div className="notice" role="status">{notice}</div>}
         <p style={{ marginTop: 16 }}><button className="btn" type="button" onClick={() => window.location.assign('/')}>Go home</button></p>
         {profileGroup}
       </div>
@@ -2401,6 +2394,9 @@ export default function App() {
         <div className="logo">GERDA<small>SOLANA PREDICTION MARKET</small></div>
         <div className="walletbtn">{publicKey ? (<a className="profile-top-btn" href="/profile">Profile</a>) : (<WalletMultiButton />)}</div>
       </header>
+
+      {busy && <p className="notice" role="status">Working: {busy}</p>}
+      {notice && <div className="notice" role="status">{notice}</div>}
 
       <div className="evidence">
         <span className="dot" />LIVE{' '}
@@ -2417,7 +2413,7 @@ export default function App() {
 
       <div className="steps">
         <div className="step"><div className="num">01</div><div className="t">Pick a time</div><p>30 minutes, 1 hour, 4 hours or 1 day. The next market starts at the live price when it opens.</p></div>
-        <div className="step"><div className="num">02</div><div className="t">Bet Yes or No</div><p>Odds move with price, time, money flow and sentiment.</p></div>
+        <div className="step"><div className="num">02</div><div className="t">Bet Yes or No</div><p>Odds move with price, time and money flow.</p></div>
         <div className="step"><div className="num">03</div><div className="t">Claim your share</div><p>Winners are paid their stake times the odds they bet at. Losers get nothing back.</p></div>
       </div>
 
@@ -2497,7 +2493,7 @@ export default function App() {
       <div className="col-main">
       <section className="card" id="pick">
         <h2>Pick a market</h2>
-        <div className="sidegrid">
+        <div className="sidegrid three">
           {(['SOL', 'ETH', 'BTC'] as const).map((a) => (
             <button
               key={a}
@@ -2537,7 +2533,7 @@ export default function App() {
         {livePrice ? (
           <div className="price">${livePrice.priceUsd.toFixed(2)}{pctText ? <span className={pctClass}> {pctText}</span> : null}</div>
         ) : (
-          <div className="price">No price</div>
+          <div className="price price-loading">Loading price</div>
         )}
         <p className="meta">{livePrice ? `Source: ${livePrice.source}, updated ${livePrice.ageSeconds}s ago` : (priceError || 'Loading live price, retrying every 10 seconds.')}</p>
         <p style={{ fontFamily: 'Georgia, serif', margin: '10px 0 0' }}>{displayQuestion}{threshold !== null ? ` Threshold ${formatThresholdUsd(asset, threshold)}, strictly above means Yes wins.` : ''}</p>
@@ -2569,11 +2565,8 @@ export default function App() {
             {market.status === 1 && (
               <p>Resolved: {market.winningSide === SIDE_YES ? 'Yes' : 'No'} won at {microUsdToUsd(market.resolvedPriceMicroUsd)}.</p>
             )}
-            {noWinner && (
-              <p>No one bet on the winning side, so everyone gets a full refund.</p>
-            )}
             {position && (
-              <p>Your bet: {position.side === SIDE_YES ? 'Yes' : 'No'} {baseUnitsToUsdc(position.amountYes + position.amountNo)} USDC{isHouse && lockedOdds !== null ? ` at ${formatOdds(lockedOdds)}, pays ${cappedPayoutFor(positionStakeUsdc, lockedOdds).toFixed(2)} USDC if ${position.side === SIDE_YES ? 'Yes' : 'No'} wins` : ''}{position.claimed ? ' · Claimed' : ''}</p>
+              <p>Your bet: {position.side === SIDE_YES ? 'Yes' : 'No'} {baseUnitsToUsdc(position.amountYes + position.amountNo)} USDC{lockedOdds !== null ? ` at ${formatOdds(lockedOdds)}, pays ${cappedPayoutFor(positionStakeUsdc, lockedOdds).toFixed(2)} USDC if ${position.side === SIDE_YES ? 'Yes' : 'No'} wins` : ''}{position.claimed ? ' · Claimed' : ''}</p>
             )}
           </div>
         )}
@@ -2586,7 +2579,7 @@ export default function App() {
             <button type="button" className={`side yes ${betSide === SIDE_YES ? '' : 'off'}`} onClick={() => setBetSide(SIDE_YES)}>YES · {yesOdds}%</button>
             <button type="button" className={`side no ${betSide === SIDE_NO ? '' : 'off'}`} onClick={() => setBetSide(SIDE_NO)}>NO · {noOdds}%</button>
           </div>
-          {isHouse && house && (
+          {house && (
             <div>
               <button type="button" className="btn" disabled={!publicKey || !!busy} onClick={() => addToSlip(SIDE_YES)}>
                 {slipLegs.some((l) => l.marketAddress === market.address.toBase58() && l.side === SIDE_YES) ? 'Remove Yes from slip' : 'Add Yes to slip'}
@@ -2597,13 +2590,13 @@ export default function App() {
               <p>Add a pick to your multi bet slip. One slip, several picks, one stake, all picks must win.</p>
             </div>
           )}
-          {isHouse && (
+          {(
             <p>Max bet {HOUSE_MAX_BET_USDC} USDC, {HOUSE_MAX_BET_LAST_MIN_USDC} USDC in the last {HOUSE_LAST_MIN_SECS} seconds before close.</p>
           )}
           <label>Amount (USDC)</label>
           <div className="stake-row">
             <input value={betAmount} onChange={(e) => setBetAmount(e.target.value)} />
-            {isHouse && (
+            {(
               <button className="btn max" type="button" disabled={!!busy} onClick={() => setBetAmount(String(houseMaxBet))}>Max</button>
             )}
           </div>
@@ -2621,7 +2614,6 @@ export default function App() {
                     market.address,
                     betSide,
                     usdcToBaseUnits(betAmount),
-                    market.mode,
                     pushFeedAccountForAsset(marketAsset),
                   ),
                 );
@@ -2629,7 +2621,7 @@ export default function App() {
               })
             }
           >
-            {busy === 'Place bet' ? 'Working' : `Bet ${betSide === SIDE_YES ? 'Yes' : 'No'} ${betAmount} USDC${isHouse && house ? ` at ${formatOdds(betSide === SIDE_YES ? house.yesOdds : house.noOdds)}` : ''}`}
+            {busy === 'Place bet' ? 'Working' : `Bet ${betSide === SIDE_YES ? 'Yes' : 'No'} ${betAmount} USDC${house ? ` at ${formatOdds(betSide === SIDE_YES ? house.yesOdds : house.noOdds)}` : ''}`}
           </button>
         </section>
       )}
@@ -2638,6 +2630,9 @@ export default function App() {
         <h2>Bet slip, multi bet</h2>
         {prunedSlipCount > 0 && (
           <p>A pick closed while you were building this slip, so it was removed.</p>
+        )}
+        {slipFull && (
+          <p className="notice">You can only add 6 picks to one slip. Place this slip first, or remove a pick to add another.</p>
         )}
         {displaySlipLegs.length === 0 && (
           <p>No picks yet. Tap Add to slip on any market to start your slip.</p>
@@ -2749,19 +2744,21 @@ export default function App() {
         </section>
       )}
 
-      {market !== null && (
+      {market !== null && (canResolve || canClaim) && (
         <section className="card">
           <h2>Settle and claim</h2>
-          <p>When the market closes, Gerda settles it, then winners can claim their winnings.{noWinner ? ' No one bet on the winning side, so every bettor claims a full refund.' : ''}</p>
-          <button className="btn" disabled={!publicKey || !!busy || !canResolve} onClick={() => resolveMarket()}>Settle</button>{' '}
-          <button className="btn green" disabled={!publicKey || !!busy || !canClaim} onClick={() => { if (!canClaim) return; run('Claim', async () => { return new Transaction().add(await claimIx(publicKey!, market.address, market.mode)); }, market); }}>{noWinner ? 'Claim refund' : 'Claim winnings'}</button>
+          <p>When the market closes, Gerda settles it, then winners can claim their winnings.</p>
+          {canResolve && (
+            <button className="btn" disabled={!publicKey || !!busy} onClick={() => resolveMarket()}>Settle</button>
+          )}{' '}
+          {canClaim && (
+            <button className="btn green" disabled={!publicKey || !!busy} onClick={() => { if (!canClaim) return; run('Claim', async () => { return new Transaction().add(await claimIx(publicKey!, market.address)); }, market); }}>Claim winnings</button>
+          )}
         </section>
       )}
 
       </div>
       </div>
-      {busy && <p>Working: {busy}</p>}
-      {notice && <div className="notice">{notice}</div>}
 
       <footer>
         <div className="footer-inner">

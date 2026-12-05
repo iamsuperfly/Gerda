@@ -109,11 +109,12 @@ export function assetForMarketId(marketId: number): 'SOL' | 'ETH' | 'BTC' {
 
 export const SIDE_YES = 1;
 export const SIDE_NO = 2;
-export const MODE_PARIMUTUEL = 0;
+// Every market is house odds, mode 1. The mode byte stays in the
+// instruction data and on the account, but no code reads it or
+// branches on it any more.
 export const MODE_HOUSE = 1;
 export const MARKET_LEN = 343;
 export const POSITION_LEN = 94;
-export const POSITION_LEN_V1 = 90;
 export const SETTLEMENT_WINDOW_SECS = 600;
 export const GRACE_PERIOD_SECS = 7 * 24 * 60 * 60;
 
@@ -381,10 +382,8 @@ export interface MarketState {
   winningSide: number;
   resolvedPriceMicroUsd: bigint;
   resolvedAt: bigint;
-  // House mode, read from reserved: mode at offset 316 (reserved[8]),
-  // 0 parimutuel, 1 house. Gross payout owed if Yes wins at 317
-  // (reserved[9..17]), if No wins at 325 (reserved[17..25]).
-  mode: number;
+  // Gross payout owed if Yes wins at 317 (reserved[9..17]),
+  // if No wins at 325 (reserved[17..25]).
   yesLiability: bigint;
   noLiability: bigint;
 }
@@ -422,7 +421,6 @@ export function decodeMarket(address: PublicKey, data: Uint8Array): MarketState 
     winningSide: data[289],
     resolvedPriceMicroUsd: readI64(d, 290),
     resolvedAt: readI64(d, 298),
-    mode: data.length > 316 ? data[316] : MODE_PARIMUTUEL,
     yesLiability: data.length >= 325 ? readU64(d, 317) : 0n,
     noLiability: data.length >= 333 ? readU64(d, 325) : 0n,
   };
@@ -436,7 +434,7 @@ export interface PositionState {
   amountYes: bigint;
   amountNo: bigint;
   // Locked odds x 1000, for example 2810 for 2.81x, at offset 90.
-  // Only present on 94 byte house mode positions, 0 otherwise.
+  // Present on all 94 byte positions, 0 otherwise.
   lockedOddsMilli: number;
 }
 
@@ -494,7 +492,7 @@ export function createMarketIx(
   question: string,
   thresholdMicroUsd: bigint,
   closeTs: bigint,
-  mode: number = MODE_PARIMUTUEL,
+  mode: number = MODE_HOUSE,
 ): TransactionInstruction {
   const [market] = marketPda(creator, id);
   const [vault] = vaultPda(market);
@@ -525,7 +523,6 @@ export async function placeBetIx(
   market: PublicKey,
   side: number,
   amountUsdcBaseUnits: bigint,
-  mode: number = MODE_PARIMUTUEL,
   feedAccount: PublicKey = SOL_USD_PUSH_FEED_ACCOUNT,
 ): Promise<TransactionInstruction> {
   const [position] = positionPda(market, bettor);
@@ -541,17 +538,15 @@ export async function placeBetIx(
     { pubkey: SystemProgram.programId, isSigner: false, isWritable: false },
     { pubkey: SYSVAR_RENT_PUBKEY, isSigner: false, isWritable: false },
   ];
-  if (mode === MODE_HOUSE) {
-    // House mode needs the live price to lock the odds, and the pool
-    // to take the stake, as two trailing accounts after rent.
-    // The price account is the market's own asset price, SOL,
-    // ETH or BTC, never a fixed SOL account.
-    const [pool] = housePoolPda();
-    keys.push(
-      { pubkey: feedAccount, isSigner: false, isWritable: false },
-      { pubkey: pool, isSigner: false, isWritable: true },
-    );
-  }
+  // Every bet needs the live price to lock the odds, and the pool
+  // to take the stake, as two trailing accounts after rent.
+  // The price account is the market's own asset price, SOL,
+  // ETH or BTC, never a fixed SOL account.
+  const [pool] = housePoolPda();
+  keys.push(
+    { pubkey: feedAccount, isSigner: false, isWritable: false },
+    { pubkey: pool, isSigner: false, isWritable: true },
+  );
   return new TransactionInstruction({
     programId: PROGRAM_ID,
     keys,
@@ -596,7 +591,6 @@ export function cancelStaleIx(
 export async function claimIx(
   bettor: PublicKey,
   market: PublicKey,
-  mode: number = MODE_PARIMUTUEL,
 ): Promise<TransactionInstruction> {
   const [position] = positionPda(market, bettor);
   const [vault] = vaultPda(market);
@@ -609,12 +603,10 @@ export async function claimIx(
     { pubkey: bettorAta, isSigner: false, isWritable: true },
     { pubkey: TOKEN_PROGRAM_ID, isSigner: false, isWritable: false },
   ];
-  if (mode === MODE_HOUSE) {
-    // House mode pays winners from the pool, not the market vault,
-    // so the pool is a trailing account after the token program.
-    const [pool] = housePoolPda();
-    keys.push({ pubkey: pool, isSigner: false, isWritable: true });
-  }
+  // Winners are paid from the pool, not the market vault,
+  // so the pool is a trailing account after the token program.
+  const [pool] = housePoolPda();
+  keys.push({ pubkey: pool, isSigner: false, isWritable: true });
   return new TransactionInstruction({
     programId: PROGRAM_ID,
     keys,
@@ -622,8 +614,8 @@ export async function claimIx(
   });
 }
 
-// Cash out a house mode position before the market closes. The house
-// buys the bet back at a discount, marks the position claimed, and
+// Cash out a position before the market closes. The house buys
+// the bet back at a discount, marks the position claimed, and
 // pays from the pool. No args, discriminant 5.
 export async function cashOutIx(
   bettor: PublicKey,

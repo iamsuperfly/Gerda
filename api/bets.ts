@@ -32,7 +32,9 @@
 //            position_address? } or the same with a signature.
 //            Reads the market from the chain
 //            and updates the saved bets for that market to won,
-//            lost, claimed, refunded or cancelled, with the payout.
+//            lost, claimed or cancelled, with the payout. A
+//            cancelled market refunds the stake, saved as
+//            cancelled with payout equal to the stake.
 //            The result comes from the chain, never from the
 //            caller, so any wallet can trigger a refresh and the
 //            answer is still true. The keeper calls this after it
@@ -297,7 +299,7 @@ async function helius(method: string, params: unknown[]): Promise<any> {
 }
 
 // Market account layout, 343 bytes. Status at 288, winning side at
-// 289, totals at 264 and 272, resolved price at 290, mode at 316.
+// 289, totals at 264 and 272, resolved price at 290.
 function decodeMarket(dataB64: string): any {
   const bytes = base64Decode(dataB64);
   if (bytes.length < 333) throw new Error('Bad market account');
@@ -310,7 +312,6 @@ function decodeMarket(dataB64: string): any {
     status: bytes[288],
     winningSide: bytes[289],
     resolvedPriceMicroUsd: i64(290),
-    mode: bytes[316],
     thresholdMicroUsd: u64(200),
     closeTs: i64(240),
   };
@@ -355,31 +356,23 @@ function num(v: unknown): number {
   return Number.isFinite(n) ? n : 0;
 }
 
-// Payout for one bet, from the market totals on chain.
-// House mode: stake times locked odds. Parimutuel: stake times
-// the pot over the winning side total. No one on the winning
-// side: full refund.
+// Payout for one bet, from the locked odds on the row.
+// House only: stake times locked odds, capped at 100 USDC.
+// A row with no locked odds is an old parimutuel row, which
+// keeps its saved payout, it is never recomputed from pot
+// maths, which no longer exists. A loser gets 0 even if nobody
+// bet the winning side: the house pays winners from the pool,
+// losing stakes stay in the pool.
 function payoutForBet(bet: any, market: any): { status: string; payoutUsdc: number } {
   const stake = num(bet.stake_usdc);
-  const totalYes = Number(market.totalYes);
-  const totalNo = Number(market.totalNo);
-  const pot = totalYes + totalNo;
-  const winningTotal = market.winningSide === 1 ? totalYes : totalNo;
-  // No one on the winning side: parimutuel only, full refund,
-  // the pot came from the other bets. House mode never refunds
-  // here: the house pays winners from the pool, losers lose
-  // their stake even if nobody bet the winning side. If the
-  // winning total is 0, this bettor cannot be a winner, so a
-  // house bet falls through to lost below, payout 0.
-  if (winningTotal === 0 && bet.mode === 0) return { status: 'refunded', payoutUsdc: stake };
   const won = bet.side === market.winningSide;
   if (!won) return { status: 'lost', payoutUsdc: 0 };
-  if (bet.mode === 1 && bet.locked_odds_milli) {
-    // House mode payout is capped at 100 USDC, the only safety,
+  if (bet.locked_odds_milli) {
+    // House payout is capped at 100 USDC, the only safety,
     // no matter the stake and the odds, like the program.
     return { status: 'won', payoutUsdc: Math.min((stake * bet.locked_odds_milli) / 1000, 100) };
   }
-  return { status: 'won', payoutUsdc: (stake * pot) / winningTotal };
+  return { status: 'won', payoutUsdc: num(bet.payout_usdc) };
 }
 
 async function listBets(wallet: string): Promise<any[]> {
@@ -405,12 +398,15 @@ async function recordBet(wallet: string, bet: any, txSignature: unknown, positio
   const marketAddress = bet.market_address;
   const marketId = Number(bet.market_id);
   const side = Number(bet.side);
-  const mode = Number(bet.mode);
+  // Mode is always 1, house odds. The frontend no longer sends
+  // it, so a missing mode is 1. An explicit mode 0 is a
+  // parimutuel bet and is refused.
+  const mode = bet.mode === undefined || bet.mode === null ? 1 : Number(bet.mode);
   const stake = Number(bet.stake_usdc);
   const threshold = Number(bet.threshold_usd);
   const closeTs = Number(bet.close_ts);
   if (typeof marketAddress !== 'string' || !marketAddress) throw new Error('Missing market');
-  if (!Number.isFinite(marketId) || (side !== 1 && side !== 2) || (mode !== 0 && mode !== 1)) {
+  if (!Number.isFinite(marketId) || (side !== 1 && side !== 2) || mode !== 1) {
     throw new Error('Bad bet');
   }
   if (!Number.isFinite(stake) || stake <= 0 || !Number.isFinite(threshold) || !Number.isFinite(closeTs)) {
@@ -562,7 +558,9 @@ async function cashOutBet(
   const marketAddress = bet.market_address;
   const marketId = Number(bet.market_id);
   const side = Number(bet.side);
-  const mode = Number(bet.mode);
+  // Mode is always 1, house odds. The frontend no longer sends
+  // it, so a missing mode is 1.
+  const mode = bet.mode === undefined || bet.mode === null ? 1 : Number(bet.mode);
   const stake = Number(bet.stake_usdc);
   const threshold = Number(bet.threshold_usd);
   const closeTs = Number(bet.close_ts);
@@ -711,9 +709,6 @@ async function refreshMarket(wallet: string, marketAddress: string, positionAddr
     if (result.status === 'won' && row.wallet_address === wallet && claimedForCaller === true) {
       patch.status = 'claimed';
       patch.claimed = true;
-    } else if (result.status === 'refunded' && row.wallet_address === wallet && claimedForCaller === true) {
-      patch.status = 'claimed';
-      patch.claimed = true;
     } else if (result.status === 'lost' && row.wallet_address === wallet && claimedForCaller === true) {
       // A losing bet cannot be claimed, only cashed out, and a
       // cash out marks the position claimed before the market
@@ -732,8 +727,8 @@ async function refreshMarket(wallet: string, marketAddress: string, positionAddr
       patch.payout_usdc = null;
       patch.claimed = true;
     }
-    // A claimed bet stays claimed, a refunded bet that was claimed
-    // stays claimed, never move a finished bet back to open.
+    // A claimed bet stays claimed, never move a finished bet
+    // back to open.
     if (row.status === 'claimed') continue;
     await sb(`bets?id=eq.${row.id}`, 'PATCH', patch);
   }

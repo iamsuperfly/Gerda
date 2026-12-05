@@ -2,11 +2,11 @@
 
 ### Pick a time. Bet Yes or No. The oracle settles it.
 
-**A yes or no USDC prediction market built on Solana.** Pick 30m, 1h, 4h or 1d, bet on whether SOL closes above the price it started at, and winners split the pot. No human resolver, no AMM, no liquidity needed. Markets keep recurring, the next one starts automatically when the last one closes.
+**A yes or no USDC prediction market built on Solana.** Pick 30m, 1h, 4h or 1d, bet on whether SOL, ETH or BTC closes above the price it started at, at fixed house odds locked when you bet. No human resolver, no AMM. Markets keep recurring, the next one starts automatically when the last one closes.
 
 [![Rust](https://img.shields.io/badge/Rust-1.100-000000?style=flat-square&logo=rust)](https://www.rust-lang.org/) [![Solana Devnet](https://img.shields.io/badge/Solana-Devnet-9945FF?style=flat-square&logo=solana)](https://explorer.solana.com/address/13NXgDuZUdnjrRcmbDhQUhcoa6fGBcjr8dKh7HfvCpjv?cluster=devnet) [![USDC](https://img.shields.io/badge/USDC-Devnet-2775CA?style=flat-square)](https://www.circle.com/usdc) [![License](https://img.shields.io/badge/license-MIT-blue?style=flat-square)](LICENSE)
 
-**Deployed program · No human resolver · Parimutuel · Mobile-ready**
+**Deployed program · No human resolver · House odds · Mobile-ready**
 
 Built for the **Solana Perps and Prediction Markets Hackathon**
 
@@ -38,10 +38,10 @@ Creating a prediction market today means finding liquidity, setting odds, and tr
 Gerda turns it into three steps:
 
 1. **Pick a time**, 30m, 1h, 4h or 1d. The market is already there.
-2. **Bet Yes or No**, devnet USDC only. Odds move with the pot.
-3. **Claim your share**, winners split the pot. The Pyth oracle settles it, nobody resolves by hand.
+2. **Bet Yes or No**, devnet USDC only. Odds are fixed at bet time, payout is stake times odds, capped at 100 USDC.
+3. **Claim your winnings**, winners are paid stake times their locked odds from the house pool. The Pyth oracle settles it, nobody resolves by hand.
 
-Solana makes this practical: fees are tiny, settlement is fast, and a market works with just two people, because winners split the pot instead of trading against an AMM.
+Solana makes this practical: fees are tiny, settlement is fast, and a market works with just two people, because the house takes the other side of every bet instead of trading against an AMM.
 
 ---
 
@@ -52,7 +52,7 @@ Solana makes this practical: fees are tiny, settlement is fast, and a market wor
 | **Pick** | Choose 30m, 1h, 4h or 1d. The market for that time is already live. | No, read only |
 | **Bet** | Bet devnet USDC on Yes or No. One position per bettor per market, one side only. | Yes, `PlaceBet` |
 | **Resolve** | Anyone can settle it in the 10 minutes after close, using a Pyth price published in that window. | Yes, `Resolve` |
-| **Claim** | Winners get their parimutuel share of the pot. Losers get nothing back. If nobody bet on the winning side, every bettor gets a full refund. | Yes, `Claim` |
+| **Claim** | Winners get stake times their locked odds from the house pool, capped at 100 USDC. Losers get nothing back. If nobody bet on the winning side, the house keeps every stake. | Yes, `Claim` |
 | **Cancel** | If nobody resolves in time, anyone can cancel after 7 days and every bettor gets a full refund. | Yes, `CancelStale` |
 
 If the Pyth price is not Fully verified, or its confidence is above 1%, Resolve fails and the market stays open until the grace period ends.
@@ -63,7 +63,7 @@ If the Pyth price is not Fully verified, or its confidence is above 1%, Resolve 
 
 - **Tiny fees**, a bet costs cents in devnet SOL, not dollars in ETH.
 - **Fast settlement**, markets close and resolve in minutes, not days.
-- **No liquidity needed**, parimutuel means a market works with two people, no AMM, no market maker.
+- **No AMM needed**, the house takes the other side of every bet, so a market works with two people, no market maker.
 - **Same tooling**, Rust, Solana CLI, Phantom and Solflare all work without modification.
 
 ---
