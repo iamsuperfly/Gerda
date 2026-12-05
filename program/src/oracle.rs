@@ -120,6 +120,23 @@ pub fn validate_price_update(
     clock_unix: i64,
     expected_feed_id: &[u8; 32],
 ) -> Result<OraclePrice, PredictionMarketError> {
+    validate_price_update_with_max_age(owner, data, clock_unix, expected_feed_id, MAX_ORACLE_AGE_SECS)
+}
+
+/// Same validation, with a caller chosen max price age. Cash out
+/// v3, 5 Dec 2026: cash out passes MAX_CASHOUT_PRICE_AGE_SECS
+/// (120 seconds) here, resolve and place keep the 600 second
+/// limit through validate_price_update. A price older than the
+/// limit fails with CashoutPriceStale when the limit is the cash
+/// out one, so the caller can tell a stale cash out price from
+/// a stale resolve price, and OraclePriceTooOld otherwise.
+pub fn validate_price_update_with_max_age(
+    owner: &Pubkey,
+    data: &[u8],
+    clock_unix: i64,
+    expected_feed_id: &[u8; 32],
+    max_age_secs: i64,
+) -> Result<OraclePrice, PredictionMarketError> {
     if *owner != crate::state::pyth_receiver_program_id() {
         return Err(PredictionMarketError::OracleOwnerMismatch);
     }
@@ -127,7 +144,10 @@ pub fn validate_price_update(
     if price.publish_time > clock_unix + 60 {
         return Err(PredictionMarketError::OraclePriceTooOld);
     }
-    if clock_unix - price.publish_time > MAX_ORACLE_AGE_SECS {
+    if clock_unix - price.publish_time > max_age_secs {
+        if max_age_secs == crate::state::MAX_CASHOUT_PRICE_AGE_SECS {
+            return Err(PredictionMarketError::CashoutPriceStale);
+        }
         return Err(PredictionMarketError::OraclePriceTooOld);
     }
     Ok(price)
@@ -236,10 +256,27 @@ pub fn house_claim_payout(
 /// full locked payout, floor 0. If the price moved your way, current
 /// odds are shorter, so you get back more than your stake. If it moved
 /// against you, current odds are longer, so you get back less.
+///
+/// Cash out v3, 5 Dec 2026: a cash out must not pay more than
+/// 0.95 x stake until something has actually won. `won_combined_milli`
+/// is the raw milli product of the locked odds of the legs that
+/// already won, 1000 when none have won, so the cap is
+/// 0.95 x stake x won product. A single bet has no won legs, so
+/// its cash out is capped at 0.95 x stake, always: a single can
+/// never profit from a cash out, it can only cut a loss, and the
+/// win comes from the claim at resolve. A multi with one leg won
+/// at 2.00x caps at 0.95 x stake x 2.00, the won leg is banked
+/// and the open legs cannot lift the cash out past it until they
+/// win too. Live proof: a 1 USDC multi paid 1.644018 USDC on
+/// 5 Dec 2026 with no leg won, and a stress test multi paid
+/// 1.593953 USDC on 1 USDC with no leg won. Under v3 both pay
+/// at most 0.95 USDC. The cap also sits under the full locked
+/// payout and the 100 USDC payout cap.
 pub fn cashout_payout(
     stake: u64,
     locked_odds_milli: u32,
     current_odds_milli: u32,
+    won_combined_milli: u128,
 ) -> Result<u64, PredictionMarketError> {
     if current_odds_milli == 0 || locked_odds_milli == 0 {
         return Err(PredictionMarketError::ArithmeticOverflow);
@@ -250,12 +287,19 @@ pub fn cashout_payout(
             .saturating_div(1000),
         crate::state::HOUSE_MAX_PAYOUT_BASE as u128,
     );
+    // No-win cap: 0.95 x stake x product of won legs, 1000 when
+    // none won, so a single or a no-win multi caps at 0.95 x stake.
+    let won_cap = (stake as u128)
+        .saturating_mul(won_combined_milli)
+        .saturating_div(1000)
+        .saturating_mul(9500)
+        .saturating_div(10000);
     let value = (stake as u128)
         .saturating_mul(locked_odds_milli as u128)
         .saturating_div(current_odds_milli as u128)
         .saturating_mul(9500)
         .saturating_div(10000);
-    Ok(std::cmp::min(value, full) as u64)
+    Ok(std::cmp::min(value, std::cmp::min(full, won_cap)) as u64)
 }
 /// Combined odds for a multi bet, in milli odds (odds x 1000).
 /// Leg odds multiply, they do not add. 1.19 x 1.44 x 2.81 = 4.82x.
@@ -341,21 +385,36 @@ pub fn multi_claim_outcome(stake: u64, legs: &[(u32, u8)]) -> MultiClaimOutcome 
 /// 1.00x in both, it is removed from the payout maths, exactly as
 /// in multi_claim_outcome. The caller builds those products, this
 /// helper only prices them.
+///
+/// Cash out v3, 5 Dec 2026: `won_combined_milli` is the raw milli
+/// product of the locked odds of the legs that already won, 1000
+/// when none have won. The cash out is also capped at
+/// 0.95 x stake x won product, so with no leg won it pays at most
+/// 0.95 x stake, and with won legs it pays at most 0.95 x stake
+/// x the won legs, the open legs cannot lift it past that until
+/// they win too. The cap sits under the capped payout and the
+/// 100 USDC payout cap.
 pub fn multi_cashout_payout(
     stake: u64,
     locked_combined_milli: u128,
     current_combined_milli: u128,
     capped_payout: u64,
+    won_combined_milli: u128,
 ) -> Result<u64, PredictionMarketError> {
     if locked_combined_milli == 0 || current_combined_milli == 0 {
         return Err(PredictionMarketError::ArithmeticOverflow);
     }
+    let won_cap = (stake as u128)
+        .saturating_mul(won_combined_milli)
+        .saturating_div(1000)
+        .saturating_mul(9500)
+        .saturating_div(10000);
     let value = (stake as u128)
         .saturating_mul(locked_combined_milli)
         .saturating_mul(9500)
         .saturating_div(current_combined_milli)
         .saturating_div(10000);
-    Ok(std::cmp::min(value, capped_payout as u128) as u64)
+    Ok(std::cmp::min(value, std::cmp::min(capped_payout as u128, won_cap)) as u64)
 }
 pub fn parimutuel_share(
     amount: u64,
@@ -612,9 +671,12 @@ mod tests {
         );
         // Cash out is capped at the capped full payout too: 10 USDC at
         // 50x, current 1.01x, raw value 470 USDC, capped at 100 USDC.
+        // Cash out v3, 5 Dec 2026: a single cash out is also capped
+        // at 0.95 x stake, no leg has won, so this pays 9.50 USDC,
+        // not 100. The 100 USDC cap only binds once legs have won.
         assert_eq!(
-            cashout_payout(10_000_000, 50000, 1010).unwrap(),
-            100_000_000
+            cashout_payout(10_000_000, 50000, 1010, 1000).unwrap(),
+            9_500_000
         );
         // Loser: 0. Losing stakes stay in the pool.
         assert_eq!(
@@ -626,12 +688,114 @@ mod tests {
             house_claim_payout(crate::state::STATUS_CANCELLED, crate::state::SIDE_YES, 0, 5_000_000, 2810).unwrap(),
             5_000_000
         );
-        // Cash out, price moved your way: bet 10 at 2.81, now 1.44, value
-        // 10 x 2.81 / 1.44 x 0.95 = 18.54 USDC, under the 28.10 cap.
-        assert_eq!(cashout_payout(10_000_000, 2810, 1440).unwrap(), 18_538_193);
+        // Cash out, price moved your way: bet 10 at 2.81, now 1.44, raw
+        // value 10 x 2.81 / 1.44 x 0.95 = 18.54 USDC. Cash out v3:
+        // no leg won, so it pays the 0.95 x stake cap, 9.50 USDC.
+        assert_eq!(cashout_payout(10_000_000, 2810, 1440, 1000).unwrap(), 9_500_000);
         // Cash out, price moved against you: bet 10 at 2.81, now 5.00,
-        // value 10 x 2.81 / 5.00 x 0.95 = 5.34 USDC.
-        assert_eq!(cashout_payout(10_000_000, 2810, 5000).unwrap(), 5_339_000);
+        // value 10 x 2.81 / 5.00 x 0.95 = 5.34 USDC, under the cap.
+        assert_eq!(cashout_payout(10_000_000, 2810, 5000, 1000).unwrap(), 5_339_000);
+    }
+
+    #[test]
+    fn cashout_v3_freshness_gate() {
+        // Cash out v3, 5 Dec 2026: a price older than 120 seconds
+        // fails cash out with CashoutPriceStale, while the 600
+        // second resolve and place limit still accepts it.
+        let now = 1_796_500_000i64;
+        let fresh = make_update(6_675_567_025, 3_162_249, -8, now - 60);
+        let stale = make_update(6_675_567_025, 3_162_249, -8, now - 121);
+        let old_but_placeable = make_update(6_675_567_025, 3_162_249, -8, now - 300);
+        let owner = crate::state::pyth_receiver_program_id();
+        let feed = crate::state::sol_usd_feed_id();
+        assert!(validate_price_update_with_max_age(&owner, &fresh, now, &feed, crate::state::MAX_CASHOUT_PRICE_AGE_SECS).is_ok());
+        assert_eq!(
+            validate_price_update_with_max_age(&owner, &stale, now, &feed, crate::state::MAX_CASHOUT_PRICE_AGE_SECS),
+            Err(PredictionMarketError::CashoutPriceStale)
+        );
+        // Exactly 120 seconds old is still fresh, the limit is inclusive.
+        let edge = make_update(6_675_567_025, 3_162_249, -8, now - 120);
+        assert!(validate_price_update_with_max_age(&owner, &edge, now, &feed, crate::state::MAX_CASHOUT_PRICE_AGE_SECS).is_ok());
+        // The same 300 second old price passes the 600 second
+        // resolve and place check, only cash out is stricter.
+        assert!(validate_price_update(&owner, &old_but_placeable, now, &feed).is_ok());
+        assert_eq!(
+            validate_price_update_with_max_age(&owner, &old_but_placeable, now, &feed, crate::state::MAX_CASHOUT_PRICE_AGE_SECS),
+            Err(PredictionMarketError::CashoutPriceStale)
+        );
+    }
+
+    #[test]
+    fn cashout_v3_no_win_cap() {
+        // Cash out v3, 5 Dec 2026: with no leg won, a cash out
+        // pays at most 0.95 x stake, whatever the odds do.
+        // Live case, 12:12 WAT 5 Dec 2026: 1 USDC multi, locked
+        // 322.078x, current 186.14x at the tx, v2 paid 1.644018
+        // USDC. Under v3 it pays at most 0.95 USDC.
+        assert_eq!(
+            multi_cashout_payout(1_000_000, 322_078, 186_140, 100_000_000, 1000).unwrap(),
+            950_000
+        );
+        // Stress test J, 5 Dec 2026: 1 USDC, locked 12.057x,
+        // current 7.185x at the tx, v2 paid 1.593953 USDC.
+        // Under v3 it pays at most 0.95 USDC.
+        assert_eq!(
+            multi_cashout_payout(1_000_000, 12_057, 7_185, 12_057_158, 1000).unwrap(),
+            950_000
+        );
+        // Stress test K, 5 Dec 2026: 1 USDC, locked 700.254x,
+        // v2 paid 0.949267 USDC, under the cap, so v3 pays the
+        // same to within 0.000019 USDC of integer rounding in
+        // this reconstruction of the current combined odds
+        // from the paid amount: 700.254 x 0.95 / 0.949267
+        // = 700.78x. The cap does not change it.
+        assert_eq!(
+            multi_cashout_payout(1_000_000, 700_254, 700_780, 100_000_000, 1000).unwrap(),
+            949_286
+        );
+        // Stress test G, single, 5 Dec 2026: 1 USDC at 3.111x,
+        // v2 paid 0.948779 USDC, under the 0.95 cap, so v3 pays
+        // the same. Current odds implied by the paid amount:
+        // 3.111 x 0.95 / 0.948779 = 3.115x.
+        assert_eq!(
+            cashout_payout(1_000_000, 3111, 3115, 1000).unwrap(),
+            948_779
+        );
+    }
+
+    #[test]
+    fn cashout_v3_won_leg_cap() {
+        // Cash out v3, 5 Dec 2026: once a leg has won, the won
+        // leg is banked and the cash out may rise above stake
+        // in proportion to the won legs, never past 0.95 x
+        // stake x the won legs. Slip 5 USDC, legs locked
+        // 2.00x and 2.00x, one leg won, the other open at
+        // 2.00x: v2 pays 9.50 USDC, cap is 0.95 x 5 x 2.00
+        // = 9.50 USDC, so it still pays 9.50 USDC.
+        assert_eq!(
+            multi_cashout_payout(5_000_000, 4000, 2000, 20_000_000, 2000).unwrap(),
+            9_500_000
+        );
+        // Same slip, the open leg moved your way to 1.50x:
+        // v2 would pay 5 x 4.00 / 1.50 x 0.95 = 12.67 USDC,
+        // but only one leg has won, so the cap binds at 9.50.
+        assert_eq!(
+            multi_cashout_payout(5_000_000, 4000, 1500, 20_000_000, 2000).unwrap(),
+            9_500_000
+        );
+        // Both legs won: cap is 0.95 x 5 x 4.00 = 19.00 USDC,
+        // current combined is 1.00x, v2 pays 19.00 USDC, the
+        // cap does not bind. Claiming would pay the full 20.
+        assert_eq!(
+            multi_cashout_payout(5_000_000, 4000, 1000, 20_000_000, 4000).unwrap(),
+            19_000_000
+        );
+        // Two legs won at 2.00x and 3.00x, third open: cap is
+        // 0.95 x 5 x 6.00 = 28.50 USDC, full payout is 30.
+        assert_eq!(
+            multi_cashout_payout(5_000_000, 12000, 2000, 30_000_000, 6000).unwrap(),
+            28_500_000
+        );
     }
 
     #[test]
@@ -706,32 +870,35 @@ mod tests {
     fn multi_cashout_uses_combined_odds() {
         // Slip 5 USDC at 4.815x locked, capped payout 24.08 USDC.
         // Price moved your way, current combined 2.00x:
-        // 5 x 4.815 / 2.00 x 0.95 = 11.44 USDC.
+        // v2 pays 5 x 4.815 / 2.00 x 0.95 = 11.44 USDC. Cash
+        // out v3, 5 Dec 2026: no leg has won, so it pays the
+        // 0.95 x stake cap, 4.75 USDC, not 11.44.
         assert_eq!(
-            multi_cashout_payout(5_000_000, 4815, 2000, 24_076_080).unwrap(),
-            11_435_625
+            multi_cashout_payout(5_000_000, 4815, 2000, 24_076_080, 1000).unwrap(),
+            4_750_000
         );
         // Price moved against you, current combined 10.00x:
-        // 5 x 4.815 / 10.00 x 0.95 = 2.29 USDC.
+        // 5 x 4.815 / 10.00 x 0.95 = 2.29 USDC, under the cap.
         assert_eq!(
-            multi_cashout_payout(5_000_000, 4815, 10000, 24_076_080).unwrap(),
+            multi_cashout_payout(5_000_000, 4815, 10000, 24_076_080, 1000).unwrap(),
             2_287_125
         );
         // Current odds equal locked odds: 5 x 0.95 = 4.75 USDC.
         assert_eq!(
-            multi_cashout_payout(5_000_000, 4815, 4815, 24_076_080).unwrap(),
+            multi_cashout_payout(5_000_000, 4815, 4815, 24_076_080, 1000).unwrap(),
             4_750_000
         );
         // Cash out never pays more than the capped payout:
         // 10 USDC at 50.00x locked, current 1.01x, raw value 470 USDC,
-        // capped at 100 USDC.
+        // capped at 100 USDC in v2. Cash out v3: no leg won, so
+        // it pays the 0.95 x stake cap, 9.50 USDC.
         assert_eq!(
-            multi_cashout_payout(10_000_000, 50000, 1010, 100_000_000).unwrap(),
-            100_000_000
+            multi_cashout_payout(10_000_000, 50000, 1010, 100_000_000, 1000).unwrap(),
+            9_500_000
         );
         // Zero current odds is an error, never a divide by zero.
         assert_eq!(
-            multi_cashout_payout(5_000_000, 4815, 0, 24_076_080),
+            multi_cashout_payout(5_000_000, 4815, 0, 24_076_080, 1000),
             Err(PredictionMarketError::ArithmeticOverflow)
         );
         // Cash out v2, 5 Dec 2026: one leg already won. Slip 5 USDC,
@@ -739,16 +906,19 @@ mod tests {
         // Won leg counts 1.00x in current, open leg current 2.00x,
         // so current combined is 2.00x: 5 x 4.00 / 2.00 x 0.95
         // = 9.50 USDC. The win is banked, the cash out improves.
+        // Cash out v3: the won leg cap is 0.95 x 5 x 2.00 = 9.50
+        // USDC, so it still pays 9.50 USDC.
         assert_eq!(
-            multi_cashout_payout(5_000_000, 4000, 2000, 20_000_000).unwrap(),
+            multi_cashout_payout(5_000_000, 4000, 2000, 20_000_000, 2000).unwrap(),
             9_500_000
         );
         // A void leg counts 1.00x in both products, it is removed
         // from the payout maths. Slip 5 USDC, open leg locked
         // 2.00x, void leg removed: locked cashout 2.00x, current
         // 2.00x, capped 10: 5 x 2.00 / 2.00 x 0.95 = 4.75 USDC.
+        // No leg won, cap is 0.95 x 5 = 4.75 USDC, same figure.
         assert_eq!(
-            multi_cashout_payout(5_000_000, 2000, 2000, 10_000_000).unwrap(),
+            multi_cashout_payout(5_000_000, 2000, 2000, 10_000_000, 1000).unwrap(),
             4_750_000
         );
     }

@@ -170,6 +170,18 @@ pub const MAX_CONF_BPS: u64 = 100;
 /// Oracle price must not be older than this many seconds versus the clock
 /// when resolve is called (the settlement-window check is stricter).
 pub const MAX_ORACLE_AGE_SECS: i64 = 600;
+/// Cash out v3, 5 Dec 2026: a cash out is priced on a live Pyth
+/// price, so its price must be much fresher than the 600 second
+/// resolve limit. 120 seconds, per asset, not global: the ETH
+/// push feed went 246 seconds between publishes on 5 Dec 2026
+/// while SOL and BTC kept updating, and that stale price plus
+/// the jump after it made a multi cash out preview wrong by
+/// 68 percent. Live ages seen the same day: SOL 18 to 43
+/// seconds, BTC 47 seconds, ETH 103 seconds, all inside 120.
+/// A price older than this pauses cash out, it never prices
+/// on a stale figure. The frontend already treats a Pyth age
+/// of 120 seconds or more as stale in pyth.ts, same limit.
+pub const MAX_CASHOUT_PRICE_AGE_SECS: i64 = 120;
 /// Default market threshold for the first market: $70.00, in micro USD.
 pub const DEFAULT_THRESHOLD_MICRO_USD: u64 = 70_000_000;
 

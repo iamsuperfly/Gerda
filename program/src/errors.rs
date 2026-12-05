@@ -75,6 +75,19 @@ pub enum PredictionMarketError {
     MultiAlreadySettled = 28,
     /// A multi bet stake is under 1 USDC or over 50 USDC.
     MultiStakeExceeded = 29,
+    /// A Pyth price used for cash out is older than
+    /// MAX_CASHOUT_PRICE_AGE_SECS (120 seconds). Cash out is
+    /// paused, not priced on a stale figure.
+    CashoutPriceStale = 30,
+    /// Cash out v3, 5 Dec 2026: a multi slip whose uncapped
+    /// combined odds are over 100x has no legal stake, the
+    /// useful max stake 100 divided by combined falls below
+    /// the 1 USDC minimum. The frontend gate used preview odds
+    /// from when legs were added, the program locks live odds
+    /// at placement, they diverged, and a 2961x slip placed
+    /// on 5 Dec 2026 after the cap fix was live. This check
+    /// is on the locked odds, so it cannot be bypassed.
+    MultiCombinedOddsTooHigh = 31,
 }
 
 impl From<PredictionMarketError> for ProgramError {

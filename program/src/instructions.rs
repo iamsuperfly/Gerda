@@ -30,12 +30,14 @@ use crate::errors::PredictionMarketError;
 use crate::oracle::{
     cashout_payout, claim_payout, combined_odds_milli, combined_odds_raw_milli,
     house_claim_payout, house_odds_milli, multi_capped_payout, multi_cashout_payout,
-    multi_claim_outcome, validate_price_update, MultiClaimOutcome,
+    multi_claim_outcome, validate_price_update, validate_price_update_with_max_age,
+    MultiClaimOutcome,
 };
 use crate::state::{
     Market, MultiBet, MultiLeg, Position, HOUSE_LAST_MIN_SECS, HOUSE_MAX_BET_BASE,
     HOUSE_MAX_BET_LAST_MIN_BASE, HOUSE_MAX_PAYOUT_BASE,
-    HOUSE_SEED, MARKET_LEN, MARKET_SEED, MAX_QUESTION_LEN, MODE_HOUSE, MODE_PARIMUTUEL,
+    HOUSE_SEED, MARKET_LEN, MARKET_SEED, MAX_CASHOUT_PRICE_AGE_SECS,
+    MAX_QUESTION_LEN, MODE_HOUSE, MODE_PARIMUTUEL,
     MULTI_BET_LEN, MULTI_LEG_LOST, MULTI_LEG_VOID, MULTI_LEG_WON,
     MULTI_MAX_LEGS, MULTI_MAX_STAKE_BASE, MULTI_MIN_LEGS,
     MULTI_MIN_STAKE_BASE, MULTI_SEED, MULTI_STATUS_CASHED_OUT, MULTI_STATUS_CLAIMED,
@@ -915,8 +917,15 @@ fn cash_out(program_id: &Pubkey, accounts: &[AccountInfo]) -> ProgramResult {
     // 5 USDC stake at once, with no price move. Excluded, locked
     // equals current when nothing moved, and immediate cash out
     // is 0.95 x stake, never more.
+    // Cash out v3, 5 Dec 2026: the price for a cash out must be
+    // at most 120 seconds old, per asset. The 600 second resolve
+    // limit is far too lax for a live price trade: an ETH push
+    // feed went 246 seconds between publishes the same day and
+    // the jump after it made a cash out preview wrong by 68
+    // percent. A stale price fails here with CashoutPriceStale,
+    // cash out is paused, never priced on a stale figure.
     let price_data = price_update.try_borrow_data()?;
-    let price = validate_price_update(price_update.owner, &price_data, clock.unix_timestamp, &market.feed_id)?;
+    let price = validate_price_update_with_max_age(price_update.owner, &price_data, clock.unix_timestamp, &market.feed_id, MAX_CASHOUT_PRICE_AGE_SECS)?;
     let time_left = market.close_ts - clock.unix_timestamp;
     let total_yes_ex = if position.side == SIDE_YES {
         market.total_yes.saturating_sub(position.stake())
@@ -937,7 +946,11 @@ fn cash_out(program_id: &Pubkey, accounts: &[AccountInfo]) -> ProgramResult {
         position.side,
         &market.feed_id,
     )?;
-    let payout = cashout_payout(position.stake(), position.locked_odds_milli, current_odds)?;
+    // Cash out v3: a single bet has no won legs, so the cash
+    // out is capped at 0.95 x stake, won product 1000. A single
+    // can never profit from a cash out, the win comes from the
+    // claim at resolve.
+    let payout = cashout_payout(position.stake(), position.locked_odds_milli, current_odds, 1000)?;
     if payout > token_balance(pool_account)? {
         return Err(PredictionMarketError::PoolInsufficient.into());
     }
@@ -1260,6 +1273,19 @@ fn place_multi_bet(
     // only safety. A slip that would pay 250 USDC pays 100 capped.
     let combined = combined_odds_milli(&leg_odds);
     let capped_payout = multi_capped_payout(stake, &leg_odds);
+
+    // Cash out v3, 5 Dec 2026: a slip whose uncapped combined
+    // odds are over 100x has no legal stake, the useful max
+    // stake 100 divided by combined falls below the 1 USDC
+    // minimum. The frontend gate used preview odds from when
+    // legs were added, the program locks live odds at placement,
+    // they diverged, and a 2961x slip placed on 5 Dec 2026
+    // after the cap fix was live. This check is on the locked
+    // odds, so it cannot be bypassed from the frontend. A
+    // combined of exactly 100x still fits a 1 USDC stake.
+    if combined_odds_raw_milli(&leg_odds) > 100_000 {
+        return Err(PredictionMarketError::MultiCombinedOddsTooHigh.into());
+    }
 
     // The only house check left is pool solvency: the capped payout
     // must fit in the pool after this stake lands in it. There is
@@ -1593,9 +1619,15 @@ fn cash_out_multi(program_id: &Pubkey, accounts: &[AccountInfo]) -> ProgramResul
                 // Each open leg is priced against its own asset:
                 // the price account at the same index, validated
                 // against this leg market's stored feed id.
+                // Cash out v3, 5 Dec 2026: the price for a cash
+                // out must be at most 120 seconds old, per leg
+                // asset. A stale price fails with
+                // CashoutPriceStale, the whole slip waits, it is
+                // never priced on a stale figure. Resolved legs
+                // need no price, they are already settled.
                 let price_account = &price_accounts[i];
                 let price_data = price_account.try_borrow_data()?;
-                let price = validate_price_update(price_account.owner, &price_data, clock.unix_timestamp, &market.feed_id)?;
+                let price = validate_price_update_with_max_age(price_account.owner, &price_data, clock.unix_timestamp, &market.feed_id, MAX_CASHOUT_PRICE_AGE_SECS)?;
                 let time_left = market.close_ts - clock.unix_timestamp;
                 let total_yes_ex = if leg_side == SIDE_YES {
                     market.total_yes.saturating_sub(multi.stake)
@@ -1626,11 +1658,30 @@ fn cash_out_multi(program_id: &Pubkey, accounts: &[AccountInfo]) -> ProgramResul
     let locked_combined = combined_odds_raw_milli(&locked_cashout_odds);
     let current_combined = combined_odds_raw_milli(&current_odds);
     let capped_cashout = multi_capped_payout(multi.stake, &locked_cashout_odds);
+    // Cash out v3, 5 Dec 2026: the won product is the raw milli
+    // product of the locked odds of the legs that already won,
+    // 1000 when none have won. The cash out is capped at 0.95 x
+    // stake x the won legs, so with no leg won it pays at most
+    // 0.95 x stake, and the open legs cannot lift it past that
+    // until they win too. Void legs are already out of both
+    // products, they add nothing to the won product.
+    let won_odds: Vec<u32> = multi
+        .legs()
+        .iter()
+        .filter(|l| l.result == MULTI_LEG_WON)
+        .map(|l| l.locked_odds_milli)
+        .collect();
+    let won_combined = if won_odds.is_empty() {
+        1000
+    } else {
+        combined_odds_raw_milli(&won_odds)
+    };
     let payout = multi_cashout_payout(
         multi.stake,
         locked_combined,
         current_combined,
         capped_cashout,
+        won_combined,
     )?;
     if payout > token_balance(pool_account)? {
         return Err(PredictionMarketError::PoolInsufficient.into());
