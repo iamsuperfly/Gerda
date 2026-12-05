@@ -341,7 +341,13 @@ function payoutForBet(bet: any, market: any): { status: string; payoutUsdc: numb
   const totalNo = Number(market.totalNo);
   const pot = totalYes + totalNo;
   const winningTotal = market.winningSide === 1 ? totalYes : totalNo;
-  if (winningTotal === 0) return { status: 'refunded', payoutUsdc: stake };
+  // No one on the winning side: parimutuel only, full refund,
+  // the pot came from the other bets. House mode never refunds
+  // here: the house pays winners from the pool, losers lose
+  // their stake even if nobody bet the winning side. If the
+  // winning total is 0, this bettor cannot be a winner, so a
+  // house bet falls through to lost below, payout 0.
+  if (winningTotal === 0 && bet.mode === 0) return { status: 'refunded', payoutUsdc: stake };
   const won = bet.side === market.winningSide;
   if (!won) return { status: 'lost', payoutUsdc: 0 };
   if (bet.mode === 1 && bet.locked_odds_milli) {
