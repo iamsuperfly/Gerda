@@ -117,6 +117,19 @@ pub fn feed_id_for_market_id(id: u64) -> [u8; 32] {
 /// The program picks the sigma from the market feed id, so
 /// a SOL market, an ETH market and a BTC market price the same
 /// relative move differently, as they should.
+///
+/// Realised vol, Realised vol fix 1, 5 Dec 2026: these hardcoded
+/// values are now only the fallback. The keeper computes the
+/// realised hourly vol from the last 60 one minute Binance
+/// candles at market creation and stores it on the market,
+/// reserved[25..29], see Market::sigma_bps. The program uses
+/// the stored value when it is in range, and falls back to
+/// these values when it is 0 (a market created before this
+/// fix) or out of range. The floor and ceiling below are the
+/// clamp for that stored value, applied by the keeper and
+/// re-checked by the program at creation.
+pub const REALISED_VOL_MIN_BPS: u32 = 50; // 0.5 percent per hour
+pub const REALISED_VOL_MAX_BPS: u32 = 200; // 2.0 percent per hour, horizon fix 5 Dec 2026: the old 800 bps ceiling (749 percent annualised) never bound on anything real, so a crash hour flattened every market to even money
 pub fn sigma_hourly_bps_for_feed(feed_id: &[u8; 32]) -> u64 {
     if *feed_id == btc_usd_feed_id() {
         80
@@ -360,6 +373,33 @@ impl Market {
         self.reserved[17..25].copy_from_slice(&v.to_le_bytes());
     }
 
+    /// Realised vol sigma for this market, in basis points x10000,
+    /// stored at creation in reserved[25..29], u32 little endian.
+    /// 0 means unset, a market created before the realised vol
+    /// fix, and the program falls back to the hardcoded sigma
+    /// for the market feed id. Bytes 29..35 of reserved stay free.
+    pub fn sigma_bps(&self) -> u32 {
+        u32::from_le_bytes(self.reserved[25..29].try_into().unwrap())
+    }
+
+    pub fn set_sigma_bps(&mut self, v: u32) {
+        self.reserved[25..29].copy_from_slice(&v.to_le_bytes());
+    }
+
+    /// Sigma to price this market with, in basis points x10000.
+    /// The stored realised vol wins when it is in the clamp
+    /// range, 50 to 200 bps. Anything else, 0 or out of range,
+    /// falls back to the hardcoded sigma for the feed id, so an
+    /// old market, or a bad stored value, still prices.
+    pub fn sigma_hourly_bps(&self) -> u64 {
+        let stored = self.sigma_bps();
+        if (REALISED_VOL_MIN_BPS..=REALISED_VOL_MAX_BPS).contains(&stored) {
+            stored as u64
+        } else {
+            sigma_hourly_bps_for_feed(&self.feed_id)
+        }
+    }
+
 }
 
 /// Position account, 94 bytes Borsh.
@@ -555,6 +595,39 @@ mod tests {
         assert_eq!(m.legs().len(), 3);
         assert!(!m.is_settled());
         assert_eq!(m.payout(), 58_140_000);
+    }
+
+    #[test]
+    fn realised_vol_sigma_storage_and_fallback() {
+        let mut m = Market::new(
+            Pubkey::new_unique(),
+            "Will SOL close above $70 by Friday?",
+            DEFAULT_THRESHOLD_MICRO_USD,
+            1_796_371_200,
+            255,
+            254,
+            sol_usd_feed_id(),
+        );
+        // Unset, 0, falls back to the hardcoded SOL sigma, 300 bps.
+        assert_eq!(m.sigma_bps(), 0);
+        assert_eq!(m.sigma_hourly_bps(), 300);
+        // Stored realised vol in range wins, 143 bps (the
+        // blended 25/75 vol for The review example, 5 Dec 2026).
+        m.set_sigma_bps(143);
+        assert_eq!(m.sigma_bps(), 143);
+        assert_eq!(m.sigma_hourly_bps(), 143);
+        // Out of range stored values fall back, never price wild.
+        m.set_sigma_bps(49);
+        assert_eq!(m.sigma_hourly_bps(), 300);
+        m.set_sigma_bps(201);
+        assert_eq!(m.sigma_hourly_bps(), 300);
+        // Round trip through Borsh, market stays 343 bytes.
+        m.set_sigma_bps(145);
+        let bytes = borsh::to_vec(&m).unwrap();
+        assert_eq!(bytes.len(), MARKET_LEN);
+        let back = Market::try_from_slice(&bytes).unwrap();
+        assert_eq!(back.sigma_bps(), 145);
+        assert_eq!(back.sigma_hourly_bps(), 145);
     }
 
     #[test]

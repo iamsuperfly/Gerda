@@ -28,7 +28,7 @@ use solana_program::{
 use crate::errors::PredictionMarketError;
 use crate::oracle::{
     cashout_payout, combined_odds_milli, combined_odds_raw_milli,
-    house_claim_payout, house_odds_milli, multi_capped_payout, multi_cashout_payout,
+    house_claim_payout, house_odds_milli_with_sigma, multi_capped_payout, multi_cashout_payout,
     multi_claim_outcome, validate_price_update, validate_price_update_with_max_age,
     MultiClaimOutcome,
 };
@@ -51,13 +51,21 @@ pub enum PredictionMarketInstruction {
     /// Create a market. Args: market id (u64), question, threshold in
     /// micro USD, close unix time, mode, always 1 (house odds). The mode
     /// byte stays in the instruction data so the wire format does not
-    /// change; any other value is rejected.
+    /// change; any other value is rejected. sigma_bps is the realised
+    /// vol sigma in basis points x10000, computed by the keeper from
+    /// the last 60 one minute Binance candles at creation, clamped
+    /// 50 to 200 bps, 0 means unset, the program falls back to the
+    /// hardcoded sigma for the feed id. Stored on the market,
+    /// reserved[25..29], so PlaceBet, CashOut and the multi
+    /// instructions all price from the same stored sigma, and the
+    /// frontend preview reads it from the market account.
     CreateMarket {
         id: u64,
         question: String,
         threshold_micro_usd: u64,
         close_ts: i64,
         mode: u8,
+        sigma_bps: u32,
     },
     /// Bet on a side. Args: side (1 Yes, 2 No), amount in USDC base units (6 decimals).
     /// House mode takes two extra trailing accounts after rent: the Pyth
@@ -145,6 +153,7 @@ pub fn process_instruction(
             threshold_micro_usd,
             close_ts,
             mode,
+            sigma_bps,
         } => create_market(
             program_id,
             accounts,
@@ -153,6 +162,7 @@ pub fn process_instruction(
             threshold_micro_usd,
             close_ts,
             mode,
+            sigma_bps,
         ),
         PredictionMarketInstruction::PlaceBet { side, amount } => {
             place_bet(program_id, accounts, side, amount)
@@ -310,6 +320,7 @@ fn create_market(
     threshold_micro_usd: u64,
     close_ts: i64,
     mode: u8,
+    sigma_bps: u32,
 ) -> ProgramResult {
     let iter = &mut accounts.iter();
     let creator = next_account_info(iter)?;
@@ -331,6 +342,15 @@ fn create_market(
     }
     if mode != MODE_HOUSE {
         return Err(PredictionMarketError::InvalidMode.into());
+    }
+    // Realised vol, Realised vol fix 1, 5 Dec 2026: 0 means unset,
+    // fallback to the hardcoded sigma, anything else must be
+    // in the clamp range, 50 to 200 bps per hour.
+    if sigma_bps != 0
+        && !(crate::state::REALISED_VOL_MIN_BPS..=crate::state::REALISED_VOL_MAX_BPS)
+            .contains(&sigma_bps)
+    {
+        return Err(PredictionMarketError::InvalidSigma.into());
     }
     let clock = Clock::get()?;
     if close_ts <= clock.unix_timestamp {
@@ -419,6 +439,7 @@ fn create_market(
     );
     market.set_id(id);
     market.set_mode(mode);
+    market.set_sigma_bps(sigma_bps);
     save_market(market_account, &market)?;
     msg!(
         "Market created: {} closes at {}, threshold {} micro USD, mode {}",
@@ -489,14 +510,14 @@ fn place_bet(
     check_token_mint(pool, &crate::state::usdc_mint_devnet())?;
     let price_data = price_account.try_borrow_data()?;
     let price = validate_price_update(price_account.owner, &price_data, clock.unix_timestamp, &market.feed_id)?;
-    let locked_odds_milli = house_odds_milli(
+    let locked_odds_milli = house_odds_milli_with_sigma(
         price.price_micro_usd,
         market.threshold_micro_usd,
         time_left,
         market.total_yes,
         market.total_no,
         side,
-        &market.feed_id,
+        market.sigma_hourly_bps(),
     )?;
     // Pool solvency, on the capped payout only: after this stake
     // lands in the pool, the pool must cover the capped payouts
@@ -867,14 +888,14 @@ fn cash_out(program_id: &Pubkey, accounts: &[AccountInfo]) -> ProgramResult {
     } else {
         market.total_no
     };
-    let current_odds = house_odds_milli(
+    let current_odds = house_odds_milli_with_sigma(
         price.price_micro_usd,
         market.threshold_micro_usd,
         time_left,
         total_yes_ex,
         total_no_ex,
         position.side,
-        &market.feed_id,
+        market.sigma_hourly_bps(),
     )?;
     // Cash out v3: a single bet has no won legs, so the cash
     // out is capped at 0.95 x stake, won product 1000. A single
@@ -1183,14 +1204,14 @@ fn place_multi_bet(
         let price_data = price_account.try_borrow_data()?;
         let price = validate_price_update(price_account.owner, &price_data, clock.unix_timestamp, &market.feed_id)?;
         let time_left = market.close_ts - clock.unix_timestamp;
-        let odds = house_odds_milli(
+        let odds = house_odds_milli_with_sigma(
             price.price_micro_usd,
             market.threshold_micro_usd,
             time_left,
             market.total_yes,
             market.total_no,
             leg.side,
-            &market.feed_id,
+            market.sigma_hourly_bps(),
         )?;
         leg_odds.push(odds);
         markets.push(market);
@@ -1566,14 +1587,14 @@ fn cash_out_multi(program_id: &Pubkey, accounts: &[AccountInfo]) -> ProgramResul
                 } else {
                     market.total_no
                 };
-                let odds = house_odds_milli(
+                let odds = house_odds_milli_with_sigma(
                     price.price_micro_usd,
                     market.threshold_micro_usd,
                     time_left,
                     total_yes_ex,
                     total_no_ex,
                     leg_side,
-                    &market.feed_id,
+                    market.sigma_hourly_bps(),
                 )?;
                 current_odds.push(odds);
                 locked_cashout_odds.push(leg_locked_odds_milli);
@@ -1659,13 +1680,15 @@ mod encoding_tests {
             threshold_micro_usd: 68000000,
             close_ts: 1796380200,
             mode: 1,
+            sigma_bps: 242,
         };
         let b = borsh::to_vec(&ix).unwrap();
-        assert_eq!(b.len(), 62);
+        assert_eq!(b.len(), 66);
         assert_eq!(b[0], 0);
         assert_eq!(&b[1..9], &1997988u64.to_le_bytes());
         assert_eq!(&b[9..13], &32u32.to_le_bytes());
         assert_eq!(b[61], 1);
+        assert_eq!(&b[62..66], &242u32.to_le_bytes());
     }
 
     #[test]

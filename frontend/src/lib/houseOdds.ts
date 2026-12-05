@@ -28,6 +28,27 @@ export function sigmaForAsset(asset: string): number {
   if (asset === 'BTC') return HOUSE_SIGMA_BTC_HOURLY;
   return asset === 'ETH' ? HOUSE_SIGMA_ETH_HOURLY : HOUSE_SIGMA_HOURLY;
 }
+
+/** Realised vol clamp, Realised vol fix 1, 5 Dec 2026: the keeper
+ * computes sigma as a 25/75 blend of the last 60 one minute
+ * candles and the last 168 one hour candles at market creation,
+ * clamps it to 0.5 to 2.0 percent per hour,
+ * and stores it on the market in basis points x10000. 0 means
+ * unset, a market created before this fix. */
+export const REALISED_VOL_MIN_HOURLY = 0.005;
+export const REALISED_VOL_MAX_HOURLY = 0.02; // horizon fix 5 Dec 2026: was 0.08, 749 percent annualised, never bound
+
+/** Sigma for a market, in per hour units. The stored realised
+ * vol wins when it is in range, otherwise the hardcoded sigma
+ * for the asset, the same fallback the program uses, so the
+ * preview and the locked odds agree. sigmaBps is the stored
+ * value from the market account, reserved[25..29], 0 when unset. */
+export function sigmaUsdForMarket(sigmaBps: number | undefined | null, asset: string): number {
+  if (typeof sigmaBps === 'number' && sigmaBps >= 50 && sigmaBps <= 200) {
+    return sigmaBps / 10000;
+  }
+  return sigmaForAsset(asset);
+}
 export const HOUSE_OVERROUND = 1.05;
 // Cash out v2, 5 Dec 2026: flow weight 0.05, down from 0.15.
 // One bettor in a thin market moved the odds a lot, and their

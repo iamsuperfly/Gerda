@@ -386,6 +386,12 @@ export interface MarketState {
   // if No wins at 325 (reserved[17..25]).
   yesLiability: bigint;
   noLiability: bigint;
+  /** Realised vol sigma, basis points x10000, stored at creation
+   * in reserved[25..29], offset 333, u32 little endian. 0 means
+   * unset, a market created before the realised vol fix, and the
+   * frontend falls back to the hardcoded sigma for the asset,
+   * the same fallback the program uses. */
+  sigmaBps: number;
 }
 
 function readU64(d: DataView, off: number): bigint {
@@ -423,6 +429,7 @@ export function decodeMarket(address: PublicKey, data: Uint8Array): MarketState 
     resolvedAt: readI64(d, 298),
     yesLiability: data.length >= 325 ? readU64(d, 317) : 0n,
     noLiability: data.length >= 333 ? readU64(d, 325) : 0n,
+    sigmaBps: data.length >= 337 ? d.getUint32(333, true) : 0,
   };
 }
 
@@ -463,6 +470,11 @@ function borshU64(v: bigint): Uint8Array {
   new DataView(out.buffer).setBigUint64(0, v, true);
   return out;
 }
+function borshU32(v: number): Uint8Array {
+  const out = new Uint8Array(4);
+  new DataView(out.buffer).setUint32(0, v, true);
+  return out;
+}
 function borshI64(v: bigint): Uint8Array {
   const out = new Uint8Array(8);
   new DataView(out.buffer).setBigInt64(0, v, true);
@@ -493,6 +505,7 @@ export function createMarketIx(
   thresholdMicroUsd: bigint,
   closeTs: bigint,
   mode: number = MODE_HOUSE,
+  sigmaBps: number = 0,
 ): TransactionInstruction {
   const [market] = marketPda(creator, id);
   const [vault] = vaultPda(market);
@@ -514,6 +527,7 @@ export function createMarketIx(
       borshU64(thresholdMicroUsd),
       borshI64(closeTs),
       new Uint8Array([mode]),
+      borshU32(sigmaBps),
     ),
   });
 }

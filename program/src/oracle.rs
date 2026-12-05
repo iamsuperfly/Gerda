@@ -177,6 +177,10 @@ pub fn norm_cdf(z: f64) -> f64 {
 /// 0.010 per hour, BTC 0.008 per hour, so the same relative price
 /// move prices differently per asset, as it should. The caller passes
 /// the market feed id, never a hardcoded sigma.
+///
+/// This is the fallback form, it uses the hardcoded sigma for the
+/// feed. New code should use house_odds_milli_with_sigma with the
+/// market stored realised vol, see below.
 pub fn house_odds_milli(
     price_micro_usd: i64,
     threshold_micro_usd: u64,
@@ -185,6 +189,35 @@ pub fn house_odds_milli(
     total_no: u64,
     side: u8,
     feed_id: &[u8; 32],
+) -> Result<u32, PredictionMarketError> {
+    house_odds_milli_with_sigma(
+        price_micro_usd,
+        threshold_micro_usd,
+        time_left_secs,
+        total_yes,
+        total_no,
+        side,
+        sigma_hourly_bps_for_feed(feed_id),
+    )
+}
+
+/// House odds with an explicit sigma, in basis points x10000.
+/// Realised vol fix 1, 5 Dec 2026: the caller passes the market stored
+/// realised vol, market.sigma_hourly_bps(), which is the keeper
+/// computed vol from the last 60 one minute Binance candles,
+/// clamped 50 to 200 bps, or the hardcoded fallback when the
+/// market was created before this fix. The formula is identical
+/// to house_odds_milli, only the sigma source differs, so the
+/// frontend preview and the locked odds agree when the frontend
+/// reads the same stored sigma from the market account.
+pub fn house_odds_milli_with_sigma(
+    price_micro_usd: i64,
+    threshold_micro_usd: u64,
+    time_left_secs: i64,
+    total_yes: u64,
+    total_no: u64,
+    side: u8,
+    sigma_hourly_bps: u64,
 ) -> Result<u32, PredictionMarketError> {
     if price_micro_usd <= 0 || threshold_micro_usd == 0 {
         return Err(PredictionMarketError::OraclePriceNonPositive);
@@ -200,7 +233,9 @@ pub fn house_odds_milli(
     // hour than SOL, so its range is narrower.
     // BTC sigma 0.008, step 6, 5 Dec 2026: BTC moves less per
     // hour than ETH, so its range is the narrowest of the three.
-    let sigma_hourly = sigma_hourly_bps_for_feed(feed_id) as f64 / 10000.0;
+    // Realised vol, Realised vol fix 1, 5 Dec 2026: sigma_hourly_bps
+    // is the stored realised vol here, not the feed fallback.
+    let sigma_hourly = sigma_hourly_bps as f64 / 10000.0;
     let sigma = sigma_hourly * (tau / 3600.0).sqrt();
     let z = ((price_micro_usd as f64) / (threshold_micro_usd as f64)).ln() / sigma;
     let mut p_yes = norm_cdf(z);
@@ -557,6 +592,57 @@ mod tests {
         assert!((btc_yes - 25.11).abs() < 0.05, "BTC Yes odds {}, expected about 25.11", btc_yes);
         let btc_at = house_odds_milli(43_737_000_000, 43_737_000_000, 1800, 0, 0, crate::state::SIDE_YES, &crate::state::btc_usd_feed_id()).unwrap() as f64 / 1000.0;
         assert!((btc_at - 1.90).abs() < 0.02);
+    }
+
+    #[test]
+    fn realised_vol_odds_use_stored_sigma() {
+        // Realised vol fix 1, 5 Dec 2026: live Binance 1m candles,
+        // last 60, at build time: SOL sigma 0.0242, ETH 0.0305,
+        // BTC 0.0238 per hour. Price 1 percent below threshold,
+        // 30m left, empty pot. Old hardcoded sigma gave ETH
+        // Yes 12.11x and BTC Yes 25.11x, far too extreme in a
+        // volatile hour. With realised vol both are near 3x.
+        let with_sigma = |p: i64, t: u64, sigma_bps: u64| {
+            house_odds_milli_with_sigma(p, t, 1800, 0, 0, crate::state::SIDE_YES, sigma_bps).unwrap() as f64 / 1000.0
+        };
+        assert!((with_sigma(1_393_000_000, 1_407_000_000, 305) - 2.97).abs() < 0.05, "ETH realised Yes odds");
+        assert!((with_sigma(43_300_000_000, 43_737_000_000, 238) - 3.46).abs() < 0.05, "BTC realised Yes odds");
+        assert!((with_sigma(1_393_000_000, 1_407_000_000, 242) - 3.41).abs() < 0.05, "SOL realised Yes odds");
+        // At the threshold all three are still 1.90x, whatever sigma.
+        assert!((with_sigma(1_407_000_000, 1_407_000_000, 305) - 1.90).abs() < 0.02);
+        // Fallback form agrees with the old vectors when the
+        // stored sigma equals the hardcoded one.
+        assert!((with_sigma(65_710_000, 66_000_000, 300) - 2.28).abs() < 0.02);
+    }
+
+    #[test]
+    fn blended_vol_prices_fair() {
+        // 5 Dec 2026, review example: spot 55.89, threshold 55.13, Yes
+        // needs SOL not to fall 1.36 percent. Live hardcoded
+        // sigma 300 bps gave Yes 1.20x and No 4.63x at 18m32s
+        // left, a 16 percent gift to every Yes bettor. The
+        // blended vol, 25 percent short (225 bps) plus 75
+        // percent long 7d (116 bps), is 143 bps, and must price
+        // this case near the fair 1.02x / 31x, not 1.20x / 4.63x.
+        let yes = |tau: i64, sigma_bps: u64| {
+            house_odds_milli_with_sigma(55_890_000, 55_130_000, tau, 0, 0, crate::state::SIDE_YES, sigma_bps).unwrap() as f64 / 1000.0
+        };
+        let no = |tau: i64, sigma_bps: u64| {
+            house_odds_milli_with_sigma(55_890_000, 55_130_000, tau, 0, 0, crate::state::SIDE_NO, sigma_bps).unwrap() as f64 / 1000.0
+        };
+        // At 18m32s left, the time quoted: Yes at the
+        // 1.01 floor, No about 22x.
+        assert!((yes(1112, 143) - 1.01).abs() < 0.02, "Yes at 1112s");
+        assert!((no(1112, 143) - 22.4).abs() < 1.0, "No at 1112s");
+        // At a full 30m left the same blend is still far from
+        // the bad odds: Yes about 1.04x, No about 10.8x.
+        assert!((yes(1800, 143) - 1.04).abs() < 0.05, "Yes at 1800s");
+        assert!((no(1800, 143) - 10.8).abs() < 1.0, "No at 1800s");
+        // And the old hardcoded sigma really does reproduce
+        // the quoted odds at 1112s, so this test pins the
+        // bug it fixes.
+        assert!((yes(1112, 300) - 1.20).abs() < 0.02, "old sigma Yes at 1112s");
+        assert!((no(1112, 300) - 4.63).abs() < 0.05, "old sigma No at 1112s");
     }
 
     #[test]

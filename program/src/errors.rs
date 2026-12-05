@@ -88,6 +88,10 @@ pub enum PredictionMarketError {
     /// on 5 Dec 2026 after the cap fix was live. This check
     /// is on the locked odds, so it cannot be bypassed.
     MultiCombinedOddsTooHigh = 31,
+    /// Realised vol sigma at market creation is outside the
+    /// clamp range, 50 to 200 basis points per hour, and is
+    /// not 0 (unset, fallback). Realised vol fix 1, 5 Dec 2026.
+    InvalidSigma = 32,
 }
 
 impl From<PredictionMarketError> for ProgramError {

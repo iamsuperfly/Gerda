@@ -1,7 +1,12 @@
 // Live SOL, ETH and BTC prices. Binance is the first source: its public
 // ticker endpoint is free, needs no key, and works in a browser.
 // Binance.com is geo blocked from here, Binance.us works, so try
-// .us first, then .com, then CoinGecko, then Pyth on chain last.
+// .us first, then .com, then Bitget, then Bybit, then CoinGecko,
+// then Pyth on chain last. CoinGecko was NOT removed, it is still
+// the fallback before Pyth, it just lags, so it sits after the
+// exchanges. Bybit is geo blocked from this sandbox (CloudFront
+// country block, checked 5 Dec 2026), so it is coded as a fallback
+// and will simply be skipped here, it may work from other places.
 // Pyth is the price that settles markets, but for display any of
 // these is fine, and the public APIs do not depend on the devnet RPC,
 // which is the thing that rate limits and fails in browsers.
@@ -23,7 +28,7 @@ export interface LivePrice {
   confUsd: number;
   publishTime: Date;
   ageSeconds: number;
-  source: 'Pyth' | 'CoinGecko' | 'Binance';
+  source: 'Pyth' | 'CoinGecko' | 'Binance' | 'Bitget' | 'Bybit';
 }
 
 const DISCRIMINATOR_HEX = '22f123639d7ef4cd';
@@ -79,6 +84,38 @@ async function fetchCoinGecko(asset: 'SOL' | 'ETH' | 'BTC' = 'SOL'): Promise<Liv
   };
 }
 
+async function fetchBitget(symbol: string): Promise<LivePrice | null> {
+  const data = await fetchJson(
+    `https://api.bitget.com/api/v2/spot/market/tickers?symbol=${symbol}`,
+  ) as { code?: string; data?: Array<{ lastPr?: string }> } | null;
+  if (data?.code !== '00000') return null;
+  const price = data?.data?.[0]?.lastPr ? Number(data.data[0].lastPr) : NaN;
+  if (!Number.isFinite(price) || price <= 0) return null;
+  return {
+    priceUsd: price,
+    confUsd: 0,
+    publishTime: new Date(),
+    ageSeconds: 0,
+    source: 'Bitget',
+  };
+}
+
+async function fetchBybit(symbol: string): Promise<LivePrice | null> {
+  const data = await fetchJson(
+    `https://api.bybit.com/v5/market/tickers?category=spot&symbol=${symbol}`,
+  ) as { retCode?: number; result?: { list?: Array<{ lastPrice?: string }> } } | null;
+  if (data?.retCode !== 0) return null;
+  const price = data?.result?.list?.[0]?.lastPrice ? Number(data.result.list[0].lastPrice) : NaN;
+  if (!Number.isFinite(price) || price <= 0) return null;
+  return {
+    priceUsd: price,
+    confUsd: 0,
+    publishTime: new Date(),
+    ageSeconds: 0,
+    source: 'Bybit',
+  };
+}
+
 async function fetchBinance(url: string): Promise<LivePrice | null> {
   const data = await fetchJson(url) as { price?: string } | null;
   const price = data?.price ? Number(data.price) : NaN;
@@ -111,7 +148,7 @@ async function fetchPyth(
 
 // Cash out v3, 5 Dec 2026: the raw Pyth push feed price for an
 // asset, with its real publish age, no age cutoff. The display
-// prices above are Binance and CoinGecko, their age is always 0,
+// prices above are Binance, Bitget, Bybit and CoinGecko, their age is always 0,
 // so they cannot tell a fresh Pyth price from a stale one. Only
 // this read can drive the cash out freshness gate: a cash out
 // must not be priced on a Pyth price older than 120 seconds.
@@ -151,14 +188,16 @@ export async function fetchLiveSolPrice(
   return (
     (await fetchBinance('https://api.binance.us/api/v3/ticker/price?symbol=SOLUSDT')) ??
     (await fetchBinance('https://api.binance.com/api/v3/ticker/price?symbol=SOLUSDT')) ??
+    (await fetchBitget('SOLUSDT')) ??
+    (await fetchBybit('SOLUSDT')) ??
     (await fetchCoinGecko('SOL')) ??
     (await fetchPyth(connection, SOL_USD_PUSH_FEED_ACCOUNT, SOL_USD_FEED_ID_HEX))
   );
 }
 
 // Live ETH/USD price, same sources and same order as SOL: Binance
-// .us, Binance .com, CoinGecko, then the Pyth push feed on chain
-// last. The ETH feed account is 42amVS4KgzR9rA28tkVYqVXjq9Qa8dcZQMbH5EYFX6XC,
+// .us, Binance .com, Bitget, Bybit, CoinGecko, then the Pyth push
+// feed on chain last. The ETH feed account is 42amVS4KgzR9rA28tkVYqVXjq9Qa8dcZQMbH5EYFX6XC,
 // verified live on devnet 5 Dec 2026, Step 0.
 export async function fetchLiveEthPrice(
   connection: Connection,
@@ -168,13 +207,15 @@ export async function fetchLiveEthPrice(
   return (
     (await fetchBinance('https://api.binance.us/api/v3/ticker/price?symbol=ETHUSDT')) ??
     (await fetchBinance('https://api.binance.com/api/v3/ticker/price?symbol=ETHUSDT')) ??
+    (await fetchBitget('ETHUSDT')) ??
+    (await fetchBybit('ETHUSDT')) ??
     (await fetchCoinGecko('ETH')) ??
     (await fetchPyth(connection, ETH_USD_PUSH_FEED_ACCOUNT, ETH_USD_FEED_ID_HEX))
   );
 }
 
 // Live BTC/USD price, same sources and same order as SOL and ETH:
-// Binance .us, Binance .com, CoinGecko, then the Pyth push feed
+// Binance .us, Binance .com, Bitget, Bybit, CoinGecko, then the
 // on chain last. The BTC feed account is
 // 4cSM2e6rvbGQUFiJbqytoVMi5GgghSMr8LwVrT9VPSPo, verified live on
 // devnet 5 Dec 2026, Step 0: BTC $43746.95, 47 seconds old.
@@ -186,6 +227,8 @@ export async function fetchLiveBtcPrice(
   return (
     (await fetchBinance('https://api.binance.us/api/v3/ticker/price?symbol=BTCUSDT')) ??
     (await fetchBinance('https://api.binance.com/api/v3/ticker/price?symbol=BTCUSDT')) ??
+    (await fetchBitget('BTCUSDT')) ??
+    (await fetchBybit('BTCUSDT')) ??
     (await fetchCoinGecko('BTC')) ??
     (await fetchPyth(connection, BTC_USD_PUSH_FEED_ACCOUNT, BTC_USD_FEED_ID_HEX))
   );

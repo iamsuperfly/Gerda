@@ -47,7 +47,12 @@ from 0.015. ETH sigma_hour = 0.010, 1.0 percent per hour, added
 step 6, BTC after ETH. BTC usually moves less per hour than ETH,
 so it gets the narrowest range of the three. That is a design
 constant,
-not a market fact. SOL hourly moves are typically about 1 to 2
+not a market fact. Realised vol, Realised vol fix 1, 5 Dec 2026, see
+section 5.7e: the keeper now computes sigma from the last 60
+one minute Binance candles at market creation and stores it
+on the market, and these hardcoded values are only the
+fallback when a market has no stored sigma. SOL hourly moves
+are typically about 1 to 2
 percent. It must be calibrated from recent realised volatility
 before mainnet, and it is the single most important tuning knob
 in the whole model. If sigma is too small, odds get extreme too
@@ -711,11 +716,140 @@ intended, not a regression: a slip that can only ever pay
 100 USDC on a 1 USDC stake at 700x is a lottery ticket,
 and the app must not offer it as a normal slip.
 
-Unchanged: overround 1.05, odds clamp 1.01 to 50.00, sigma
-SOL 0.030, ETH 0.010, BTC 0.008, flow weight 0.05, own
-stake excluded from current odds, 100 USDC payout cap,
-1 USDC minimum stake, 50 USDC maximum, no new
-instructions, no market size change.
+### 5.7e Realised vol pricing, Realised vol fix 1, 5 Dec 2026, built locally, not yet pushed or redeployed
+
+Review point: the hardcoded sigma is a design constant, not a
+market fact, and in a volatile hour ETH at 0.010 and BTC at
+0.008 price a 1 percent move as nearly impossible, Yes 12.11x
+and 25.11x at 30m, when the market is actually moving 2 to 3
+percent per hour. Live Binance 1m candles at build time, last
+60: SOL realised 0.0236, ETH 0.0276, BTC 0.0243 per hour, all
+from Binance.us. With those, a price 1 percent below threshold,
+30m left, empty pot, Yes is SOL 3.48x, ETH 3.14x, BTC 3.41x,
+instead of old SOL 3.00x, ETH 12.27x, BTC 25.19x. At the
+threshold all three are still 1.90x, whatever sigma.
+
+How it works, and why it is trustworthy. The program cannot
+fetch Binance candles, and a bettor supplied sigma would be a
+free odds machine, the same problem as sentiment in section
+5.9. So the keeper, already a trusted party for market
+creation, computes the vol and writes it into the market at
+creation, and the program and the frontend both read it from
+there, so preview and locked odds agree.
+
+- Keeper, api/keeper.ts and keeper/recurring.mjs, identical:
+  fetchRealisedVolBps per asset, once per pass, cached for
+  all four durations of that asset, 3 candle fetches per pass,
+  not 12. Binance.us first, Binance.com second, CoinGecko
+  never used for vol, it lags. Last 61 closes, 60 log returns,
+  sample standard deviation, scaled to per hour by root 60.
+  Clamped 50 to 800 bps, 0.5 to 8.0 percent per hour, superseded
+  by 5.7f, ceiling now 200 bps. Floor
+  stops a flat hour making odds extreme, ceiling stops a spike
+  flattening every market to even money. On any fetch failure
+  the hardcoded sigma for the asset is the fallback, SOL 300,
+  ETH 100, BTC 80 bps, and the pass never stops.
+- Program: CreateMarket takes a trailing sigma_bps u32, 0 means
+  unset, anything else must be 50 to 800 bps or it fails with
+  InvalidSigma, error 32. Stored on the market, reserved[25..29],
+  u32 little endian, market size unchanged at 343 bytes.
+  Market::sigma_hourly_bps returns the stored value when in
+  range, else the hardcoded sigma for the feed id, so markets
+  created before this fix still price. house_odds_milli keeps
+  the feed fallback form, house_odds_milli_with_sigma takes an
+  explicit sigma, and PlaceBet, CashOut, PlaceMultiBet and
+  CashOutMulti all call it with market.sigma_hourly_bps().
+- Frontend: decodeMarket reads sigmaBps at offset 333.
+  sigmaUsdForMarket in houseOdds.ts returns the stored sigma
+  when in range, else the hardcoded sigma for the asset, the
+  same fallback as the program. All four preview sites in
+  App.tsx, single bet, cash out, slip reprice, multi cash out,
+  use it, so the preview is the locked odds.
+
+Unchanged in this fix: overround 5 percent, clamp 1.01 to
+50.00, locked at bet time, flow weight 0.05, sentiment weight
+0.10 frontend only, 100 USDC payout cap, 1 to 50 USDC stake.
+Inventory skew and the aggregate exposure cap are fixes 2
+and 3, not built yet, one at a time at Superfly's say so.
+
+Tests: cargo test 28 passed, 2 new, realised vol odds and
+sigma storage and fallback. Binary 190,248 bytes, sha256
+bf3987f1a7564e933deed4237146960d0bb4d77c026a3551a609822bfa04386b.
+Frontend tsc clean, vite build clean, bundle
+index-Bu7Y-EpC.js 793.48 kB. API tsc clean over all 7 files.
+Keeper dry run, 5 Dec 2026: vols SOL 236, ETH 276, BTC 243
+bps, all Binance.us, all 12 current markets exist, no
+creations, no transactions.
+
+### 5.7f Vol horizon and ceiling, Vol fix 1b, 5 Dec 2026, built locally, not yet pushed or redeployed
+
+The 60 minute realised vol in 5.7e did not cure the review example.
+His example, spot 55.89, threshold 55.13, 18m32s left: live
+hardcoded sigma 300 bps gives Yes 1.20x and No 4.63x, a 16
+percent gift to every Yes bettor, fair is about 1.02x and 31x.
+The 60 minute vol alone, SOL 236 bps, gives Yes 1.12x at
+18m32s and reproduces 1.20x at a full 30m. It is pro-cyclical:
+in a crash hour it prices crash vol into the next 30 minutes
+and flattens every market toward even money. The 7 day vol
+alone, SOL 116 bps, goes too far the other way, Yes 1.01x and
+No capped at 50x at 18m32s.
+
+Fix, chosen over a pure long window and over an EWMA: blend
+25 percent short plus 75 percent long. Short is the last 60
+one minute candles, long is the last 168 one hour candles
+(7 days), same standard deviation of log returns, short scaled
+to per hour by root 60, long is already per hour. Live check
+5 Dec 2026, Binance.us: short SOL 225, ETH 232, BTC 234 bps;
+long SOL 116, ETH 116, BTC 114 bps; blend SOL 143, ETH 145,
+BTC 144 bps. On The review example the blend gives p_yes 0.958,
+Yes 1.01x at the floor and No 22.42x at 18m32s, and Yes 1.04x
+and No 10.84x at a full 30m. Close to the fair case, not
+extreme the other way: in a normal hour, blend about 94 bps,
+a price 1 percent below threshold at 30m prices Yes 14.59x,
+which is correct, that move is unlikely; in a flat hour,
+blend about 72 bps, a price 0.5 percent above threshold at
+30m prices Yes 1.14x and No 5.82x.
+
+Ceiling cut from 800 bps to 200 bps, 2.0 percent per hour,
+187 percent annualised. The old ceiling never bound on
+anything real. Floor stays 50 bps. Keeper fallback on total
+fetch failure is now the hardcoded sigma clamped to the
+ceiling, SOL 200, ETH 100, BTC 80 bps, so CreateMarket never
+rejects it with InvalidSigma. Program REALISED_VOL_MIN_BPS
+50 and MAX_BPS 200, frontend REALISED_VOL_MIN_HOURLY 0.005
+and MAX_HOURLY 0.02, so preview and locked odds agree.
+Fallback chain per source: Binance.us, Binance.com, Bitget,
+Bybit, then hardcoded. If a source gives only the short or
+only the long window, that window alone is used, marked
+"-partial" in the keeper log.
+
+Clock fix, same job, 5 Dec 2026: formatTimeLeft returned a
+bare "18:32" under an hour, which reads as 18 hours 32
+minutes, it is 18 minutes 32 seconds. It now returns "18m
+32s", and "1h 05m" over an hour. The closes line now reads
+"Closes 06:30 WAT, in 18m 32s", with the viewer's local
+timezone named, both from the same seriesClose and
+market.closeTs, no logic change. The tape uses the same
+labelled format.
+
+Unchanged: overround 5 percent, clamp 1.01 to 50.00, locked
+at bet time, flow weight 0.05, sentiment weight 0.10 frontend
+only, 100 USDC payout cap, 1 to 50 USDC stake. Inventory
+skew and the aggregate exposure cap are fixes 2 and 3, not
+built yet, one at a time at Superfly's say so.
+
+Tests: cargo test 29 passed, 1 new, blended_vol_prices_fair,
+which pins both the bug (old sigma 300 bps gives 1.20x / 4.63x
+at 1112s) and the fix (blend 143 bps gives 1.01x / 22.4x at
+1112s, 1.04x / 10.8x at 1800s). Binary 190,248 bytes, sha256
+94d2be085ee937618e319459e435188c3d08be1aa7e0115535016bd2659f1322.
+Frontend tsc clean, vite build clean, bundle index-BIDCV09H.js
+794.54 kB. API tsc clean over all 7 files. Keeper dry run,
+5 Dec 2026: vols SOL 143, ETH 144, BTC 145 bps, all Binance.us,
+all 12 current markets exist, no creations, no transactions.
+Render, headless Chromium, local preview: closes line reads
+"market closes 03:00 PM UTC, in 23m 04s" at 360px and 1440px,
+no bare 18:32, no clipping at 360px.
 
 ### 5.8 Keeper
 

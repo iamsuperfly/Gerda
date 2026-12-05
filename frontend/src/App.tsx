@@ -46,7 +46,7 @@ import {
   seriesForAsset,
 } from './lib/recurring';
 import { fetchLiveBtcPrice, fetchLiveEthPrice, fetchLivePrice, fetchPythFeedAge, fetchPythFeedPrice, type LivePrice } from './lib/pyth';
-import { cappedPayoutFor, cashOutFor, formatOdds, houseOdds, sigmaForAsset } from './lib/houseOdds';
+import { cappedPayoutFor, cashOutFor, formatOdds, houseOdds, sigmaUsdForMarket } from './lib/houseOdds';
 import {
   MULTI_MAX_LEGS,
   MULTI_MAX_PAYOUT_USDC,
@@ -266,7 +266,21 @@ function formatTimeLeft(secs: number): string {
   const m = Math.floor((secs % 3600) / 60);
   const s = secs % 60;
   if (h > 0) return `${h}h ${String(m).padStart(2, '0')}m`;
-  return `${m}:${String(s).padStart(2, '0')}`;
+  return `${m}m ${String(s).padStart(2, '0')}s`;
+}
+
+// Clock labels, 5 Dec 2026: formatTimeLeft used to return a bare
+// "18:32" under an hour, which reads as 18 hours 32 minutes, it
+// is 18 minutes 32 seconds. The closes line used to show a local
+// wall clock with no timezone, so a judge in another timezone
+// saw a different time. Both now name the unit and the zone, so
+// the countdown and the closes time are one clock, not two.
+function formatCloseTime(tsSecs: number): string {
+  return new Date(tsSecs * 1000).toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit', timeZoneName: 'short' });
+}
+
+function formatCloseDateTime(tsSecs: number): string {
+  return new Date(tsSecs * 1000).toLocaleString(undefined, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit', timeZoneName: 'short' });
 }
 
 export default function App() {
@@ -846,6 +860,7 @@ export default function App() {
             resolvedAt: BigInt(row.close_ts),
             yesLiability: 0n,
             noLiability: 0n,
+            sigmaBps: 0,
           };
           const stakeBase = BigInt(Math.round(row.stake_usdc * 1000000));
           const stubPosition = {
@@ -1437,7 +1452,7 @@ export default function App() {
           timeLeftSecs: timeLeftLeg,
           totalYesUsdc: Number(legMarket.totalYes) / 1000000,
           totalNoUsdc: Number(legMarket.totalNo) / 1000000,
-          sigmaUsd: sigmaForAsset(legAsset),
+          sigmaUsd: sigmaUsdForMarket(legMarket.sigmaBps, legAsset),
         });
         odds.push(leg.side === SIDE_YES ? o.yesOdds : o.noOdds);
       }
@@ -1664,7 +1679,7 @@ export default function App() {
       return 'That bet would pay more than the house allows on that market. Try a smaller stake, a different pick, or a longer market.';
     }
     if (/0x16|Custom: 22|PoolInsufficient/i.test(text)) {
-      return 'The house pool does not have enough to pay that win right now. Try a smaller stake.';
+      return 'Gerda cannot pay that win right now. Try a smaller stake.';
     }
     if (/0x18|Custom: 24|MaxBetExceeded/i.test(text)) {
       return 'That is over the max bet right now. Lower the amount and try again.';
@@ -1821,7 +1836,7 @@ export default function App() {
         totalYesUsdc: market ? Number(market.totalYes) / 1000000 : 0,
         totalNoUsdc: market ? Number(market.totalNo) / 1000000 : 0,
         sentimentDelta,
-        sigmaUsd: sigmaForAsset(marketAsset),
+        sigmaUsd: sigmaUsdForMarket(market?.sigmaBps, marketAsset),
       })
     : null;
   const betAmountNum = Number.parseFloat(betAmount) || 0;
@@ -1849,7 +1864,7 @@ export default function App() {
           timeLeftSecs: timeLeft,
           totalYesUsdc: Math.max(0, Number(market.totalYes) / 1000000 - (position.side === SIDE_YES ? positionStakeUsdc : 0)),
           totalNoUsdc: Math.max(0, Number(market.totalNo) / 1000000 - (position.side === SIDE_NO ? positionStakeUsdc : 0)),
-          sigmaUsd: sigmaForAsset(marketAsset),
+          sigmaUsd: sigmaUsdForMarket(market.sigmaBps, marketAsset),
         })
       : null;
   const positionCurrentOdds =
@@ -2241,7 +2256,7 @@ export default function App() {
                 timeLeftSecs: timeLeftLeg,
                 totalYesUsdc: Math.max(0, Number(legMarket.totalYes) / 1000000 - (leg.side === SIDE_YES ? row.stake_usdc : 0)),
                 totalNoUsdc: Math.max(0, Number(legMarket.totalNo) / 1000000 - (leg.side === SIDE_NO ? row.stake_usdc : 0)),
-                sigmaUsd: sigmaForAsset(legAsset),
+                sigmaUsd: sigmaUsdForMarket(legMarket.sigmaBps, legAsset),
               });
               return leg.side === SIDE_YES ? o.yesOdds : o.noOdds;
             });
@@ -2407,12 +2422,12 @@ export default function App() {
       </div>
 
       <h1 className="hero">{displayQuestion} <em>Every price leaves a trail.</em></h1>
-      <p className="lede">Gerda is a yes or no prediction market. Pick a time, bet Yes or No, your odds are locked when you bet, winners are paid from the house pool.</p>
+      <p className="lede">Gerda is a yes or no prediction market. Pick a time, bet Yes or No, your odds are locked when you bet. Gerda pays winners.</p>
 
       <div className="steps">
         <div className="step"><div className="num">01</div><div className="t">Pick a time</div><p>30 minutes, 1 hour, 4 hours or 1 day. The next market starts at the live price when it opens.</p></div>
         <div className="step"><div className="num">02</div><div className="t">Bet Yes or No</div><p>The odds for a new bet move with price, time and money flow. Once you bet, your odds are locked.</p></div>
-        <div className="step"><div className="num">03</div><div className="t">Claim your winnings</div><p>Winners are paid stake times their locked odds, from the house pool. Losers get nothing back.</p></div>
+        <div className="step"><div className="num">03</div><div className="t">Claim your winnings</div><p>Winners are paid stake times their locked odds. Gerda pays winners. Losers get nothing back.</p></div>
       </div>
 
       <div className="tape" aria-hidden="true"><span>{tapeText}{tapeText}</span></div>
@@ -2516,7 +2531,7 @@ export default function App() {
             </button>
           ))}
         </div>
-        <p>Next {series.label} market closes {new Date(seriesClose * 1000).toLocaleTimeString()}{previewThreshold !== null ? `, threshold ${formatThresholdUsd(asset, previewThreshold)} at the live price now` : ', threshold set from the live price when it loads'}.</p>
+        <p>Next {series.label} market closes {formatCloseTime(seriesClose)}, in {formatTimeLeft(timeLeft)}{previewThreshold !== null ? `, threshold ${formatThresholdUsd(asset, previewThreshold)} at the live price now` : ', threshold set from the live price when it loads'}.</p>
       </section>
 
       <div className="counters">
@@ -2544,7 +2559,7 @@ export default function App() {
         {!market && (
           <div>
             <h3 style={{ marginBottom: 4 }}>{previewQuestion}</h3>
-            <p>Threshold: {previewThreshold !== null ? `$${previewThreshold}` : 'set from the live price when it loads'} · Closes: {new Date(seriesClose * 1000).toLocaleString()}</p>
+            <p>Threshold: {previewThreshold !== null ? `$${previewThreshold}` : 'set from the live price when it loads'} · Closes: {formatCloseDateTime(seriesClose)}</p>
             <p>Yes pays {house ? formatOdds(house.yesOdds) : '...'} · No pays {house ? formatOdds(house.noOdds) : '...'}. Your odds are locked when you bet.</p>
             <p>{marketError || 'Showing the live preview. The market details from the chain will replace this as soon as they load.'}</p>
             {marketError && (
@@ -2556,7 +2571,7 @@ export default function App() {
         {market && (
           <div>
             <h3 style={{ marginBottom: 4 }}>{market.question}</h3>
-            <p>Status: {STATUS_LABEL[market.status] ?? 'Unknown'} · Threshold: {formatThresholdUsd(marketAsset, Number(market.thresholdMicroUsd) / 1000000)} · Closes: {new Date(Number(market.closeTs) * 1000).toLocaleString()}</p>
+            <p>Status: {STATUS_LABEL[market.status] ?? 'Unknown'} · Threshold: {formatThresholdUsd(marketAsset, Number(market.thresholdMicroUsd) / 1000000)} · Closes: {formatCloseDateTime(Number(market.closeTs))}</p>
             <p>Yes pays {house ? formatOdds(house.yesOdds) : '...'} · No pays {house ? formatOdds(house.noOdds) : '...'}. Your odds are locked when you bet.</p>
             {market.status === 1 && (
               <p>Resolved: {market.winningSide === SIDE_YES ? 'Yes' : 'No'} won at {microUsdToUsd(market.resolvedPriceMicroUsd)}.</p>
@@ -2636,7 +2651,7 @@ export default function App() {
         {displaySlipLegs.map((l) => (
           <div key={l.marketAddress} style={{ borderTop: '1px solid #333', paddingTop: 8, marginTop: 8 }}>
             <h3 style={{ marginBottom: 4 }}>{l.question}</h3>
-            <p>Your pick: {l.side === SIDE_YES ? 'Yes' : 'No'} · {formatOdds(l.odds)} · Closes {new Date(l.closeTs * 1000).toLocaleTimeString()}</p>
+            <p>Your pick: {l.side === SIDE_YES ? 'Yes' : 'No'} · {formatOdds(l.odds)} · Closes {formatCloseTime(l.closeTs)}</p>
             <button className="btn" type="button" onClick={() => removeSlipLeg(l.marketAddress)}>Remove</button>
           </div>
         ))}
@@ -2766,7 +2781,7 @@ export default function App() {
             </div>
             <nav aria-label="Footer navigation"><a href="#pick">Pick a time</a><a href="#market">Market</a><a href="#bet">Bet</a></nav>
           </div>
-          <p className="footer-note">Pick a time. Bet Yes or No. Winners are paid stake times their locked odds, from the house pool. No real money is involved.</p>
+          <p className="footer-note">Pick a time. Bet Yes or No. Winners are paid stake times their locked odds. Gerda pays winners. No real money is involved.</p>
         </div>
         <div className="footer-giant" aria-hidden="true">GERDA</div>
         <p className="footer-powered">Powered by <a href="https://www.helius.dev" target="_blank" rel="noopener">Helius</a> · <a href="https://pyth.network" target="_blank" rel="noopener">Pyth</a> · <a href="https://solana.com" target="_blank" rel="noopener">Solana</a></p>

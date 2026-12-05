@@ -97,6 +97,88 @@ function thresholdTextForAsset(asset: string, thresholdUsd: number): string {
   return asset === 'BTC' ? thresholdUsd.toFixed(0) : thresholdUsd.toFixed(2);
 }
 
+// Realised vol, Realised vol fix 1 and the horizon fix, 5 Dec 2026:
+// sigma is a blend, not one window. The short window is the
+// last 60 one minute candles, the long window is the last 168
+// one hour candles (7 days). Blend is 25 percent short plus 75
+// percent long. Why: the 60 minute window alone is pro-cyclical,
+// in a crash hour it prices crash vol into the next 30 minutes
+// and flattens every market toward even money. The review example,
+// spot 55.89, threshold 55.13, 18m32s left: short vol alone
+// gives Yes 1.12x, the blend gives Yes 1.01x and No about
+// 22x, close to the fair 1.02x / 31x. The long window alone
+// would give Yes 1.01x and No capped at 50x, too extreme the
+// other way, so the blend keeps both horizons in the price.
+// Binance.us first, Binance.com second, Bitget third, Bybit
+// fourth, CoinGecko is never used for vol, it lags. Floor 50
+// bps (0.5 percent per hour) so a flat hour does not make odds
+// extreme, ceiling 200 bps (2.0 percent per hour, 187 percent
+// annualised) so a spike cannot flatten every market to even
+// money; the old 800 bps ceiling never bound on anything real.
+// On any fetch failure the hardcoded sigma for the asset,
+// clamped to the ceiling, is the fallback, SOL 200, ETH 100,
+// BTC 80 bps, and the pass never stops. Fetched once per asset
+// per keeper pass and cached for all four durations of that
+// asset, so a pass does 6 candle fetches, not 24.
+const REALISED_VOL_SHORT_CANDLES = 60;
+const REALISED_VOL_LONG_CANDLES = 168;
+const REALISED_VOL_SHORT_WEIGHT = 0.25;
+const REALISED_VOL_MIN_BPS = 50;
+const REALISED_VOL_MAX_BPS = 200;
+const REALISED_VOL_FALLBACK_BPS: Record<string, number> = { SOL: 300, ETH: 100, BTC: 80 };
+function bpsFromCloses(closes: number[], returnsPerHour: number): number | null {
+  const ok = closes.filter((v) => Number.isFinite(v) && v > 0);
+  if (ok.length < 30) return null;
+  const rets: number[] = [];
+  for (let i = 1; i < ok.length; i++) rets.push(Math.log(ok[i] / ok[i - 1]));
+  const mean = rets.reduce((a, b) => a + b, 0) / rets.length;
+  const variance = rets.reduce((a, b) => a + (b - mean) * (b - mean), 0) / (rets.length - 1);
+  const sigmaHourly = Math.sqrt(variance) * Math.sqrt(returnsPerHour);
+  return sigmaHourly * 10000;
+}
+function clampVolBps(bps: number): number {
+  return Math.round(Math.min(REALISED_VOL_MAX_BPS, Math.max(REALISED_VOL_MIN_BPS, bps)));
+}
+async function fetchCloses(url: string): Promise<number[] | null> {
+  try {
+    const ctrl = new AbortController();
+    const t = setTimeout(() => ctrl.abort(), 8000);
+    try {
+      const res = await fetch(url, { signal: ctrl.signal });
+      if (!res.ok) return null;
+      return await res.json();
+    } finally {
+      clearTimeout(t);
+    }
+  } catch {
+    return null;
+  }
+}
+async function fetchRealisedVolBps(asset: string): Promise<{ bps: number; source: string }> {
+  const symbol = `${asset}USDT`;
+  const fallback = Math.min(REALISED_VOL_FALLBACK_BPS[asset] ?? 300, REALISED_VOL_MAX_BPS);
+  const sources: Array<{ name: string; short: string; long: string; closes: (data: any) => number[] }> = [
+    { name: 'binance.us', short: `https://api.binance.us/api/v3/klines?symbol=${symbol}&interval=1m&limit=${REALISED_VOL_SHORT_CANDLES + 1}`, long: `https://api.binance.us/api/v3/klines?symbol=${symbol}&interval=1h&limit=${REALISED_VOL_LONG_CANDLES + 1}`, closes: (d) => (Array.isArray(d) ? d : []).map((c: any) => Number(c[4])) },
+    { name: 'binance.com', short: `https://api.binance.com/api/v3/klines?symbol=${symbol}&interval=1m&limit=${REALISED_VOL_SHORT_CANDLES + 1}`, long: `https://api.binance.com/api/v3/klines?symbol=${symbol}&interval=1h&limit=${REALISED_VOL_LONG_CANDLES + 1}`, closes: (d) => (Array.isArray(d) ? d : []).map((c: any) => Number(c[4])) },
+    { name: 'bitget', short: `https://api.bitget.com/api/v2/spot/market/candles?symbol=${symbol}&granularity=1min&limit=${REALISED_VOL_SHORT_CANDLES + 1}`, long: `https://api.bitget.com/api/v2/spot/market/candles?symbol=${symbol}&granularity=1h&limit=${REALISED_VOL_LONG_CANDLES + 1}`, closes: (d) => (Array.isArray(d?.data) ? d.data : []).map((c: any) => Number(c[4])) },
+    { name: 'bybit', short: `https://api.bybit.com/v5/market/kline?category=spot&symbol=${symbol}&interval=1&limit=${REALISED_VOL_SHORT_CANDLES + 1}`, long: `https://api.bybit.com/v5/market/kline?category=spot&symbol=${symbol}&interval=60&limit=${REALISED_VOL_LONG_CANDLES + 1}`, closes: (d) => (Array.isArray(d?.result?.list) ? [...d.result.list].reverse() : []).map((c: any) => Number(c[4])) },
+  ];
+  for (const src of sources) {
+    const shortData = await fetchCloses(src.short);
+    const longData = await fetchCloses(src.long);
+    const shortBps = shortData === null ? null : bpsFromCloses(src.closes(shortData), 60);
+    const longBps = longData === null ? null : bpsFromCloses(src.closes(longData), 1);
+    if (shortBps === null && longBps === null) continue;
+    if (shortBps !== null && longBps !== null) return { bps: clampVolBps(REALISED_VOL_SHORT_WEIGHT * shortBps + (1 - REALISED_VOL_SHORT_WEIGHT) * longBps), source: src.name };
+    return { bps: clampVolBps((shortBps ?? longBps) as number), source: `${src.name}-partial` };
+  }
+  return { bps: fallback, source: 'fallback' };
+}
+async function fetchRealisedVols(): Promise<Record<string, { bps: number; source: string }>> {
+  const out: Record<string, { bps: number; source: string }> = {};
+  for (const asset of ['SOL', 'ETH', 'BTC']) out[asset] = await fetchRealisedVolBps(asset);
+  return out;
+}
 function json(res: any, status: number, body: unknown): void {
   res.setHeader('content-type', 'application/json');
   res.status(status).json(body);
@@ -151,6 +233,11 @@ function borshU64(v: number | bigint): Uint8Array {
   new DataView(out.buffer).setBigUint64(0, BigInt(v), true);
   return out;
 }
+function borshU32(v: number): Uint8Array {
+  const out = new Uint8Array(4);
+  new DataView(out.buffer).setUint32(0, v, true);
+  return out;
+}
 function borshI64(v: number | bigint): Uint8Array {
   const out = new Uint8Array(8);
   new DataView(out.buffer).setBigInt64(0, BigInt(v), true);
@@ -185,10 +272,11 @@ function createMarketIx(
   thresholdMicroUsd: bigint,
   closeTs: number,
   mode = 1,
+  sigmaBps = 0,
 ): TransactionInstruction {
   const [market] = marketPda(creator, id);
   const [vault] = vaultPda(market);
-  const parts = [borshU64(id), borshString(question), borshU64(thresholdMicroUsd), borshI64(closeTs), new Uint8Array([mode])];
+  const parts = [borshU64(id), borshString(question), borshU64(thresholdMicroUsd), borshI64(closeTs), new Uint8Array([mode]), borshU32(sigmaBps)];
   return new TransactionInstruction({
     programId: PROGRAM_ID,
     keys: [
@@ -395,6 +483,12 @@ export default async function handler(req: any, res: any): Promise<void> {
     if (ethLive) log({ asset: 'ETH', livePriceUsd: ethLive.priceUsd, thresholdUsd: thresholdForAsset('ETH', ethLive.priceUsd), publishTime: ethLive.publishTime });
     if (btcLive) log({ asset: 'BTC', livePriceUsd: btcLive.priceUsd, thresholdUsd: thresholdForAsset('BTC', btcLive.priceUsd), publishTime: btcLive.publishTime });
 
+    // Realised vol, Realised vol fix 1: once per asset per pass, cached
+    // for all four durations. A failed fetch falls back to the
+    // hardcoded sigma for that asset, never stops the pass.
+    const vols = await fetchRealisedVols();
+    log({ action: 'realised vol', vols });
+
     const activeSeries = SERIES;
     for (const series of activeSeries) {
       if (timeLeft() < 4000) {
@@ -421,7 +515,7 @@ export default async function handler(req: any, res: any): Promise<void> {
         skipped.push({ series: series.label, id, action: 'skip, less than 10 minutes left' });
       } else {
         const tx = new Transaction().add(
-          createMarketIx(keeper.publicKey, id, question, BigInt(Math.round(thresholdUsd * 1000000)), closeTs, series.mode),
+          createMarketIx(keeper.publicKey, id, question, BigInt(Math.round(thresholdUsd * 1000000)), closeTs, series.mode, vols[series.asset]?.bps ?? 0),
         );
         try {
           const sig = await sendAndConfirmHttps(connection, tx, [keeper], 'CreateMarket');
