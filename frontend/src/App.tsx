@@ -1782,10 +1782,6 @@ export default function App() {
     }
   }
 
-  const pot = market ? market.totalYes + market.totalNo : 0n;
-  const yesOdds =
-    market && pot > 0n ? Number((market.totalYes * 100n) / pot) : 50;
-  const noOdds = 100 - yesOdds;
   const threshold = market ? Number(market.thresholdMicroUsd) / 1000000 : previewThreshold;
   const pctVsThreshold = livePrice && threshold !== null
     ? ((livePrice.priceUsd - threshold) / threshold) * 100
@@ -1806,9 +1802,11 @@ export default function App() {
     livePrice?.priceUsd ?? null,
   );
   // Odds, v2, live. Winners are paid their stake times the
-  // odds they bet at. Odds move with the live price, with time left,
-  // with money flow, and with the sentiment shift for this series
-  // window, see houseOdds.ts section 2.6.
+  // locked odds from the house pool. The odds for a new bet move
+  // with the live price, with time left, with money flow, and
+  // with the sentiment shift for this series window, see
+  // houseOdds.ts section 2.6. The odds on a bet already placed
+  // are locked and do not move.
   const sentimentDelta = sentimentShift !== null ? sentimentShift.delta : 0;
   // The market asset is the authority, read from the market feed
   // id, never from the picker alone. SOL sigma 0.030, ETH 0.010,
@@ -1960,7 +1958,7 @@ export default function App() {
     slipStakeOk &&
     !busy;
   const tapeText = livePrice
-    ? `${asset} $${livePrice.priceUsd.toFixed(2)}${pctText ? ` (${pctText})` : ''}  |  YES ${yesOdds}%  |  NO ${noOdds}%  |  THRESHOLD ${threshold !== null ? formatThresholdUsd(asset, threshold) : '?'}  |  CLOSES IN ${formatTimeLeft(timeLeft)}  |  `
+    ? `${asset} $${livePrice.priceUsd.toFixed(2)}${pctText ? ` (${pctText})` : ''}  |  YES ${house ? formatOdds(house.yesOdds) : '-'}  |  NO ${house ? formatOdds(house.noOdds) : '-'}  |  THRESHOLD ${threshold !== null ? formatThresholdUsd(asset, threshold) : '?'}  |  CLOSES IN ${formatTimeLeft(timeLeft)}  |  `
     : `${priceError || `LOADING LIVE ${asset} PRICE`}  |  `;
 
   // A multi slip with no picks is a broken save, never show
@@ -2409,12 +2407,12 @@ export default function App() {
       </div>
 
       <h1 className="hero">{displayQuestion} <em>Every price leaves a trail.</em></h1>
-      <p className="lede">Gerda is a yes or no prediction market. Pick a time, bet on the outcome, Gerda settles the market when it closes, winners are paid their stake times the odds they bet at.</p>
+      <p className="lede">Gerda is a yes or no prediction market. Pick a time, bet Yes or No, your odds are locked when you bet, winners are paid from the house pool.</p>
 
       <div className="steps">
         <div className="step"><div className="num">01</div><div className="t">Pick a time</div><p>30 minutes, 1 hour, 4 hours or 1 day. The next market starts at the live price when it opens.</p></div>
-        <div className="step"><div className="num">02</div><div className="t">Bet Yes or No</div><p>Odds move with price, time and money flow.</p></div>
-        <div className="step"><div className="num">03</div><div className="t">Claim your share</div><p>Winners are paid their stake times the odds they bet at. Losers get nothing back.</p></div>
+        <div className="step"><div className="num">02</div><div className="t">Bet Yes or No</div><p>The odds for a new bet move with price, time and money flow. Once you bet, your odds are locked.</p></div>
+        <div className="step"><div className="num">03</div><div className="t">Claim your winnings</div><p>Winners are paid stake times their locked odds, from the house pool. Losers get nothing back.</p></div>
       </div>
 
       <div className="tape" aria-hidden="true"><span>{tapeText}{tapeText}</span></div>
@@ -2523,8 +2521,8 @@ export default function App() {
 
       <div className="counters">
         <div className="counter"><div className="big">{threshold !== null ? formatThresholdUsd(asset, threshold) : '...'}</div><div className="lbl">Threshold</div></div>
-        <div className="counter"><div className="big">{market ? baseUnitsToUsdc(pot) : '0'}</div><div className="lbl">Total stakes, USDC</div></div>
-        <div className="counter"><div className="big">{yesOdds}%</div><div className="lbl">Yes</div></div>
+        <div className="counter"><div className="big">{house ? formatOdds(house.yesOdds) : '...'}</div><div className="lbl">Yes odds</div></div>
+        <div className="counter"><div className="big">{house ? formatOdds(house.noOdds) : '...'}</div><div className="lbl">No odds</div></div>
         <div className="counter"><div className="big">{formatTimeLeft(timeLeft)}</div><div className="lbl">Time left</div></div>
       </div>
 
@@ -2547,8 +2545,7 @@ export default function App() {
           <div>
             <h3 style={{ marginBottom: 4 }}>{previewQuestion}</h3>
             <p>Threshold: {previewThreshold !== null ? `$${previewThreshold}` : 'set from the live price when it loads'} · Closes: {new Date(seriesClose * 1000).toLocaleString()}</p>
-            <div className="oddsbar"><div className="y" style={{ width: '50%' }} /><div className="n" style={{ width: '50%' }} /></div>
-            <p>Total stakes: 0 USDC · Yes: 0 (50%) · No: 0 (50%)</p>
+            <p>Yes pays {house ? formatOdds(house.yesOdds) : '...'} · No pays {house ? formatOdds(house.noOdds) : '...'}. Your odds are locked when you bet.</p>
             <p>{marketError || 'Showing the live preview. The market details from the chain will replace this as soon as they load.'}</p>
             {marketError && (
               <button className="btn" type="button" onClick={() => loadMarket()}>Retry now</button>
@@ -2560,8 +2557,7 @@ export default function App() {
           <div>
             <h3 style={{ marginBottom: 4 }}>{market.question}</h3>
             <p>Status: {STATUS_LABEL[market.status] ?? 'Unknown'} · Threshold: {formatThresholdUsd(marketAsset, Number(market.thresholdMicroUsd) / 1000000)} · Closes: {new Date(Number(market.closeTs) * 1000).toLocaleString()}</p>
-            <div className="oddsbar"><div className="y" style={{ width: `${yesOdds}%` }} /><div className="n" style={{ width: `${noOdds}%` }} /></div>
-            <p>Total stakes: {baseUnitsToUsdc(pot)} USDC · Yes: {baseUnitsToUsdc(market.totalYes)} ({yesOdds}%) · No: {baseUnitsToUsdc(market.totalNo)} ({noOdds}%)</p>
+            <p>Yes pays {house ? formatOdds(house.yesOdds) : '...'} · No pays {house ? formatOdds(house.noOdds) : '...'}. Your odds are locked when you bet.</p>
             {market.status === 1 && (
               <p>Resolved: {market.winningSide === SIDE_YES ? 'Yes' : 'No'} won at {microUsdToUsd(market.resolvedPriceMicroUsd)}.</p>
             )}
@@ -2576,8 +2572,8 @@ export default function App() {
         <section className="card" id="bet">
           <h2>Place a bet</h2>
           <div className="sidegrid">
-            <button type="button" className={`side yes ${betSide === SIDE_YES ? '' : 'off'}`} onClick={() => setBetSide(SIDE_YES)}>YES · {yesOdds}%</button>
-            <button type="button" className={`side no ${betSide === SIDE_NO ? '' : 'off'}`} onClick={() => setBetSide(SIDE_NO)}>NO · {noOdds}%</button>
+            <button type="button" className={`side yes ${betSide === SIDE_YES ? '' : 'off'}`} onClick={() => setBetSide(SIDE_YES)}>YES · {house ? formatOdds(house.yesOdds) : '...'}</button>
+            <button type="button" className={`side no ${betSide === SIDE_NO ? '' : 'off'}`} onClick={() => setBetSide(SIDE_NO)}>NO · {house ? formatOdds(house.noOdds) : '...'}</button>
           </div>
           {house && (
             <div>
@@ -2770,7 +2766,7 @@ export default function App() {
             </div>
             <nav aria-label="Footer navigation"><a href="#pick">Pick a time</a><a href="#market">Market</a><a href="#bet">Bet</a></nav>
           </div>
-          <p className="footer-note">Pick a time. Bet Yes or No. Winners are paid their stake times the odds they bet at. No real money is involved.</p>
+          <p className="footer-note">Pick a time. Bet Yes or No. Winners are paid stake times their locked odds, from the house pool. No real money is involved.</p>
         </div>
         <div className="footer-giant" aria-hidden="true">GERDA</div>
         <p className="footer-powered">Powered by <a href="https://www.helius.dev" target="_blank" rel="noopener">Helius</a> · <a href="https://pyth.network" target="_blank" rel="noopener">Pyth</a> · <a href="https://solana.com" target="_blank" rel="noopener">Solana</a></p>

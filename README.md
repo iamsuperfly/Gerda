@@ -94,7 +94,7 @@ If the Pyth price is not Fully verified, or its confidence is above 1%, Resolve 
 - Market ids: 30m base 1000000, 1h base 2000000, 4h base 3000000, 1d base 4000000. Id equals base plus floor(now divided by duration).
 - Close times are aligned to UTC epoch boundaries.
 - Price strictly above the threshold means Yes wins, otherwise No wins.
-- Winners split the pot in proportion to stake. A few base units of dust can stay in the vault.
+- Winners are paid stake times their locked odds, from the house pool, capped at 100 USDC. Losers get nothing back.
 - The first market was: Will SOL close above $70 by Friday? Yes wins only if SOL closes strictly above $70.00.
 
 Live markets on devnet, 4 Dec 2026:

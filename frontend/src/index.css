@@ -68,9 +68,6 @@ h1.hero em { font-family: Georgia, serif; font-style: italic; text-transform: no
 .side.yes { background: #22c55e; color: #000; }
 .side.no { background: #ffb300; color: #000; }
 .side.off { background: #fff; color: #999; box-shadow: 2px 2px 0 #999; }
-.oddsbar { display: flex; height: 28px; border: 3px solid #000; margin: 10px 0; overflow: hidden; }
-.oddsbar .y { background: #22c55e; }
-.oddsbar .n { background: #ffb300; }
 .mono { font-family: ui-monospace, monospace; font-size: 12px; color: #555; overflow-wrap: anywhere; }
 .notice { border: 3px solid #000; background: #ffd400; color: #000; padding: 12px; font-family: ui-monospace, monospace; font-size: 13px; overflow-wrap: anywhere; margin-top: 12px; }
 .record { border: 3px solid #ffd400; background: #0d0d0d; padding: 16px; font-family: ui-monospace, monospace; font-size: 12px; line-height: 1.8; color: #bdbdbd; overflow-wrap: anywhere; }
