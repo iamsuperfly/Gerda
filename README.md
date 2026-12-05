@@ -10,7 +10,7 @@
 
 Built for the **Solana Perps and Prediction Markets Hackathon**
 
-### [Live app](https://vercel.com/new/import?framework=vite&path=frontend&project-name=frontend&provider=github&s=https%3A%2F%2Fgithub.com%2Fiamsuperfly%2FGerda&import-source=import-candidates-email) · [Program on Solana Explorer](https://explorer.solana.com/address/13NXgDuZUdnjrRcmbDhQUhcoa6fGBcjr8dKh7HfvCpjv?cluster=devnet) · [GitHub](https://github.com/iamsuperfly/Gerda)
+### [Live app](https://gerda-gold.vercel.app) · [Program on Solana Explorer](https://explorer.solana.com/address/13NXgDuZUdnjrRcmbDhQUhcoa6fGBcjr8dKh7HfvCpjv?cluster=devnet) · [GitHub](https://github.com/iamsuperfly/Gerda)
 
 ---
 
@@ -21,6 +21,7 @@ Built for the **Solana Perps and Prediction Markets Hackathon**
 - Why Solana
 - Program
 - Market model
+- How odds are priced
 - Tech stack
 - Quick start
 - Environment variables
@@ -51,7 +52,7 @@ Solana makes this practical: fees are tiny, settlement is fast, and a market wor
 | --- | --- | --- |
 | **Pick** | Choose 30m, 1h, 4h or 1d. The market for that time is already live. | No, read only |
 | **Bet** | Bet devnet USDC on Yes or No. One position per bettor per market, one side only. | Yes, `PlaceBet` |
-| **Resolve** | Anyone can settle it in the 10 minutes after close, using a Pyth price published in that window. | Yes, `Resolve` |
+| **Resolve** | Anyone can settle it, using the first Pyth price published within 90 seconds after close. No human picks the price. | Yes, `Resolve` |
 | **Claim** | Winners get stake times their locked odds from the house pool, capped at 100 USDC. Losers get nothing back. If nobody bet on the winning side, the house keeps every stake. | Yes, `Claim` |
 | **Cancel** | If nobody resolves in time, anyone can cancel after 7 days and every bettor gets a full refund. | Yes, `CancelStale` |
 
@@ -78,33 +79,43 @@ If the Pyth price is not Fully verified, or its confidence is above 1%, Resolve 
 | **Deploy tx** | `2RkR1D13PpWH3GH51KTqdjX9kchX3kYYW82qQ4oL4zJBrQrXtLwQWWuaqhR2Kp1GYmmKLQUm7RrrNzSFZu5umTL` |
 | **Deploy slot** | 529354611 |
 | **Source** | `program/src/lib.rs` |
-| **Tests** | 12 passed, 0 failed, `cargo test` |
+| **Tests** | 34 passed, 0 failed, `cargo test` |
 
 ---
 
 ## Market model
 
-| Market | Question | Threshold | Close |
+| Asset | Market | Question | Series base id |
 | --- | --- | --- | --- |
-| 30m | Will SOL close above $X in 30m? | Live SOL price at start, to two decimals | Start plus 30 minutes |
-| 1h | Will SOL close above $X in 1h? | Live SOL price at start, to two decimals | Start plus 1 hour |
-| 4h | Will SOL close above $X in 4h? | Live SOL price at start, to two decimals | Start plus 4 hours |
-| 1d | Will SOL close above $X in 1d? | Live SOL price at start, to two decimals | Start plus 1 day |
+| SOL | 30m | Will SOL close above $X in 30m? | 5000000 |
+| SOL | 1h | Will SOL close above $X in 1h? | 6000000 |
+| SOL | 4h | Will SOL close above $X in 4h? | 7000000 |
+| SOL | 1d | Will SOL close above $X in 1d? | 8000000 |
+| ETH | 30m | Will ETH close above $X in 30m? | 15000000 |
+| ETH | 1h | Will ETH close above $X in 1h? | 16000000 |
+| ETH | 4h | Will ETH close above $X in 4h? | 17000000 |
+| ETH | 1d | Will ETH close above $X in 1d? | 18000000 |
+| BTC | 30m | Will BTC close above $X in 30m? | 25000000 |
+| BTC | 1h | Will BTC close above $X in 1h? | 26000000 |
+| BTC | 4h | Will BTC close above $X in 4h? | 27000000 |
+| BTC | 1d | Will BTC close above $X in 1d? | 28000000 |
 
-- Market ids: 30m base 1000000, 1h base 2000000, 4h base 3000000, 1d base 4000000. Id equals base plus floor(now divided by duration).
+- Market ids: SOL 30m base 5000000, 1h 6000000, 4h 7000000, 1d 8000000; ETH 15000000, 16000000, 17000000, 18000000; BTC 25000000, 26000000, 27000000, 28000000. Id equals base plus floor(now divided by duration).
 - Close times are aligned to UTC epoch boundaries.
 - Price strictly above the threshold means Yes wins, otherwise No wins.
 - Winners are paid stake times their locked odds, from the house pool, capped at 100 USDC. Losers get nothing back.
 - The first market was: Will SOL close above $70 by Friday? Yes wins only if SOL closes strictly above $70.00.
 
-Live markets on devnet, 4 Dec 2026:
+---
 
-| Market | Address |
-| --- | --- |
-| 30m, id 1997989, Will SOL close above $68 in 30m? | `EFxGdiyYpGDe3WWvKaAHSNhqqYJiqCroCTxBp3kXv8ox` |
-| 1h, id 2498994, Will SOL close above $68 in 1h? | `6eMa9YfbPszwTCZTsnRdvnc2k68iAR6hjNwwvqXASyYV` |
-| 4h, id 3124748, Will SOL close above $68 in 4h? | `2C8vuhC5vXmFLxAM1grCiXHEJTHUozqFpAAe9brf72WX` |
-| 1d, id 4020791, Will SOL close above $68 in 1d? | `CC5YAdwKqu5BqjEn9NnCpoH1BLReM1oA1YndbrxfWc4` |
+## How odds are priced
+
+The price is lognormal around the live Pyth price. p_yes = Phi(ln(price / threshold) / sigma_tau), where sigma_tau = sigma_hourly x sqrt(tau / 3600) and tau is the seconds left, floored at 30 seconds.
+Sigma is keeper computed realised vol, 25 percent 60 minute plus 75 percent 7 day, clamped 0.5 to 2.0 percent per hour, stored on the market at creation. The hardcoded fallback is SOL 3.0 percent, ETH 1.0 percent, BTC 0.8 percent per hour.
+Inventory skew moves the odds from the capped liability owed on each side, weight 0.35, scale 50 USDC, per market only. The side the house owes most on shortens.
+Overround is 5 percent. Odds are clamped 1.01x to 50.00x and locked on chain at bet time.
+Payout is min(stake x locked odds, 100 USDC). The program recomputes the odds, PlaceBet takes only side and amount, no odds argument, so no caller can set their own odds.
+A single bet and a multi slip both cap the useful stake at 100 divided by the odds, so a stake above the cap is wasted. At 36.96x the max single stake is 2.71 USDC.
 
 ---
 
@@ -208,7 +219,7 @@ The program is deployed upgradeable by default, the wallet you deploy from stays
 | Reason it belongs on Solana | Tiny fees, fast settlement, no liquidity needed |
 | Built during the hackathon | Built 4 Dec 2026, inside the 1 to 8 Dec window |
 | Public repo | https://github.com/iamsuperfly/Gerda |
-| Live demo | Pending: Vercel import, one click from the email link |
+| Live demo | Live: https://gerda-gold.vercel.app |
 | Demo video | Pending: Under 3 minutes, not recorded yet |
 | Submission | Pending: Deadline Tue 8 Dec 2026, 22:00 WAT |
 

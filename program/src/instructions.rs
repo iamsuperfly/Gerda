@@ -30,7 +30,7 @@ use crate::oracle::{
     cashout_payout, combined_odds_milli, combined_odds_raw_milli,
     house_claim_payout, house_odds_milli_with_sigma, multi_capped_payout, multi_cashout_payout,
     multi_claim_outcome, validate_price_update, validate_price_update_with_max_age,
-    MultiClaimOutcome,
+    validate_settlement_price, MultiClaimOutcome,
 };
 use crate::state::{
     Market, MultiBet, MultiLeg, Position, HOUSE_LAST_MIN_SECS, HOUSE_MAX_BET_BASE,
@@ -42,7 +42,7 @@ use crate::state::{
     MULTI_MIN_STAKE_BASE, MULTI_SEED, MULTI_STATUS_CASHED_OUT, MULTI_STATUS_CLAIMED,
     feed_id_for_market_id,
     MULTI_STATUS_LOST, MULTI_STATUS_OPEN, MULTI_STATUS_REFUNDED, POSITION_LEN,
-    POSITION_SEED, SETTLEMENT_WINDOW_SECS, SIDE_NO, SIDE_YES,
+    POSITION_SEED, SIDE_NO, SIDE_YES,
     STATUS_CANCELLED, STATUS_OPEN, STATUS_RESOLVED, VAULT_SEED,
 };
 
@@ -514,8 +514,8 @@ fn place_bet(
         price.price_micro_usd,
         market.threshold_micro_usd,
         time_left,
-        market.total_yes,
-        market.total_no,
+        market.yes_liability(),
+        market.no_liability(),
         side,
         market.sigma_hourly_bps(),
     )?;
@@ -694,16 +694,15 @@ fn resolve(_program_id: &Pubkey, accounts: &[AccountInfo]) -> ProgramResult {
     }
     let price_data = price_update.try_borrow_data()?;
     let price = validate_price_update(price_update.owner, &price_data, clock.unix_timestamp, &market.feed_id)?;
-    // The price used must have been published inside the 10-minute
-    // settlement window after close. A later price cannot settle this
-    // market; if nobody resolves inside the window, the market stays
-    // open until the grace period ends, then it can be cancelled.
-    if price.publish_time < market.close_ts {
-        return Err(PredictionMarketError::OraclePriceTooOld.into());
-    }
-    if price.publish_time > market.close_ts + SETTLEMENT_WINDOW_SECS {
-        return Err(PredictionMarketError::SettlementWindowPassed.into());
-    }
+    // Settlement pinning, time-bound rule, 5 Dec 2026: only a
+    // Pyth price published within 90 seconds after close
+    // settles the market, the keeper sends the first price it
+    // observes promptly, and the first Resolve sent wins. A
+    // price published more than 90 seconds after close cannot
+    // settle it, even inside the 10 minute window. If the
+    // first price is missed, the market stays open until the
+    // grace period ends, then it can be cancelled.
+    validate_settlement_price(&price, market.close_ts)?;
 
     market.winning_side = if price.price_micro_usd > market.threshold_micro_usd as i64 {
         SIDE_YES
@@ -858,10 +857,10 @@ fn cash_out(program_id: &Pubkey, accounts: &[AccountInfo]) -> ProgramResult {
     check_token_mint(pool_account, &crate::state::usdc_mint_devnet())?;
 
     // Current odds, computed on chain from the live Pyth price, time
-    // left and money flow, same formula as PlaceBet. The frontend
+    // left and liability skew, same formula as PlaceBet. The frontend
     // shows the same number, but the program never trusts it.
-    // Cash out v2, 5 Dec 2026: the bettor's own stake is excluded
-    // from the money flow totals before pricing. Locked odds were
+    // Cash out v2, 5 Dec 2026: the bettor's own capped payout is
+    // excluded from its side liability before pricing. Locked odds were
     // set before that stake landed, so pricing current odds with
     // it in would pay the bettor for moving the market with their
     // own bet. In an empty market that paid 6.17 USDC back on a
@@ -878,22 +877,30 @@ fn cash_out(program_id: &Pubkey, accounts: &[AccountInfo]) -> ProgramResult {
     let price_data = price_update.try_borrow_data()?;
     let price = validate_price_update_with_max_age(price_update.owner, &price_data, clock.unix_timestamp, &market.feed_id, MAX_CASHOUT_PRICE_AGE_SECS)?;
     let time_left = market.close_ts - clock.unix_timestamp;
-    let total_yes_ex = if position.side == SIDE_YES {
-        market.total_yes.saturating_sub(position.stake())
+    // Inventory skew, fix 2, 5 Dec 2026: current odds exclude
+    // this position's own capped payout from its side liability,
+    // the same exclusion the old code did on stakes. Locked odds
+    // were set before this position landed, so pricing with it
+    // in would pay the bettor for moving the market with their
+    // own bet. Excluded, locked equals current when nothing
+    // moved, and immediate cash out is 0.95 x stake, never more.
+    let gross = std::cmp::min(position.house_payout(), HOUSE_MAX_PAYOUT_BASE);
+    let yes_liability_ex = if position.side == SIDE_YES {
+        market.yes_liability().saturating_sub(gross)
     } else {
-        market.total_yes
+        market.yes_liability()
     };
-    let total_no_ex = if position.side == SIDE_NO {
-        market.total_no.saturating_sub(position.stake())
+    let no_liability_ex = if position.side == SIDE_NO {
+        market.no_liability().saturating_sub(gross)
     } else {
-        market.total_no
+        market.no_liability()
     };
     let current_odds = house_odds_milli_with_sigma(
         price.price_micro_usd,
         market.threshold_micro_usd,
         time_left,
-        total_yes_ex,
-        total_no_ex,
+        yes_liability_ex,
+        no_liability_ex,
         position.side,
         market.sigma_hourly_bps(),
     )?;
@@ -908,8 +915,8 @@ fn cash_out(program_id: &Pubkey, accounts: &[AccountInfo]) -> ProgramResult {
 
     // Remove this position's capped payout and stake from the market,
     // so the pool solvency check for later bets is computed on what
-    // is left. There is no liability cap any more.
-    let gross = std::cmp::min(position.house_payout(), HOUSE_MAX_PAYOUT_BASE);
+    // is left. There is no liability cap any more. `gross` is the
+    // same capped payout computed above for the skew exclusion.
     if position.side == SIDE_YES {
         market.total_yes = market.total_yes.saturating_sub(position.stake());
         market.set_yes_liability(market.yes_liability().saturating_sub(gross));
@@ -1186,7 +1193,7 @@ fn place_multi_bet(
     // Pass 1: load every leg market and lock its odds on chain.
     // All legs must be on open house markets. The odds come from
     // the live price of each leg's own asset, each market's own
-    // threshold, time left and money flow, exactly like a single
+    // threshold, time left and liability skew, exactly like a single
     // house bet. The price is validated against the leg market's
     // stored feed id before any funds move, so an ETH or BTC leg can
     // never be priced with a SOL price, or the other way round.
@@ -1208,8 +1215,8 @@ fn place_multi_bet(
             price.price_micro_usd,
             market.threshold_micro_usd,
             time_left,
-            market.total_yes,
-            market.total_no,
+            market.yes_liability(),
+            market.no_liability(),
             leg.side,
             market.sigma_hourly_bps(),
         )?;
@@ -1263,9 +1270,9 @@ fn place_multi_bet(
         ],
     )?;
 
-    // Each leg market carries the slip's stake in its totals, for
-    // money flow, and the capped payout in its winning side
-    // liability, so later bets see the slip's risk. A slip that
+    // Each leg market carries the slip's stake in its totals, and
+    // the capped payout in its winning side liability, so later
+    // bets see the slip's risk through the inventory skew. A slip that
     // wins pays once, from the pool, not once per leg market.
     for (i, market) in markets.iter_mut().enumerate() {
         if legs[i].side == SIDE_YES {
@@ -1529,8 +1536,8 @@ fn cash_out_multi(program_id: &Pubkey, accounts: &[AccountInfo]) -> ProgramResul
     // from the payout maths, exactly as in claim_multi. A leg
     // whose market resolved and lost ends the slip, no cash out.
     // Only still open legs are priced live, with the slip's own
-    // stake excluded from that market's money flow totals, the
-    // same flow fix as a single cash out. The program never
+    // capped payout excluded from that market's side liability, the
+    // same skew exclusion as a single cash out. The program never
     // trusts odds the caller sends.
     let mut markets: Vec<Market> = Vec::with_capacity(multi.leg_count as usize);
     let mut current_odds: Vec<u32> = Vec::with_capacity(multi.leg_count as usize);
@@ -1577,22 +1584,29 @@ fn cash_out_multi(program_id: &Pubkey, accounts: &[AccountInfo]) -> ProgramResul
                 let price_data = price_account.try_borrow_data()?;
                 let price = validate_price_update_with_max_age(price_account.owner, &price_data, clock.unix_timestamp, &market.feed_id, MAX_CASHOUT_PRICE_AGE_SECS)?;
                 let time_left = market.close_ts - clock.unix_timestamp;
-                let total_yes_ex = if leg_side == SIDE_YES {
-                    market.total_yes.saturating_sub(multi.stake)
+                // Inventory skew, fix 2, 5 Dec 2026: this leg is
+                // priced without the slip's own capped payout in
+                // its side liability, the same exclusion the old
+                // code did on the slip stake. The slip's capped
+                // payout is what release_multi_leg removes from
+                // each leg market on cash out, so it is the
+                // matching amount to exclude here.
+                let yes_liability_ex = if leg_side == SIDE_YES {
+                    market.yes_liability().saturating_sub(multi.capped_payout)
                 } else {
-                    market.total_yes
+                    market.yes_liability()
                 };
-                let total_no_ex = if leg_side == SIDE_NO {
-                    market.total_no.saturating_sub(multi.stake)
+                let no_liability_ex = if leg_side == SIDE_NO {
+                    market.no_liability().saturating_sub(multi.capped_payout)
                 } else {
-                    market.total_no
+                    market.no_liability()
                 };
                 let odds = house_odds_milli_with_sigma(
                     price.price_micro_usd,
                     market.threshold_micro_usd,
                     time_left,
-                    total_yes_ex,
-                    total_no_ex,
+                    yes_liability_ex,
+                    no_liability_ex,
                     leg_side,
                     market.sigma_hourly_bps(),
                 )?;

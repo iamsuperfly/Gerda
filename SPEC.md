@@ -36,12 +36,7 @@ on 4 Dec 2026. Anything not verified is marked as such.
 
 ## Rules
 
-- **Settlement window: 10 minutes.** Resolve is only allowed after close,
-  and only with a Pyth price published inside `[close, close + 600s]`.
-  The push-feed account is updated continuously, so in practice someone
-  (the frontend, or anyone) must call resolve inside that window with a
-  fresh price. If nobody does, the market stays open until the grace
-  period ends.
+- **Settlement pinning: first price after close, time-bound rule, 5 Dec 2026.** Resolve is only allowed after close, and only with a Pyth price published in `[close, close + 90s]`. The keeper sends the first price it observes promptly after close, and the first Resolve sent wins, a later Resolve fails AlreadyResolved. That is what pins the settlement to the first price after close. The old rule checked prev_publish_time below close, but prev_publish_time on these Pyth push feeds is a Pythnet field about 1 second before publish_time, not the previous update of the Solana feed account, so it stranded about 97 percent of markets. A price published more than 90 seconds after close cannot settle the market, even inside the 10 minute window. If the first price is missed, the market stays open until the grace period ends.
 - **Grace period: 7 days.** After `close + 7 days`, if the market is still
   unresolved, anyone may cancel it. Every bettor can then claim a full
   refund of their stake.
@@ -61,7 +56,7 @@ on 4 Dec 2026. Anything not verified is marked as such.
 |---|---|---|---|
 | 0 | CreateMarket | creator (signer) | Creates the market PDA and its USDC vault. Args: id (u64), question (max 160 bytes), threshold in micro USD, close unix time. Close must be in the future, threshold > 0. |
 | 1 | PlaceBet | bettor (signer) | Bets devnet USDC on Yes (1) or No (2). Creates the position PDA on first bet. Fails after close or if the market is not open. |
-| 2 | Resolve | anyone (signer) | Reads the Pyth price update account, checks owner/feed/verification/confidence/freshness/settlement window, sets the winning side from price vs threshold. |
+| 2 | Resolve | anyone (signer) | Reads the Pyth price update account, checks owner/feed/verification/confidence/freshness/settlement window and that the price was published within 90 seconds after close, sets the winning side from price vs threshold. |
 | 3 | CancelStale | anyone (signer) | After the 7-day grace period, cancels an unresolved market. Bettors claim refunds. |
 | 4 | Claim | bettor (signer) | Resolved: winners are paid stake times locked odds from the HousePool, capped at 100 USDC; losers get 0. If nobody bet on the winning side, the house pays nobody and keeps every stake. Cancelled: full stake refund from the HousePool. Marks the position claimed first, then pays. |
 | 5 | CashOut | bettor (signer) | House mode only. Sells a position back to the house before close, at the current odds, minus a 5 percent cut. Marks the position claimed, pays from the HousePool. |
@@ -198,7 +193,7 @@ open house markets.
 - Stake: minimum 1 USDC, maximum 50 USDC per slip.
 - Combined odds: product of the leg odds, locked on chain at
   placement from the live Pyth price, each leg market's own
-  threshold, time left and money flow, exactly like a single
+  threshold, time left and liability skew, exactly like a single
   house bet. 1.19 x 1.44 x 2.81 = 4.82x, 5 USDC pays 24.08 USDC.
 - Payout cap: payout = min(stake x combined odds, 100 USDC).
   The cap is per slip, it is not the pool target: the house pool
@@ -210,8 +205,8 @@ open house markets.
   2026 at Superfly's say so. The only safety is the 100 USDC payout
   cap per bet and per slip, no matter the stake and the odds, like
   Sporty. A failed check refuses the slip before any funds move. The stake goes to the HousePool once, not once
-  per leg. Each leg market carries the stake in its totals, for
-  money flow, and the capped payout in its winning side liability.
+  per leg. Each leg market carries the stake in its totals, and
+  the capped payout in its winning side liability, for the inventory skew.
 - Settlement: resolve only happens when the last leg closes. A
   slip is claimable only when every leg has won. One loss ends
   the slip, the stake stays in the pool, and the slip's risk is
@@ -232,7 +227,7 @@ open house markets.
   If an incentive ever comes back, it will only ever be on the
   shared bet code, never on the sign-up referral code.
 
-## Error codes (30, codes 0-29)
+## Error codes (34, codes 0-33)
 
 | Code | Name | Meaning |
 |---|---|---|
@@ -266,6 +261,10 @@ open house markets.
 | 27 | MultiNotClaimable | A multi bet cannot be claimed yet, a leg is still running. |
 | 28 | MultiAlreadySettled | A multi bet is already settled, claimed, cashed out or refunded. |
 | 29 | MultiStakeExceeded | A multi bet stake is under 1 USDC or over 50 USDC. |
+| 30 | CashoutPriceStale | A Pyth price used for cash out is older than 120 seconds. |
+| 31 | MultiCombinedOddsTooHigh | A multi slip whose locked combined odds are over 100x has no legal stake. |
+| 32 | InvalidSigma | Realised vol sigma at market creation is outside 50 to 200 basis points per hour and is not 0. |
+| 33 | SettlementPriceNotFirst | Retained, no longer returned. It used to mean a Resolve price whose prev_publish_time was at or after close; the prev check was removed 5 Dec 2026, the pin is now the 90 second time bound. |
 
 ## Pyth PriceUpdateV2 layout (used by resolve)
 

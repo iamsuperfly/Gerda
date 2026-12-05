@@ -33,6 +33,19 @@ import { ed25519 } from '@noble/curves/ed25519';
 // Schedule it every 5 minutes. Each market costs rent for the market
 // account plus the vault token account, about 0.005 SOL per market,
 // paid from the deploy wallet. That is the recurring cost to watch.
+//
+// Settle-only mode, 5 Dec 2026: node keeper/recurring.mjs
+// --settle-only [--dry-run]. A dedicated pass that runs in the
+// first seconds after a close, because the program only accepts
+// a price published within 90 seconds after close
+// (SETTLE_PIN_SECS), and the keeper must send the first price it
+// observes promptly, the first Resolve sent wins. It never
+// creates markets, never fetches realised vol, and only handles
+// markets that closed in the last 45 seconds. Older markets are
+// left to the 5 minute pass and CancelStale. Same shape as the
+// Vercel api/keeper.ts ?mode=settle pass: wait once per feed,
+// send every ready Resolve in parallel, confirm in one batched
+// sweep.
 
 const HELIUS_API_KEY = process.env.HELIUS_API_KEY || (() => {
   try {
@@ -57,6 +70,13 @@ const PYTH_ETH_FEED_ID_HEX = 'ff61491a931112ddf1bd8147cd1b641375f79f5825126d6654
 const PYTH_BTC_FEED_ACCOUNT = new PublicKey('4cSM2e6rvbGQUFiJbqytoVMi5GgghSMr8LwVrT9VPSPo');
 const PYTH_BTC_FEED_ID_HEX = 'e62df6c8b4a85fe1a67db44dc12de5db330f7ac66b72dc658afedf0f4a415b43';
 const SETTLE_WINDOW_SECS = 600;
+// Settlement pinning, time-bound rule, 5 Dec 2026: a price
+// settles only when published in [close, close + 90]. The old
+// prev_publish_time rule is gone, it stranded about 97 percent
+// of markets, because prev_publish_time is a Pythnet field about
+// 1 second before publish_time, not the previous update of the
+// Solana feed account. See program/src/oracle.rs.
+const SETTLE_PIN_SECS = 90;
 const SITE_URL = process.env.GERDA_SITE_URL || 'https://gerda-gold.vercel.app';
 
 // ETH series, 5 Dec 2026, step 6, ETH first. ETH bases 15000000
@@ -291,7 +311,8 @@ function parsePythPrice(data, feedIdHex = PYTH_FEED_ID_HEX) {
   const price = buf.readBigInt64LE(off + 32);
   const exponent = buf.readInt32LE(off + 48);
   const publishTime = Number(buf.readBigInt64LE(off + 52));
-  return { priceUsd: Number(price) * 10 ** exponent, publishTime };
+  const prevPublishTime = Number(buf.readBigInt64LE(off + 60));
+  return { priceUsd: Number(price) * 10 ** exponent, publishTime, prevPublishTime };
 }
 
 async function sendAndConfirmHttps(connection, tx, signers, label) {
@@ -313,20 +334,45 @@ async function sendAndConfirmHttps(connection, tx, signers, label) {
   throw new Error(`${label} confirmation timed out`);
 }
 
-async function waitForFreshPythPrice(connection, closeTs, feedAccount = PYTH_FEED_ACCOUNT, feedIdHex = PYTH_FEED_ID_HEX) {
-  // The program only accepts a Pyth price published inside
-  // [close, close + 600s]. The push feed updates about every 30s, so
-  // the price right after close is usually still from before close
-  // and Resolve fails with OraclePriceTooOld. Wait for a fresh price
-  // before sending, retry for up to 10 minutes.
-  for (let i = 0; i < 120; i++) {
+async function waitForFreshPythPrice(connection, closeTs, feedAccount = PYTH_FEED_ACCOUNT, feedIdHex = PYTH_FEED_ID_HEX, polls = 120, intervalMs = 5000) {
+  // Settlement pinning, time-bound rule, 5 Dec 2026: wait for
+  // the first price published at or after close, and send it
+  // promptly, the first Resolve sent wins. Returns 'ready' when
+  // the feed account holds a price published in [close, close
+  // + 90], 'missed' when the feed has already moved past that
+  // window, so the first price after close has already passed
+  // and no later price can settle the market, Resolve must not
+  // be sent, 'timeout' when no price at or after close appeared
+  // in the wait. The push feed updates about every 40 to 65
+  // seconds, so the price right after close is usually still
+  // from before close. Settle-only mode calls this with 10
+  // polls at 2 seconds, about 20 seconds, so a first price
+  // that publishes up to about 25 seconds after close is still
+  // caught, and a later first price, up to 90 seconds after
+  // close, is caught by the 5 minute pass while it is still
+  // inside the window.
+  for (let i = 0; i < polls; i++) {
     const feedInfo = await connection.getAccountInfo(feedAccount);
     const live = feedInfo ? parsePythPrice(feedInfo.data, feedIdHex) : null;
-    if (live && live.publishTime >= closeTs) return true;
-    await new Promise((r) => setTimeout(r, 5000));
+    if (live && live.publishTime >= closeTs) {
+      if (live.publishTime <= closeTs + SETTLE_PIN_SECS) return 'ready';
+      return 'missed';
+    }
+    if (i < polls - 1) await new Promise((r) => setTimeout(r, intervalMs));
   }
-  return false;
+  return 'timeout';
 }
+
+// Settle-only mode, 5 Dec 2026. Only markets that closed in
+// the last 45 seconds are handled, older markets are left to
+// the 5 minute pass and CancelStale. 45, not 30: the job fires
+// at :00 or :30 and the request usually lands 2 to 5 seconds
+// after the minute, so 45 tolerates up to about 15 seconds of
+// firing latency and still only catches the market that just
+// closed. The Pyth wait itself decides ready versus missed.
+const SETTLE_FRESH_SECS = 45;
+const SETTLE_WAIT_POLLS = 10;
+const SETTLE_WAIT_MS = 2000;
 
 async function refreshSupabaseBets(keeper, marketAddress) {
   // After the keeper settles a market, tell the server to read
@@ -396,14 +442,163 @@ async function refreshSupabaseMultis(keeper, marketAddress) {
   }
 }
 
+async function settleOnlyPass(connection, keeper, dryRun) {
+  // Settle-only pass, 5 Dec 2026. No creation, no realised vol,
+  // no live price fetch: the Pyth wait reads the feed accounts
+  // directly. Only markets that closed in the last
+  // SETTLE_FRESH_SECS seconds are handled. All closes land on
+  // :00 or :30, so at most two close times are fresh in a run:
+  // the just-closed one, and, at :30, the :00 close from 30
+  // seconds ago, which gets a second chance if its first price
+  // published late and is still current. Same shape as the
+  // Vercel api/keeper.ts ?mode=settle pass.
+  // cron-job.org may start a job a few seconds early. If the
+  // next close is less than 10 seconds away, wait until 2
+  // seconds after it, so the pass settles the market that just
+  // closed instead of no-op-ing on the previous one.
+  let now = Math.floor(Date.now() / 1000);
+  {
+    let nextClose = Infinity;
+    for (const series of SERIES) {
+      const boundary = (Math.floor(now / series.seconds) + 1) * series.seconds;
+      if (boundary < nextClose) nextClose = boundary;
+    }
+    const untilClose = nextClose - now;
+    if (untilClose > 0 && untilClose <= 10) {
+      log({ mode: 'settle-only', action: 'job started just before a close, waiting for it', nextCloseTs: nextClose, waitSecs: untilClose + 2 });
+      await new Promise((r) => setTimeout(r, (untilClose + 2) * 1000));
+      now = Math.floor(Date.now() / 1000);
+    }
+  }
+  const fresh = [];
+  for (const series of SERIES) {
+    const epoch = Math.floor(now / series.seconds);
+    const prevEpoch = epoch - 1;
+    const prevId = series.baseId + prevEpoch;
+    const prevClose = (prevEpoch + 1) * series.seconds;
+    const age = now - prevClose;
+    if (age < 0 || age > SETTLE_FRESH_SECS) {
+      log({ mode: 'settle-only', series: series.label, asset: series.asset, id: prevId, action: 'settle skipped, market did not close in the last 45 seconds', closeTs: prevClose, ageSecs: age });
+      continue;
+    }
+    const [prevMarket] = marketPda(keeper.publicKey, prevId);
+    fresh.push({ series, prevId, prevClose, prevMarket });
+  }
+  if (fresh.length === 0) {
+    log({ mode: 'settle-only', action: 'no market closed in the last 45 seconds, nothing to settle' });
+    return;
+  }
+  // Wait once per feed and close time, in parallel. The three
+  // feeds publish on their own schedules, so waiting for them
+  // one after another would eat the budget.
+  const waitKeys = [...new Map(fresh.map((f) => [`${f.series.feedAccount.toBase58()}:${f.prevClose}`, { feedAccount: f.series.feedAccount, feedIdHex: f.series.feedIdHex, closeTs: f.prevClose }])).values()];
+  const feedReady = new Map();
+  await Promise.all(waitKeys.map(async (w) => {
+    const result = await waitForFreshPythPrice(connection, w.closeTs, w.feedAccount, w.feedIdHex, SETTLE_WAIT_POLLS, SETTLE_WAIT_MS);
+    feedReady.set(`${w.feedAccount.toBase58()}:${w.closeTs}`, result);
+    log({ mode: 'settle-only', action: 'pyth wait done', feed: w.feedAccount.toBase58(), closeTs: w.closeTs, result });
+  }));
+  const toResolve = [];
+  for (const f of fresh) {
+    const ready = feedReady.get(`${f.series.feedAccount.toBase58()}:${f.prevClose}`);
+    if (ready === 'missed') {
+      log({ mode: 'settle-only', series: f.series.label, asset: f.series.asset, id: f.prevId, action: 'resolve skipped, the first price after close has already passed, market cannot settle now' });
+      continue;
+    }
+    if (ready !== 'ready') {
+      log({ mode: 'settle-only', series: f.series.label, asset: f.series.asset, id: f.prevId, action: 'resolve skipped, closing price not ready yet' });
+      continue;
+    }
+    const prevInfo = await connection.getAccountInfo(f.prevMarket);
+    if (!prevInfo) {
+      log({ mode: 'settle-only', series: f.series.label, asset: f.series.asset, id: f.prevId, action: 'previous market does not exist, nothing to settle' });
+      continue;
+    }
+    const prev = decodeMarket(prevInfo.data);
+    if (prev.status !== 0) {
+      log({ mode: 'settle-only', series: f.series.label, asset: f.series.asset, id: f.prevId, action: 'previous market already settled', status: prev.status });
+      continue;
+    }
+    toResolve.push(f);
+  }
+  if (dryRun) {
+    for (const f of toResolve) log({ mode: 'settle-only', series: f.series.label, asset: f.series.asset, id: f.prevId, action: 'would resolve', dryRun: true });
+    return;
+  }
+  // Send every ready Resolve in parallel, then confirm them in
+  // one batched sweep, so a midnight run with 12 resolves still
+  // finishes fast.
+  const sent = [];
+  await Promise.all(toResolve.map(async (f) => {
+    try {
+      const tx = new Transaction().add(resolveIx(keeper.publicKey, f.prevMarket, f.series.feedAccount));
+      const sig = await connection.sendTransaction(tx, [keeper]);
+      sent.push({ ...f, signature: sig });
+      log({ mode: 'settle-only', series: f.series.label, asset: f.series.asset, id: f.prevId, action: 'resolve sent', signature: sig });
+    } catch (e) {
+      log({ mode: 'settle-only', series: f.series.label, asset: f.series.asset, id: f.prevId, action: 'resolve failed', error: String(e && e.message ? e.message : e) });
+    }
+  }));
+  let remaining = sent.map((s) => s.signature);
+  const failedSigs = new Set();
+  const confirmDeadline = Date.now() + 8000;
+  while (remaining.length > 0 && Date.now() < confirmDeadline) {
+    const statuses = await connection.getSignatureStatuses(remaining, { searchTransactionHistory: true });
+    const next = [];
+    for (let i = 0; i < remaining.length; i++) {
+      const st = statuses?.value?.[i];
+      if (st?.confirmationStatus === 'confirmed' || st?.confirmationStatus === 'finalized') {
+        if (st.err) {
+          failedSigs.add(remaining[i]);
+          const s = sent.find((x) => x.signature === remaining[i]);
+          if (s) log({ mode: 'settle-only', series: s.series.label, asset: s.series.asset, id: s.prevId, action: 'resolve failed on chain', signature: s.signature });
+        }
+      } else if (st?.err) {
+        failedSigs.add(remaining[i]);
+        const s = sent.find((x) => x.signature === remaining[i]);
+        if (s) log({ mode: 'settle-only', series: s.series.label, asset: s.series.asset, id: s.prevId, action: 'resolve failed on chain', signature: s.signature });
+      } else {
+        next.push(remaining[i]);
+      }
+    }
+    remaining = next;
+    if (remaining.length > 0) await new Promise((r) => setTimeout(r, 1000));
+  }
+  const confirmedSet = new Set(sent.map((s) => s.signature).filter((sig) => !remaining.includes(sig) && !failedSigs.has(sig)));
+  const resolvedMarkets = [];
+  for (const s of sent) {
+    if (failedSigs.has(s.signature)) continue;
+    if (confirmedSet.has(s.signature)) {
+      log({ mode: 'settle-only', series: s.series.label, asset: s.series.asset, id: s.prevId, action: 'resolved', signature: s.signature });
+      resolvedMarkets.push(s);
+    } else {
+      log({ mode: 'settle-only', series: s.series.label, asset: s.series.asset, id: s.prevId, action: 'resolve sent but not confirmed in time', signature: s.signature });
+    }
+  }
+  // Supabase refreshes for the resolved markets, in parallel,
+  // best effort. A failed refresh never fails the pass.
+  if (resolvedMarkets.length > 0) {
+    await Promise.allSettled(resolvedMarkets.map(async (s) => {
+      await refreshSupabaseBets(keeper, s.prevMarket);
+      await refreshSupabaseMultis(keeper, s.prevMarket);
+    }));
+  }
+}
+
 async function main() {
   const dryRun = process.argv.includes('--dry-run');
+  const settleOnly = process.argv.includes('--settle-only');
   const now = Math.floor(Date.now() / 1000);
   const connection = new Connection(RPC_URL, 'confirmed');
   const secret = JSON.parse(fs.readFileSync(KEYPAIR_PATH, 'utf8'));
   const keeper = Keypair.fromSecretKey(Uint8Array.from(secret));
   const balance = await connection.getBalance(keeper.publicKey);
-  log({ keeper: keeper.publicKey.toBase58(), balanceLamports: balance, balanceSol: balance / 1e9, dryRun, now });
+  log({ keeper: keeper.publicKey.toBase58(), balanceLamports: balance, balanceSol: balance / 1e9, dryRun, settleOnly, now });
+
+  if (settleOnly) {
+    await settleOnlyPass(connection, keeper, dryRun);
+    return;
+  }
 
   // Live price per asset, fetched once per pass. SOL failing
   // aborts the pass, as before. ETH or BTC failing only skips
@@ -484,7 +679,11 @@ async function main() {
       continue;
     }
     const fresh = await waitForFreshPythPrice(connection, Number(prev.closeTs), series.feedAccount, series.feedIdHex);
-    if (!fresh) {
+    if (fresh === 'missed') {
+      log({ series: series.label, id: prevId, action: 'resolve skipped, the first price after close has already passed, market cannot settle now' });
+      continue;
+    }
+    if (fresh !== 'ready') {
       log({ series: series.label, id: prevId, action: 'resolve skipped, closing price not ready yet' });
       continue;
     }

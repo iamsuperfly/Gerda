@@ -1450,8 +1450,8 @@ export default function App() {
           livePriceUsd: pythPrice.priceUsd,
           thresholdUsd: Number(legMarket.thresholdMicroUsd) / 1000000,
           timeLeftSecs: timeLeftLeg,
-          totalYesUsdc: Number(legMarket.totalYes) / 1000000,
-          totalNoUsdc: Number(legMarket.totalNo) / 1000000,
+          yesLiabilityUsdc: Number(legMarket.yesLiability) / 1000000,
+          noLiabilityUsdc: Number(legMarket.noLiability) / 1000000,
           sigmaUsd: sigmaUsdForMarket(legMarket.sigmaBps, legAsset),
         });
         odds.push(leg.side === SIDE_YES ? o.yesOdds : o.noOdds);
@@ -1778,7 +1778,11 @@ export default function App() {
         feedAccount,
         targetMarket.feedIdHex,
       );
-      if (!fresh) {
+      if (fresh === 'missed') {
+        setNotice('The first price after close has already passed, so this market cannot be settled now. It can be cancelled after 7 days.');
+        return;
+      }
+      if (fresh !== 'ready') {
         setNotice('Closing price is not ready yet, try again in a moment.');
         return;
       }
@@ -1818,10 +1822,10 @@ export default function App() {
   );
   // Odds, v2, live. Winners are paid their stake times the
   // locked odds from the house pool. The odds for a new bet move
-  // with the live price, with time left, with money flow, and
-  // with the sentiment shift for this series window, see
-  // houseOdds.ts section 2.6. The odds on a bet already placed
-  // are locked and do not move.
+  // with the live price, with time left, with the inventory skew
+  // from the payouts owed on each side, and with the sentiment
+  // shift for this series window, see houseOdds.ts section 2.6.
+  // The odds on a bet already placed are locked and do not move.
   const sentimentDelta = sentimentShift !== null ? sentimentShift.delta : 0;
   // The market asset is the authority, read from the market feed
   // id, never from the picker alone. SOL sigma 0.030, ETH 0.010,
@@ -1833,8 +1837,8 @@ export default function App() {
         livePriceUsd: livePrice.priceUsd,
         thresholdUsd: threshold,
         timeLeftSecs: timeLeft,
-        totalYesUsdc: market ? Number(market.totalYes) / 1000000 : 0,
-        totalNoUsdc: market ? Number(market.totalNo) / 1000000 : 0,
+        yesLiabilityUsdc: market ? Number(market.yesLiability) / 1000000 : 0,
+        noLiabilityUsdc: market ? Number(market.noLiability) / 1000000 : 0,
         sentimentDelta,
         sigmaUsd: sigmaUsdForMarket(market?.sigmaBps, marketAsset),
       })
@@ -1850,20 +1854,24 @@ export default function App() {
     ? Number(position.amountYes + position.amountNo) / 1000000
     : 0;
   // Cash out v2, 5 Dec 2026: current odds for cash out exclude
-  // the bettor's own stake from the money flow totals, and take
+  // the bettor's own capped payout from its side liability, and take
   // no sentiment shift, so the preview matches what the program
   // pays. The `house` odds above stay as they are for placing
-  // bets and for display. With the own stake excluded, locked
+  // bets and for display. With the own liability excluded, locked
   // equals current when nothing moved, so immediate cash out is
   // 0.95 x stake, never more than the stake.
+  const ownLiabilityUsdc =
+    lockedOdds !== null
+      ? cappedPayoutFor(positionStakeUsdc, lockedOdds)
+      : 0;
   const houseCashOut =
     livePrice && threshold !== null && timeLeft > 0 && market !== null && position !== null
       ? houseOdds({
           livePriceUsd: livePrice.priceUsd,
           thresholdUsd: threshold,
           timeLeftSecs: timeLeft,
-          totalYesUsdc: Math.max(0, Number(market.totalYes) / 1000000 - (position.side === SIDE_YES ? positionStakeUsdc : 0)),
-          totalNoUsdc: Math.max(0, Number(market.totalNo) / 1000000 - (position.side === SIDE_NO ? positionStakeUsdc : 0)),
+          yesLiabilityUsdc: Math.max(0, Number(market.yesLiability) / 1000000 - (position.side === SIDE_YES ? ownLiabilityUsdc : 0)),
+          noLiabilityUsdc: Math.max(0, Number(market.noLiability) / 1000000 - (position.side === SIDE_NO ? ownLiabilityUsdc : 0)),
           sigmaUsd: sigmaUsdForMarket(market.sigmaBps, marketAsset),
         })
       : null;
@@ -1912,7 +1920,29 @@ export default function App() {
     timeLeft < HOUSE_LAST_MIN_SECS
       ? HOUSE_MAX_BET_LAST_MIN_USDC
       : HOUSE_MAX_BET_USDC;
-  const overHouseMaxBet = betAmountNum > houseMaxBet;
+  // Single bet payout cap, 5 Dec 2026, same treatment as the
+  // multi slip: a win pays at most 100 USDC, so the useful
+  // max stake at these odds is 100 divided by the odds, never
+  // above the house max bet. At 36.96x that is 2.71 USDC, at
+  // 1.01x the house max of 5 USDC still binds. Small stakes
+  // keep the 50x clamp: 1 USDC at 36.96x pays 36.96 in full.
+  // The program already caps the payout on chain, this only
+  // stops the app offering a stake whose extra USDC can never
+  // pay. maxStakeForCap lives in lib/multi.ts and is already
+  // imported for the slip, it takes leg odds as a list.
+  const selectedOdds = house !== null
+    ? betSide === SIDE_YES ? house.yesOdds : house.noOdds
+    : null;
+  const singleMaxStake = selectedOdds !== null
+    ? Math.min(houseMaxBet, maxStakeForCap([selectedOdds]))
+    : houseMaxBet;
+  // Compare in whole cents, like the slip: the Max button
+  // sets the max rounded to 2 decimals, so 2.71 must pass
+  // when the true max is 2.7056.
+  const overSingleMaxStake = Math.round(betAmountNum * 100) > Math.round(singleMaxStake * 100);
+  const singlePayout = selectedOdds !== null && betAmountNum > 0
+    ? cappedPayoutFor(betAmountNum, selectedOdds)
+    : null;
   const canResolve =
     market !== null &&
     market.status === 0 &&
@@ -2254,8 +2284,8 @@ export default function App() {
                 livePriceUsd: legPrice.priceUsd,
                 thresholdUsd: Number(legMarket.thresholdMicroUsd) / 1000000,
                 timeLeftSecs: timeLeftLeg,
-                totalYesUsdc: Math.max(0, Number(legMarket.totalYes) / 1000000 - (leg.side === SIDE_YES ? row.stake_usdc : 0)),
-                totalNoUsdc: Math.max(0, Number(legMarket.totalNo) / 1000000 - (leg.side === SIDE_NO ? row.stake_usdc : 0)),
+                yesLiabilityUsdc: Math.max(0, Number(legMarket.yesLiability) / 1000000 - (leg.side === SIDE_YES ? (row.capped_payout_usdc ?? 0) : 0)),
+                noLiabilityUsdc: Math.max(0, Number(legMarket.noLiability) / 1000000 - (leg.side === SIDE_NO ? (row.capped_payout_usdc ?? 0) : 0)),
                 sigmaUsd: sigmaUsdForMarket(legMarket.sigmaBps, legAsset),
               });
               return leg.side === SIDE_YES ? o.yesOdds : o.noOdds;
@@ -2604,19 +2634,22 @@ export default function App() {
           {(
             <p>Max bet {HOUSE_MAX_BET_USDC} USDC, {HOUSE_MAX_BET_LAST_MIN_USDC} USDC in the last {HOUSE_LAST_MIN_SECS} seconds before close.</p>
           )}
+          {house && selectedOdds !== null && (
+            <p>Max stake at these odds: {singleMaxStake.toFixed(2)} USDC. A win pays at most 100 USDC.</p>
+          )}
           <label>Amount (USDC)</label>
           <div className="stake-row">
             <input value={betAmount} onChange={(e) => setBetAmount(e.target.value)} />
             {(
-              <button className="btn max" type="button" disabled={!!busy} onClick={() => setBetAmount(String(houseMaxBet))}>Max</button>
+              <button className="btn max" type="button" disabled={!!busy} onClick={() => setBetAmount(singleMaxStake.toFixed(2))}>Max</button>
             )}
           </div>
-          {overHouseMaxBet && (
-            <p>Max bet is {houseMaxBet} USDC right now{timeLeft < HOUSE_LAST_MIN_SECS ? ', last minute before close' : ''}.</p>
+          {overSingleMaxStake && (
+            <p>Max stake is {singleMaxStake.toFixed(2)} USDC right now{timeLeft < HOUSE_LAST_MIN_SECS ? ', last minute before close' : ''}. A win pays at most 100 USDC.</p>
           )}
           <button
             className={`btn ${betSide === SIDE_YES ? 'green' : 'amber'}`}
-            disabled={!publicKey || !!busy || overHouseMaxBet}
+            disabled={!publicKey || !!busy || overSingleMaxStake}
             onClick={() =>
               run('Place bet', async () => {
                 const tx = new Transaction().add(
@@ -2632,7 +2665,7 @@ export default function App() {
               })
             }
           >
-            {busy === 'Place bet' ? 'Working' : `Bet ${betSide === SIDE_YES ? 'Yes' : 'No'} ${betAmount} USDC${house ? ` at ${formatOdds(betSide === SIDE_YES ? house.yesOdds : house.noOdds)}` : ''}`}
+            {busy === 'Place bet' ? 'Working' : `Bet ${betSide === SIDE_YES ? 'Yes' : 'No'} ${betAmount} USDC${selectedOdds !== null ? ` at ${formatOdds(selectedOdds)}` : ''}${singlePayout !== null ? `, pays ${singlePayout.toFixed(2)} USDC if ${betSide === SIDE_YES ? 'Yes' : 'No'} wins` : ''}`}
           </button>
         </section>
       )}

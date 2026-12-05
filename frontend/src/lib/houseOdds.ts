@@ -50,11 +50,18 @@ export function sigmaUsdForMarket(sigmaBps: number | undefined | null, asset: st
   return sigmaForAsset(asset);
 }
 export const HOUSE_OVERROUND = 1.05;
-// Cash out v2, 5 Dec 2026: flow weight 0.05, down from 0.15.
-// One bettor in a thin market moved the odds a lot, and their
-// own bet then paid them back more than they staked on cash out.
-// At 0.05 the flow shift is a nudge, not a swing.
-export const HOUSE_FLOW_WEIGHT = 0.05;
+// Inventory skew, fix 2, 5 Dec 2026: odds are priced from the
+// capped payouts owed on each side, not from stakes. The old
+// 0.05 stake flow weight capped the shift at 0.05 no matter how
+// much money piled on, so 12 bettors all buying Yes still got
+// 1.90x each. Weight 0.35, scale 50 USDC: the shift is
+// 0.35 * (yesLiab - noLiab) / (yesLiab + noLiab)
+//      * (yesLiab + noLiab) / (yesLiab + noLiab + 50),
+// 0 when the book is empty, at most 0.35 when it is large and
+// one sided. Same formula as liability_skew_shift in
+// program/src/oracle.rs, so the preview and the locked odds agree.
+export const HOUSE_SKEW_WEIGHT = 0.35;
+export const HOUSE_SKEW_SCALE_USDC = 50;
 // Sentiment shift weight, section 2.6 of HOUSE_ODDS_DESIGN.md.
 // Fear and Greed now minus Fear and Greed at market open, in
 // points, -100 to +100. A 0.10 weight means a 10 point sentiment
@@ -72,8 +79,14 @@ export interface HouseOddsInput {
   livePriceUsd: number;
   thresholdUsd: number;
   timeLeftSecs: number;
-  totalYesUsdc: number;
-  totalNoUsdc: number;
+  // Capped payout owed if Yes wins, in USDC, from the market
+  // account (yesLiability, offset 317). Capped payout owed if
+  // No wins (noLiability, offset 325). These price the odds, not
+  // the stakes: a 5 USDC bet at 50x owes 100 USDC, a 5 USDC bet
+  // at 1.01x owes 5.05. Omit both only for a market with no
+  // liability recorded, which prices as an empty book.
+  yesLiabilityUsdc?: number;
+  noLiabilityUsdc?: number;
   // Optional sentiment shift, Fear and Greed now minus Fear and
   // Greed at market open, in points, -100 to +100. Default 0, no
   // shift, so existing callers and vectors are unchanged.
@@ -115,21 +128,39 @@ function clamp(v: number, lo: number, hi: number): number {
   return Math.min(hi, Math.max(lo, v));
 }
 
+/** Inventory skew shift, in probability points, from the capped
+ * payouts owed on each side of one market. Same formula as
+ * liability_skew_shift in program/src/oracle.rs. */
+export function liabilitySkewShift(
+  yesLiabilityUsdc: number,
+  noLiabilityUsdc: number,
+): number {
+  const total = yesLiabilityUsdc + noLiabilityUsdc;
+  if (total <= 0) return 0;
+  const netShare = (yesLiabilityUsdc - noLiabilityUsdc) / total;
+  const scale = total / (total + HOUSE_SKEW_SCALE_USDC);
+  return HOUSE_SKEW_WEIGHT * netShare * scale;
+}
+
 export function houseOdds(input: HouseOddsInput): HouseOdds {
   const tau = Math.max(input.timeLeftSecs, HOUSE_TAU_FLOOR_SECS);
   const sigmaUsd = input.sigmaUsd ?? HOUSE_SIGMA_HOURLY;
   const sigma = sigmaUsd * Math.sqrt(tau / 3600);
   const z = Math.log(input.livePriceUsd / input.thresholdUsd) / sigma;
   let yesProb = normCdf(z);
-  const pot = input.totalYesUsdc + input.totalNoUsdc;
-  if (pot > 0) {
-    const imbalance = (input.totalYesUsdc - input.totalNoUsdc) / pot;
-    yesProb = clamp(
-      yesProb + HOUSE_FLOW_WEIGHT * imbalance,
-      0.01,
-      0.99,
-    );
-  }
+  // Inventory skew, fix 2, 5 Dec 2026: the side the house owes
+  // most on shortens, the other side lengthens, so later money
+  // is pulled the other way. Replaces the old 0.05 stake flow
+  // term, which is gone, stakes no longer price odds at all.
+  yesProb = clamp(
+    yesProb +
+      liabilitySkewShift(
+        input.yesLiabilityUsdc ?? 0,
+        input.noLiabilityUsdc ?? 0,
+      ),
+    0.01,
+    0.99,
+  );
   // Sentiment shift, section 2.6. Rising sentiment (greed rising,
   // delta positive) lifts p_yes, so Yes odds shorten and No odds
   // lengthen. Falling sentiment (fear deepening, delta negative)
@@ -187,8 +218,8 @@ export function isPayoutCapped(stakeUsdc: number, odds: number): boolean {
 // locked payout (stake x locked odds), and at the 100 USDC payout
 // cap, floored at 0. currentOdds is the live odds for the
 // position's side right now, from houseOdds() with the bettor's
-// own stake excluded from the money flow totals, see App.tsx.
-// Cash out v2, 5 Dec 2026: with the own stake excluded, locked
+// own capped payout excluded from its side liability, see App.tsx.
+// Cash out v2, 5 Dec 2026: with the own liability excluded, locked
 // equals current when nothing moved, so immediate cash out is
 // 0.95 x stake, never more than the stake.
 // Cash out v3, 5 Dec 2026: a single bet has no won legs, so its

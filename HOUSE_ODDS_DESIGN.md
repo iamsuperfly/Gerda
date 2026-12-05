@@ -80,7 +80,7 @@ move differently, as they should: price 1 percent below threshold,
 2.99x, BTC Yes is about 25.11x. At the threshold all three are
 1.90x.
 
-Worked examples, pot empty, no money flow yet, cash out v2 numbers:
+Worked examples, pot empty, no liability yet, cash out v2 numbers:
 
 | Live P | Threshold T | Time left | p Yes | Fair Yes | Offered Yes | Offered No |
 |---|---|---|---|---|---|---|
@@ -112,37 +112,81 @@ adding one would double count time. The floor at tau = 30 seconds
 stops the last seconds going to infinity, and the odds cap below
 does the rest.
 
-### 2.3 Money flow adjustment, the book balancing
+### 2.3 Inventory skew, the book balancing
 
 If money piles onto one side, the house shortens that side and
 lengthens the other, to attract money to the other side and balance
 the book. This is the second reason odds move on SportyBet, after
 new information, which in our case is the live price moving.
 
+The skew is priced from liability, not from stakes. Liability is
+the capped payout the house owes if a side wins, already stored
+on the market: yesLiability at reserved[9..17], noLiability at
+reserved[17..25], in base units. A 5 USDC bet at 50x owes 100
+USDC capped, a 5 USDC bet at 1.01x owes 5.05 USDC. Stakes count
+those two bets equal, liability counts the real risk, so the
+side the house owes most on is the side that shortens.
+
 ```
-pot = totalYes + totalNo
-imbalance i = (totalYes - totalNo) / pot, in [-1, 1], 0 when pot is 0
-p_adj_yes = clamp(p_yes + 0.05 * i, 0.01, 0.99)
+total = yesLiability + noLiability
+net_share = (yesLiability - noLiability) / total, in [-1, 1], 0 when total is 0
+scale = total / (total + 50 USDC), 0 when total is 0, 0.5 at 50 USDC, near 1 when large
+shift = 0.35 * net_share * scale, in [-0.35, 0.35]
+p_adj_yes = clamp(p_yes + shift, 0.01, 0.99)
 p_adj_no = 1 - p_adj_yes
 ```
 
-The weight 0.05 is a design parameter, not a law, revised 5 Dec
-2026 in cash out v2, down from 0.15. It is strong enough
-to move odds visibly when a side is 80/20, and weak enough that a
-single 5 USDC bet does not swing the market. At 0.15 a single
-first bet in an empty market moved the odds so far that cashing
-out at once paid back more than the stake, with no price move.
+Why the scale: a 1 USDC liability must not swing the odds, so
+the shift grows with the size of the book and only reaches the
+full 0.35 weight when the book is large. Why 0.35: at p_yes 0.5
+a fully one sided large book prices Yes 1.12x and No 6.35x, a
+real move that still never reaches the 1.01 floor from skew
+alone, and a first 5 USDC bet at 1.90x moves the odds about as
+much as the old stake flow term did, shift 0.056 against 0.05.
+The old term, 0.05 * (totalYes - totalNo) / pot, is gone: it
+capped the shift at 0.05 no matter how much money piled on, so
+12 bettors all buying Yes on the same window still got 1.73x
+after the first, and the house owed 104.76 USDC on 60 USDC
+staked. Under the skew the 12th bettor gets 1.33x, the house
+owes 89.46 USDC, and the loss if Yes wins falls from 44.76
+USDC to 29.46 USDC. Stakes no longer price odds at all.
 
 Worked example, same market as row 1 above, p_yes = 0.418, but
-80 USDC is already on Yes and 20 USDC on No, i = 0.6:
+Yes liability is 160 USDC and No liability is 40 USDC, about
+80 USDC of Yes stakes and 20 USDC of No stakes at 2x.
+Net share 0.6, total 200, scale 200/250 = 0.8, shift
+0.35 x 0.6 x 0.8 = 0.168:
 
 ```
-p_adj_yes = 0.418 + 0.05 * 0.6 = 0.448
-offered Yes = 2.13 (was 2.28), offered No = 1.73 (was 1.64)
+p_adj_yes = 0.418 + 0.168 = 0.586
+offered Yes = 1.63 (was 2.28), offered No = 2.30 (was 1.64)
 ```
 
-Yes got shorter because everyone is backing it, No got longer to
-pull money the other way. If the flow reverses, the odds reverse.
+Yes got shorter because the house owes most if Yes wins, No
+got longer to pull money the other way. If the book reverses,
+the odds reverse. Balanced books, Yes liability equal to No
+liability, give no shift at all, whatever the size of the book.
+
+Per market only: each market is priced from its own two
+liability numbers, never from the other 11 markets. A pile on
+in the SOL 30m market does not move the SOL 1h market. The
+aggregate exposure cap across all 12 markets, what happens
+when every market is loaded the same way at once, is a
+separate fix, not this one.
+
+Trade off, decided with this fix: a multi slip adds its full
+capped payout to the liability of every leg market, although
+the slip only pays if every leg wins. That overstates each leg
+market on its own, so a multi moves the odds on its legs a
+little more than its true standalone risk. It is accepted
+because it needs no new market field, it keeps the program
+and the frontend on the same stored numbers, and it errs in
+the safe direction, shorter odds on the loaded side. Cash out
+excludes the bettor's own liability before pricing, single
+bets their own capped payout, multi slips the slip capped
+payout per leg, so locked odds equal current odds when
+nothing else moved and an immediate cash out is still
+0.95 x stake.
 
 ### 2.4 Overround, 5 percent
 
@@ -213,7 +257,7 @@ Direction, in plain words:
   Sentiment moves odds, it does not set them.
 
 Order of adjustments: base probability from price and time (2.1),
-then money flow (2.3), then sentiment (this section), then the
+then inventory skew (2.3), then sentiment (this section), then the
 5 percent overround and the 1.01 to 50.00 caps (2.4, 2.5). Each
 step clamps p_yes to [0.01, 0.99]. The clamp matters late in a
 market: with 12m 30s left, $64.68 against $66.00, p_yes is 0.070
@@ -234,9 +278,9 @@ pot empty, p_yes 0.418, offered Yes 2.28, No 1.64:
 | -50, largest possible swing | 0.368 | 2.59 | 1.51 |
 | +50, largest possible swing | 0.468 | 2.04 | 1.79 |
 
-With money flow on top, 80 USDC Yes and 20 USDC No, p_yes 0.448,
-offered Yes 2.13, No 1.73: a 6 point sentiment fall takes p_yes
-to 0.442, Yes 2.15, No 1.70.
+With inventory skew on top, Yes liability 160 USDC and No liability
+40 USDC, p_yes 0.586, offered Yes 1.63, No 2.30: a 6 point sentiment
+fall takes p_yes to 0.580, Yes 1.64, No 2.27.
 
 What sentiment is not: it is not a second market, it is not a
 sentiment bet, and it is not the resolution input. Resolution is
@@ -246,7 +290,7 @@ The frontend shows a note under the house odds when the delta is
 non zero, "Odds move with sentiment: down 6 in this 30m", so the
 bettor can see why the odds moved. When the delta is 0, or no
 sentiment reading exists yet, no note is shown and the odds are
-exactly the price, time and flow odds, unchanged.
+exactly the price, time and skew odds, unchanged.
 
 Honest limit, verified live 4 Dec 2026: CoinMarketCap Fear and
 Greed is a daily index, one value per day, and its historical
@@ -455,14 +499,15 @@ on 5 Dec 2026. Do not mix modes in one series.
   program can read the live price at bet time and compute the odds
   itself. The frontend must never be trusted to report the odds.
 - Program computes p_yes from ln(P/T), sigma_tau, tau, applies the
-  money flow adjustment from totalYes and totalNo, applies the
+  inventory skew from yesLiability and noLiability, applies the
   5 percent overround, clamps to 1.01 to 50.00, and locks the result
   into the position.
 - Program runs the liability check, section 4, and rejects the bet
   if worst case net loss would exceed 20 USDC.
 - Stake moves bettor token account to HousePool, not to the market
-  vault. Market totalYes and totalNo are still updated, for flow
-  and for display.
+  vault. Market totalYes and totalNo are still updated, for display,
+  and yesLiability and noLiability are updated with the capped
+  payout, for the skew and for pool solvency.
 - The same Rust formula must be used in the frontend, same
   constants, and the two must be tested against the same vectors,
   section 7.
@@ -482,9 +527,7 @@ on 5 Dec 2026. Do not mix modes in one series.
 
 ### 5.6 Resolve and CancelStale
 
-No change. Resolve still reads the Pyth price at close, sets the
-winning side, strictly greater wins Yes. CancelStale still cancels
-after 7 days, refunds follow from HousePool in house mode.
+Resolve reads the Pyth price at close, sets the winning side, strictly greater wins Yes. Settlement pinning, time-bound rule, 5 Dec 2026: only a price published within 90 seconds after close settles the market. The keeper sends the first price it observes promptly, and the first Resolve sent wins, a later Resolve fails AlreadyResolved. A price published more than 90 seconds after close is rejected, even inside the 10 minute window, and if the first price is missed the market stays open until CancelStale. CancelStale still cancels after 7 days, refunds follow from HousePool in house mode.
 
 ### 5.7 Cash out, early withdraw, implemented
 
@@ -867,7 +910,7 @@ odds today, and in house mode the program locks the odds at bet
 time, so the program and the frontend must agree. Right now they
 cannot agree on sentiment, because the program has no sentiment
 input at all: `house_odds_milli` in `program/src/oracle.rs` takes
-price, threshold, time left and money flow, and nothing else.
+price, threshold, time left and liability, and nothing else.
 That is deliberate for v2. Do NOT wire frontend sentiment into a
 program bet until this section is built, or the odds on screen
 and the odds locked on chain will differ, and bettors will see
@@ -875,7 +918,7 @@ one odd and be charged another.
 
 Why the frontend cannot be trusted for on chain odds: the program
 can verify the Pyth price because it reads a signed Pyth price
-update account, and it can verify money flow because it reads the
+update account, and it can verify liability because it reads the
 market account. It cannot verify a Fear and Greed number the
 frontend fetched from CoinMarketCap over HTTPS, because the
 frontend can send any number it likes, and a bettor can call the
@@ -883,7 +926,6 @@ program directly with a hand built transaction and any sentiment
 delta they like. A sentiment input that the bettor supplies is a
 free odds machine: claim sentiment fell 50 points and take Yes
 at 3.30 instead of 2.81, every time.
-
 Three ways to make sentiment trustworthy on chain, in order of
 preference. None is built yet.
 
@@ -933,9 +975,9 @@ it bigger, not smaller, which is why this is design only for now.
 
 - New file frontend/src/lib/houseOdds.ts, pure functions, no
   dependencies, same formula as section 2, same constants:
-  sigma_hour 0.030, overround 1.05, flow weight 0.05, min odds
-  1.01, max odds 50.00, tau floor 30 seconds, revised 5 Dec 2026
-  in cash out v2, from 0.015 and 0.15.
+  sigma_hour 0.030, overround 1.05, inventory skew weight 0.35
+  with a 50 USDC scale, min odds 1.01, max odds 50.00, tau floor
+  30 seconds, revised 5 Dec 2026 in fix 2, from a 0.05 stake flow weight.
 - App.tsx bet card shows live house odds beside the bet buttons,
   Yes 2.28x, No 1.64x, updating with the live price every 10 seconds
   and with time left every second. It also shows the potential payout
@@ -1038,8 +1080,9 @@ bettors will see one odd and be charged another.
 2. Limits in section 4, max bet 5 USDC, max liability 20 USDC per
    market, max stakes 100 USDC per market, last minute max bet
    1 USDC. Revised 4 Dec 2026 at Superfly's say so.
-3. Volatility constant, sigma_hour 0.030 for SOL, and flow weight 0.05,
-   revised 5 Dec 2026 in cash out v2, from 0.015 and 0.15.
+3. Volatility constant, sigma_hour 0.030 for SOL, and inventory
+   skew weight 0.35 with a 50 USDC scale, revised 5 Dec 2026 in
+   fix 2, from a 0.05 stake flow weight.
    ETH sigma_hour 0.010, added 5 Dec 2026 with ETH markets, step 6.
    BTC sigma_hour 0.008, added 5 Dec 2026 with BTC markets, step 6.
    These are tuning knobs, approve the starting values, expect

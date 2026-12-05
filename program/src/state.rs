@@ -170,9 +170,21 @@ pub const ETH_USD_PUSH_FEED_ACCOUNT_DEVNET: &str =
 pub const BTC_USD_PUSH_FEED_ACCOUNT_DEVNET: &str =
     "4cSM2e6rvbGQUFiJbqytoVMi5GgghSMr8LwVrT9VPSPo";
 
-/// Settlement window after close during which resolve must use a price
-/// published in that window: 10 minutes.
+/// Settlement window after close during which Resolve may be
+/// called: 10 minutes. The settlement price itself must be
+/// published much closer to close, see SETTLE_PIN_SECS below.
 pub const SETTLEMENT_WINDOW_SECS: i64 = 600;
+/// Settlement pinning, time-bound rule, 5 Dec 2026: a price
+/// settles a market only when its publish_time is in
+/// [close, close + 90]. The keeper sends the first price it
+/// observes promptly, and the first Resolve sent wins, a later
+/// Resolve fails AlreadyResolved. 90 seconds covers the slowest
+/// feed interval seen live (BTC publishes every 64 to 65
+/// seconds) with room for the keeper to read and send, and it
+/// is short enough that a price published after it cannot be
+/// a fresh read of the close. See validate_settlement_price
+/// in oracle.rs.
+pub const SETTLE_PIN_SECS: i64 = 90;
 /// Grace period after close: 7 days. After it, anyone may cancel the market.
 pub const GRACE_PERIOD_SECS: i64 = 7 * 24 * 60 * 60;
 /// Oracle confidence limit: 1% of price (100 basis points).
@@ -221,7 +233,8 @@ pub const HOUSE_MIN_ODDS_MILLI: u32 = 1010; // 1.01x
 pub const HOUSE_MAX_ODDS_MILLI: u32 = 50_000; // 50.00x
 pub const HOUSE_OVERROUND_BPS: u64 = 10500; // 1.05x, 5 percent margin
 pub const HOUSE_SIGMA_HOURLY_BPS: u64 = 300; // 3.0 percent per hour, x10000, cash out v2 5 Dec 2026, was 150
-pub const HOUSE_FLOW_WEIGHT_BPS: u64 = 500; // 0.05, x10000, cash out v2 5 Dec 2026, was 1500
+pub const HOUSE_SKEW_WEIGHT_BPS: u64 = 3500; // 0.35, x10000, inventory skew fix 2, 5 Dec 2026: replaces the 0.05 stake flow weight
+pub const HOUSE_SKEW_SCALE_BASE: u64 = 50_000_000; // 50 USDC, inventory skew saturation: liability of 50 USDC reaches half the max shift
 pub const HOUSE_CASHOUT_FEE_BPS: u64 = 500; // 5 percent house cut on cash out
 
 /// HousePool PDA seed.

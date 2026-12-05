@@ -14,7 +14,9 @@
 //! +40     8     conf (u64)
 //! +48     4     exponent (i32)
 //! +52     8     publish_time (i64, unix seconds)
-//! +60     8     prev_publish_time (unused)
+//! +60     8     prev_publish_time (i64, unix seconds, parsed
+//!               but not used by settlement pinning, see
+//!               validate_settlement_price)
 //! +68     8     ema_price (unused)
 //! +76     8     ema_conf (unused)
 //! +84     8     posted_slot
@@ -35,6 +37,14 @@ pub struct OraclePrice {
     pub price_micro_usd: i64,
     /// Unix seconds the price was published.
     pub publish_time: i64,
+    /// Unix seconds the previous price on this feed account was
+    /// published. 0 on the first publish ever for the account.
+    /// Parsed for completeness, not used by settlement pinning:
+    /// it is the previous Pythnet publish, about 1 second
+    /// earlier, not the previous update of this Solana feed
+    /// account, so it cannot prove a price is the first one
+    /// after close. See validate_settlement_price.
+    pub prev_publish_time: i64,
     /// Confidence interval in basis points of the price (100 = 1%).
     pub conf_bps: u64,
 }
@@ -67,6 +77,14 @@ pub fn parse_price_update(data: &[u8], expected_feed_id: &[u8; 32]) -> Result<Or
     let conf = u64::from_le_bytes(data[off + 40..off + 48].try_into().unwrap());
     let exponent = i32::from_le_bytes(data[off + 48..off + 52].try_into().unwrap());
     let publish_time = i64::from_le_bytes(data[off + 52..off + 60].try_into().unwrap());
+    // prev_publish_time sits at offset 60 in the PriceUpdateV2
+    // layout (off + 60 here), 8 bytes, i64, unix seconds. It is
+    // the publish time of the price this update replaced on the
+    // Pythnet side, about 1 second before publish_time on the
+    // live feeds, not the previous update of this Solana feed
+    // account. It is parsed and kept on OraclePrice, but
+    // settlement pinning does not read it, see
+    // validate_settlement_price.
 
     if price <= 0 {
         return Err(PredictionMarketError::OraclePriceNonPositive);
@@ -84,9 +102,11 @@ pub fn parse_price_update(data: &[u8], expected_feed_id: &[u8; 32]) -> Result<Or
         return Err(PredictionMarketError::OracleConfidenceTooHigh);
     }
     let price_micro_usd = to_micro_usd(price, exponent)?;
+    let prev_publish_time = i64::from_le_bytes(data[off + 60..off + 68].try_into().unwrap());
     Ok(OraclePrice {
         price_micro_usd,
         publish_time,
+        prev_publish_time,
         conf_bps,
     })
 }
@@ -153,6 +173,52 @@ pub fn validate_price_update_with_max_age(
     Ok(price)
 }
 
+/// Settlement pinning, time-bound rule, 5 Dec 2026: Resolve
+/// accepts a price whose publish_time is in [close, close + 90],
+/// the SETTLE_PIN_SECS window. The keeper sends the first price
+/// it observes promptly after close, and the first Resolve sent
+/// wins, a later Resolve fails AlreadyResolved in resolve().
+/// That is what pins the settlement to the first price after
+/// close, not a check on the price account.
+///
+/// The old rule, fix 3, 5 Dec 2026, was
+/// `prev_publish_time < close_ts <= publish_time`. It stranded
+/// about 97 percent of markets: prev_publish_time on these Pyth
+/// push feeds is a Pythnet field, the previous Pythnet publish
+/// about 1 second earlier, not the previous update of the
+/// Solana feed account, which publishes every 40 seconds (SOL)
+/// to 65 seconds (BTC). The old check therefore passed only
+/// when a price published in the exact same second as the
+/// close, about 1 in 40 closes for SOL and 1 in 65 for BTC.
+/// Live proof, 5 Dec 2026: SOL publish 1796501420 with prev
+/// 1796501419, BTC publish 1796501586 with prev 1796501585,
+/// ETH publish 1796487632 with prev 1796487631, every prev gap
+/// exactly 1 second. The prev check is removed, not kept as a
+/// best-effort check, because a field that is always 1 second
+/// before publish_time can never tell a first price from a
+/// later one, and a check that cannot reject would only
+/// confuse the next reader. The 90 second bound is the pin:
+/// a price published more than 90 seconds after close is too
+/// late to be the first price the keeper would have sent, so
+/// it fails with SettlementWindowPassed.
+///
+/// This check lives here and in resolve(), NOT in
+/// validate_price_update: PlaceBet and CashOut price on any
+/// fresh price, only Resolve pins to the first price after
+/// close.
+pub fn validate_settlement_price(
+    price: &OraclePrice,
+    close_ts: i64,
+) -> Result<(), PredictionMarketError> {
+    if price.publish_time < close_ts {
+        return Err(PredictionMarketError::OraclePriceTooOld);
+    }
+    if price.publish_time > close_ts + crate::state::SETTLE_PIN_SECS {
+        return Err(PredictionMarketError::SettlementWindowPassed);
+    }
+    Ok(())
+}
+
 /// Standard normal CDF, Abramowitz and Stegun 7.1.26, same formula as
 /// frontend/src/lib/houseOdds.ts, so the program and the frontend agree
 /// on odds to within 0.02.
@@ -172,7 +238,8 @@ pub fn norm_cdf(z: f64) -> f64 {
 /// House odds for one side, in milli odds (odds x 1000, 2810 = 2.81x).
 /// Same formula as HOUSE_ODDS_DESIGN.md section 2 and houseOdds.ts:
 /// lognormal base probability from price distance and time left,
-/// money flow adjustment, 5 percent overround, clamped 1.01 to 50.00.
+/// inventory skew from the capped payouts owed on each side,
+/// 5 percent overround, clamped 1.01 to 50.00.
 /// Sigma comes from the market feed id: SOL 0.030 per hour, ETH
 /// 0.010 per hour, BTC 0.008 per hour, so the same relative price
 /// move prices differently per asset, as it should. The caller passes
@@ -185,8 +252,8 @@ pub fn house_odds_milli(
     price_micro_usd: i64,
     threshold_micro_usd: u64,
     time_left_secs: i64,
-    total_yes: u64,
-    total_no: u64,
+    yes_liability: u64,
+    no_liability: u64,
     side: u8,
     feed_id: &[u8; 32],
 ) -> Result<u32, PredictionMarketError> {
@@ -194,11 +261,48 @@ pub fn house_odds_milli(
         price_micro_usd,
         threshold_micro_usd,
         time_left_secs,
-        total_yes,
-        total_no,
+        yes_liability,
+        no_liability,
         side,
         sigma_hourly_bps_for_feed(feed_id),
     )
+}
+
+/// Inventory skew shift, in probability points, from the capped
+/// payouts owed on each side of one market.
+///
+/// ```text
+/// total = yes_liability + no_liability
+/// net_share = (yes_liability - no_liability) / total, in [-1, 1]
+/// scale = total / (total + 50 USDC), 0 when total is 0, near 1 when total is large
+/// shift = 0.35 * net_share * scale, in [-0.35, 0.35]
+/// p_yes = clamp(p_yes + shift, 0.01, 0.99)
+/// ```
+///
+/// Why liability, not stakes: a 5 USDC bet at 50x owes the house
+/// 100 USDC capped if it wins, a 5 USDC bet at 1.01x owes 5.05.
+/// Stakes count them equal, liability counts the real risk, so
+/// the side the house owes most on shortens. Why the scale: a
+/// 1 USDC liability must not swing the odds, so the shift grows
+/// with the size of the book and only reaches the full 0.35
+/// weight when the book is large. At 50 USDC total liability
+/// the scale is 0.5. The weight 0.35 caps the shift well short
+/// of the 1.01 floor on its own: at p_yes 0.5 a fully one sided
+/// large book prices Yes 1.12x and No 6.35x, never 1.01x from
+/// skew alone. Per market only, never across durations: each
+/// market passes its own yes and no liability, see
+/// HOUSE_ODDS_DESIGN.md section 2.3. The aggregate exposure
+/// cap across the 12 markets is a separate fix, not this one.
+pub fn liability_skew_shift(yes_liability: u64, no_liability: u64) -> f64 {
+    let total = (yes_liability as u128).saturating_add(no_liability as u128);
+    if total == 0 {
+        return 0.0;
+    }
+    let total_f = total as f64;
+    let net_share = (yes_liability as f64 - no_liability as f64) / total_f;
+    let scale = total_f
+        / (total_f + crate::state::HOUSE_SKEW_SCALE_BASE as f64);
+    (crate::state::HOUSE_SKEW_WEIGHT_BPS as f64 / 10000.0) * net_share * scale
 }
 
 /// House odds with an explicit sigma, in basis points x10000.
@@ -214,8 +318,8 @@ pub fn house_odds_milli_with_sigma(
     price_micro_usd: i64,
     threshold_micro_usd: u64,
     time_left_secs: i64,
-    total_yes: u64,
-    total_no: u64,
+    yes_liability: u64,
+    no_liability: u64,
     side: u8,
     sigma_hourly_bps: u64,
 ) -> Result<u32, PredictionMarketError> {
@@ -223,28 +327,21 @@ pub fn house_odds_milli_with_sigma(
         return Err(PredictionMarketError::OraclePriceNonPositive);
     }
     let tau = (time_left_secs.max(30) as f64).max(30.0);
-    // Cash out v2, 5 Dec 2026: SOL sigma 0.030, flow weight 0.05.
-    // The old 0.015 sigma made odds jump on a 0.5 percent price
-    // move, so cash out swung by half a stake on noise. Doubling
-    // sigma halves that sensitivity. The old 0.15 flow weight let
-    // one bettor move the odds a lot in a thin market, so it is
-    // cut to 0.05. See HOUSE_ODDS_DESIGN.md section 2.
-    // ETH sigma 0.010, step 6, 5 Dec 2026: ETH moves less per
-    // hour than SOL, so its range is narrower.
-    // BTC sigma 0.008, step 6, 5 Dec 2026: BTC moves less per
-    // hour than ETH, so its range is the narrowest of the three.
-    // Realised vol, Realised vol fix 1, 5 Dec 2026: sigma_hourly_bps
-    // is the stored realised vol here, not the feed fallback.
+    // Inventory skew, fix 2, 5 Dec 2026: odds are priced from
+    // liability, not from stakes. The old stake flow term,
+    // 0.05 * (totalYes - totalNo) / pot, capped the shift at
+    // 0.05 no matter how much money piled on, so 12 bettors
+    // all buying Yes still got 1.90x each. Liability is the
+    // capped payout owed on each side, already stored on the
+    // market at reserved[9..17] and reserved[17..25] and
+    // maintained by every bet, cash out and multi leg, so no
+    // new market field and no size change was needed. See
+    // liability_skew_shift above for the formula.
     let sigma_hourly = sigma_hourly_bps as f64 / 10000.0;
     let sigma = sigma_hourly * (tau / 3600.0).sqrt();
     let z = ((price_micro_usd as f64) / (threshold_micro_usd as f64)).ln() / sigma;
     let mut p_yes = norm_cdf(z);
-    let pot = total_yes.saturating_add(total_no);
-    if pot > 0 {
-        let imbalance =
-            (total_yes as f64 - total_no as f64) / (pot as f64);
-        p_yes = (p_yes + 0.05 * imbalance).clamp(0.01, 0.99);
-    }
+    p_yes = (p_yes + liability_skew_shift(yes_liability, no_liability)).clamp(0.01, 0.99);
     let p = if side == crate::state::SIDE_YES {
         p_yes
     } else {
@@ -456,11 +553,12 @@ mod tests {
     use super::*;
 
     /// Build a synthetic Full PriceUpdateV2 account for SOL/USD.
+    /// prev_publish_time defaults to 0, the first publish ever.
     fn make_update(price: i64, conf: u64, exponent: i32, publish_time: i64) -> Vec<u8> {
-        make_update_for_feed(price, conf, exponent, publish_time, &crate::state::sol_usd_feed_id())
+        make_update_with_prev(price, conf, exponent, publish_time, 0, &crate::state::sol_usd_feed_id())
     }
 
-    fn make_update_for_feed(price: i64, conf: u64, exponent: i32, publish_time: i64, feed_id: &[u8; 32]) -> Vec<u8> {
+    fn make_update_with_prev(price: i64, conf: u64, exponent: i32, publish_time: i64, prev_publish_time: i64, feed_id: &[u8; 32]) -> Vec<u8> {
         let mut data = vec![0u8; PRICE_UPDATE_V2_LEN_FULL];
         data[0..8].copy_from_slice(&PRICE_UPDATE_V2_DISCRIMINATOR);
         data[40] = 1; // Full
@@ -470,7 +568,12 @@ mod tests {
         data[off + 40..off + 48].copy_from_slice(&conf.to_le_bytes());
         data[off + 48..off + 52].copy_from_slice(&exponent.to_le_bytes());
         data[off + 52..off + 60].copy_from_slice(&publish_time.to_le_bytes());
+        data[off + 60..off + 68].copy_from_slice(&prev_publish_time.to_le_bytes());
         data
+    }
+
+    fn make_update_for_feed(price: i64, conf: u64, exponent: i32, publish_time: i64, feed_id: &[u8; 32]) -> Vec<u8> {
+        make_update_with_prev(price, conf, exponent, publish_time, 0, feed_id)
     }
 
     #[test]
@@ -543,11 +646,111 @@ mod tests {
     }
 
     #[test]
+    fn settlement_price_is_pinned_to_first_price_after_close() {
+        // Settlement pinning, time-bound rule, 5 Dec 2026.
+        // Threshold $55.13, close Sat 5 Dec 2026 06:30:00 UTC
+        // (unix 1796452200). A price settles only when its
+        // publish_time is in [close, close + 90]. The first
+        // price after close is 06:30:20 at $55.20, so Yes wins
+        // and the price is accepted. The keeper sends that
+        // first price promptly, and the first Resolve sent
+        // wins, a later Resolve fails AlreadyResolved, so the
+        // pin is the 90 second bound plus first-Resolve-wins,
+        // not a check on prev_publish_time.
+        let close_ts = 1_796_452_200i64;
+        let first = OraclePrice {
+            price_micro_usd: 55_200_000,
+            publish_time: close_ts + 20,
+            prev_publish_time: close_ts - 25,
+            conf_bps: 10,
+        };
+        assert!(validate_settlement_price(&first, close_ts).is_ok());
+        assert!(first.price_micro_usd > 55_130_000, "first price $55.20 beats the $55.13 threshold, Yes wins");
+        // A second price at 06:31:30, $54.90, would flip the
+        // market to No, but its publish_time is exactly 90
+        // seconds after close, the edge of the window, so it
+        // is accepted if it is the first Resolve sent. In
+        // practice the keeper already sent the 06:30:20 price,
+        // so this Resolve fails AlreadyResolved instead.
+        let second = OraclePrice {
+            price_micro_usd: 54_900_000,
+            publish_time: close_ts + 90,
+            prev_publish_time: close_ts + 20,
+            conf_bps: 10,
+        };
+        assert!(validate_settlement_price(&second, close_ts).is_ok());
+        assert!(second.price_micro_usd < 55_130_000, "second price $54.90 is below the $55.13 threshold, No would win");
+        // One second past the bound: rejected as too late,
+        // even though it is a fresh price after close.
+        let too_late = OraclePrice {
+            price_micro_usd: 55_200_000,
+            publish_time: close_ts + 91,
+            prev_publish_time: close_ts - 25,
+            conf_bps: 10,
+        };
+        assert_eq!(
+            validate_settlement_price(&too_late, close_ts),
+            Err(PredictionMarketError::SettlementWindowPassed)
+        );
+        // The old prev_publish_time rule is gone: a price
+        // whose prev is at or after close is no longer
+        // rejected for that. Live feeds put prev 1 second
+        // before publish_time, so the old check stranded
+        // about 97 percent of markets. This price has prev
+        // 06:30:20, after close, and still settles.
+        let prev_after_close = OraclePrice {
+            price_micro_usd: 55_200_000,
+            publish_time: close_ts + 20,
+            prev_publish_time: close_ts + 19,
+            conf_bps: 10,
+        };
+        assert!(validate_settlement_price(&prev_after_close, close_ts).is_ok());
+        let before_close = OraclePrice {
+            price_micro_usd: 55_200_000,
+            publish_time: close_ts - 10,
+            prev_publish_time: close_ts - 40,
+            conf_bps: 10,
+        };
+        assert_eq!(
+            validate_settlement_price(&before_close, close_ts),
+            Err(PredictionMarketError::OraclePriceTooOld)
+        );
+        // A price published exactly at close is the first
+        // price and is accepted.
+        let at_close = OraclePrice {
+            price_micro_usd: 55_200_000,
+            publish_time: close_ts,
+            prev_publish_time: close_ts - 30,
+            conf_bps: 10,
+        };
+        assert!(validate_settlement_price(&at_close, close_ts).is_ok());
+        // The parser still reads prev_publish_time from the
+        // account bytes at offset 60, it is just not used by
+        // the pin check any more: a synthetic update with prev
+        // 06:29:55 parses to that value, and the old zero
+        // default parses to 0.
+        let data = make_update_with_prev(5_520_000_000, 3_162_249, -8, close_ts + 20, close_ts - 25, &crate::state::sol_usd_feed_id());
+        let parsed = parse_price_update(&data, &crate::state::sol_usd_feed_id()).unwrap();
+        assert_eq!(parsed.prev_publish_time, close_ts - 25);
+        assert_eq!(parsed.publish_time, close_ts + 20);
+        assert_eq!(parsed.price_micro_usd, 55_200_000);
+        let plain = make_update(5_520_000_000, 3_162_249, -8, close_ts + 20);
+        assert_eq!(parse_price_update(&plain, &crate::state::sol_usd_feed_id()).unwrap().prev_publish_time, 0);
+    }
+
+    #[test]
     fn house_odds_match_design_vectors() {
         // Design doc section 7 vectors, cash out v2, 5 Dec 2026:
-        // sigma_hour 0.030, flow weight 0.05, odds within 0.02.
+        // sigma_hour 0.030, inventory skew fix 2, odds within 0.02.
         // Smoothing halves the old sensitivity: the 64.68 case
         // was 50.00x Yes at sigma 0.015, now 13.60x.
+        // Liability args are base units: the 80/20 case carries
+        // Yes liability 160 USDC and No liability 40 USDC, about
+        // 80 USDC of Yes stakes and 20 USDC of No stakes at 2x.
+        // Net share 0.6, total 200, scale 200/250 = 0.8, shift
+        // 0.35 x 0.6 x 0.8 = 0.168, so p_yes 0.418 becomes 0.586,
+        // Yes 1.63x, No 2.30x, where the old 0.05 stake flow
+        // gave 2.13x and 1.73x.
         let yes = |p: i64, t: u64, tau: i64, y: u64, n: u64| {
             house_odds_milli(p, t, tau, y, n, crate::state::SIDE_YES, &crate::state::sol_usd_feed_id()).unwrap() as f64 / 1000.0
         };
@@ -561,8 +764,106 @@ mod tests {
         assert!((yes(67_000_000, 66_000_000, 1800, 0, 0) - 1.25).abs() < 0.02);
         assert!((no(67_000_000, 66_000_000, 1800, 0, 0) - 3.98).abs() < 0.02);
         assert!((yes(66_000_000, 66_000_000, 1800, 0, 0) - 1.90).abs() < 0.02);
-        assert!((yes(65_710_000, 66_000_000, 1800, 80_000_000, 20_000_000) - 2.13).abs() < 0.02);
-        assert!((no(65_710_000, 66_000_000, 1800, 80_000_000, 20_000_000) - 1.73).abs() < 0.02);
+        assert!((yes(65_710_000, 66_000_000, 1800, 160_000_000, 40_000_000) - 1.63).abs() < 0.02);
+        assert!((no(65_710_000, 66_000_000, 1800, 160_000_000, 40_000_000) - 2.30).abs() < 0.02);
+    }
+
+    #[test]
+    fn inventory_skew_shortens_loaded_side() {
+        // Inventory skew, fix 2, 5 Dec 2026: price at threshold,
+        // 30m left, SOL sigma 300 bps, so base p_yes is 0.5 and
+        // base odds are 1.90x both sides. Liability is in base
+        // units, 1 USDC = 1_000_000. A Yes stake of 10 USDC at
+        // about 1.9x owes about 19 USDC, a stake of 50 owes about
+        // 95, a stake of 100 owes about 190. The shift grows with
+        // the book, it does not saturate at 0.05 like the old
+        // stake flow term did.
+        let yes = |y: u64, n: u64| {
+            house_odds_milli(66_000_000, 66_000_000, 1800, y, n, crate::state::SIDE_YES, &crate::state::sol_usd_feed_id()).unwrap() as f64 / 1000.0
+        };
+        let no = |y: u64, n: u64| {
+            house_odds_milli(66_000_000, 66_000_000, 1800, y, n, crate::state::SIDE_NO, &crate::state::sol_usd_feed_id()).unwrap() as f64 / 1000.0
+        };
+        // Empty market: 1.90x both sides.
+        assert!((yes(0, 0) - 1.90).abs() < 0.02);
+        assert!((no(0, 0) - 1.90).abs() < 0.02);
+        // Yes liability 19 (about 10 USDC staked): Yes 1.60x, No 2.36x.
+        assert!((yes(19_000_000, 0) - 1.60).abs() < 0.02);
+        assert!((no(19_000_000, 0) - 2.36).abs() < 0.02);
+        // Yes liability 95 (about 50 USDC staked): Yes 1.31x, No 3.52x.
+        assert!((yes(95_000_000, 0) - 1.31).abs() < 0.02);
+        assert!((no(95_000_000, 0) - 3.52).abs() < 0.02);
+        // Yes liability 190 (about 100 USDC staked): Yes 1.23x, No 4.27x.
+        assert!((yes(190_000_000, 0) - 1.23).abs() < 0.02);
+        assert!((no(190_000_000, 0) - 4.27).abs() < 0.02);
+        // Balanced 95/95: no skew, back to 1.90x both sides.
+        assert!((yes(95_000_000, 95_000_000) - 1.90).abs() < 0.02);
+        assert!((no(95_000_000, 95_000_000) - 1.90).abs() < 0.02);
+        // No heavy, mirror image: Yes 3.52x, No 1.31x.
+        assert!((yes(0, 95_000_000) - 3.52).abs() < 0.02);
+        assert!((no(0, 95_000_000) - 1.31).abs() < 0.02);
+        // Partly balanced 190 Yes / 95 No: Yes 1.59x, No 2.38x.
+        assert!((yes(190_000_000, 95_000_000) - 1.59).abs() < 0.02);
+        assert!((no(190_000_000, 95_000_000) - 2.38).abs() < 0.02);
+    }
+
+    #[test]
+    fn inventory_skew_small_book_barely_moves() {
+        // A 1 USDC stake at 1.90x owes 1.9 USDC. Total liability
+        // 1.9 against the 50 USDC scale gives a shift of only
+        // 0.013, Yes 1.86x, No 1.95x, so a tiny book does not
+        // swing the odds. The old stake flow term moved a first
+        // 1 USDC bet by the same order, this keeps that behaviour.
+        let yes = house_odds_milli(66_000_000, 66_000_000, 1800, 1_900_000, 0, crate::state::SIDE_YES, &crate::state::sol_usd_feed_id()).unwrap() as f64 / 1000.0;
+        let no = house_odds_milli(66_000_000, 66_000_000, 1800, 1_900_000, 0, crate::state::SIDE_NO, &crate::state::sol_usd_feed_id()).unwrap() as f64 / 1000.0;
+        assert!((yes - 1.86).abs() < 0.02, "Yes {}, expected about 1.86", yes);
+        assert!((no - 1.95).abs() < 0.02, "No {}, expected about 1.95", no);
+        // The shift itself is bounded: even a 500 USDC one sided
+        // book shifts p by only 0.318, under the 0.35 weight.
+        let shift = liability_skew_shift(500_000_000, 0);
+        assert!((shift - 0.318).abs() < 0.005, "shift {}, expected about 0.318", shift);
+        assert_eq!(liability_skew_shift(0, 0), 0.0);
+        assert_eq!(liability_skew_shift(95_000_000, 95_000_000), 0.0);
+        assert!((liability_skew_shift(95_000_000, 0) - 0.229).abs() < 0.005);
+        assert!((liability_skew_shift(0, 95_000_000) + 0.229).abs() < 0.005);
+    }
+
+    #[test]
+    fn inventory_skew_longshot_liability_counts() {
+        // A single 5 USDC bet at 50x owes 100 USDC capped, so its
+        // liability is 100, not 5. It moves the odds about as much
+        // as 95 USDC of even money Yes liability: Yes 1.30x, No
+        // 3.57x. Under the old stake term that same bet counted
+        // as 5 USDC of flow and barely moved anything, which is
+        // exactly how a longshot pile on hurt the house.
+        let yes = house_odds_milli(66_000_000, 66_000_000, 1800, 100_000_000, 0, crate::state::SIDE_YES, &crate::state::sol_usd_feed_id()).unwrap() as f64 / 1000.0;
+        let no = house_odds_milli(66_000_000, 66_000_000, 1800, 100_000_000, 0, crate::state::SIDE_NO, &crate::state::sol_usd_feed_id()).unwrap() as f64 / 1000.0;
+        assert!((yes - 1.30).abs() < 0.02, "Yes {}, expected about 1.30", yes);
+        assert!((no - 3.57).abs() < 0.02, "No {}, expected about 3.57", no);
+    }
+
+    #[test]
+    fn inventory_skew_review_example_with_liability() {
+        // 5 Dec 2026, review example: spot 55.89, threshold 55.13,
+        // blended sigma 143 bps. With no liability, tau 1112s gives
+        // Yes 1.01x, No 22.42x, and tau 1800s gives Yes 1.04x,
+        // No 10.84x. Yes liability lengthens No, it cannot shorten
+        // Yes past the 1.01 floor, so the skew shows on the No side.
+        let yes = |tau: i64, liab: u64| {
+            house_odds_milli_with_sigma(55_890_000, 55_130_000, tau, liab, 0, crate::state::SIDE_YES, 143).unwrap() as f64 / 1000.0
+        };
+        let no = |tau: i64, liab: u64| {
+            house_odds_milli_with_sigma(55_890_000, 55_130_000, tau, liab, 0, crate::state::SIDE_NO, 143).unwrap() as f64 / 1000.0
+        };
+        assert!((no(1112, 0) - 22.42).abs() < 0.5, "No at 1112s, no liability");
+        // 10 USDC Yes liability already pushes No to the 50 cap.
+        assert!((no(1112, 10_000_000) - 50.0).abs() < 0.02, "No at 1112s, 10 liability");
+        assert!((yes(1112, 10_000_000) - 1.01).abs() < 0.02);
+        // At a full 30m left, 10 liability takes No from 10.84x to 32.25x.
+        assert!((no(1800, 10_000_000) - 32.25).abs() < 0.5, "No at 1800s, 10 liability");
+        // 50 liability caps No at 50x at 1800s too.
+        assert!((no(1800, 50_000_000) - 50.0).abs() < 0.02, "No at 1800s, 50 liability");
+        assert!((yes(1800, 50_000_000) - 1.01).abs() < 0.02);
     }
 
     #[test]

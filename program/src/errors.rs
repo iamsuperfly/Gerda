@@ -92,6 +92,17 @@ pub enum PredictionMarketError {
     /// clamp range, 50 to 200 basis points per hour, and is
     /// not 0 (unset, fallback). Realised vol fix 1, 5 Dec 2026.
     InvalidSigma = 32,
+    /// Retained for compatibility with older clients, the
+    /// program no longer returns it. Settlement pinning used
+    /// to reject a price whose prev_publish_time was at or
+    /// after close; that rule was removed 5 Dec 2026, because
+    /// prev_publish_time is a Pythnet field about 1 second
+    /// before publish_time, not the previous update of the
+    /// Solana feed account, so the check stranded about 97
+    /// percent of markets. The pin is now the 90 second
+    /// time bound in validate_settlement_price, and a price
+    /// past it fails with SettlementWindowPassed.
+    SettlementPriceNotFirst = 33,
 }
 
 impl From<PredictionMarketError> for ProgramError {

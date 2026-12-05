@@ -276,25 +276,47 @@ export async function confirmTransactionHttps(
   throw new Error('confirmation timed out');
 }
 
-// Wait for a Pyth price published at or after closeTs, polling every
-// 5 seconds for up to 10 minutes. The program only accepts a price
-// published inside [close, close + 600s]. The push feed updates about
-// every 30 seconds, so the price right after close is usually still
-// from before close and Resolve fails with OraclePriceTooOld.
+// Wait for the first Pyth price published at or after closeTs,
+// polling every 5 seconds for up to 10 minutes. Settlement
+// pinning, time-bound rule, 5 Dec 2026: the program accepts a
+// price published within 90 seconds after close, and the first
+// Resolve sent wins, so this waits for the first price it sees
+// at or after close and sends it promptly, it does not wait for
+// a prev_publish_time check. That check is gone: prev is a
+// Pythnet field about 1 second before publish_time, not the
+// previous update of the feed account, so it stranded about 97
+// percent of markets. Returns 'ready' when the feed account
+// currently holds a price published in [close, close + 90],
+// 'missed' when the feed has already moved past that window
+// (the first price after close has already passed, so no later
+// price can settle the market), 'timeout' when no price at or
+// after close appeared in 10 minutes. The push feed updates
+// about every 40 to 65 seconds, so the price right after close
+// is usually still from before close and Resolve fails with
+// OraclePriceTooOld.
 // onWait is called each poll so the UI can show a plain waiting message.
+export type FreshPythPriceStatus = 'ready' | 'missed' | 'timeout';
+
+// Settlement pin window, seconds after close, same as
+// SETTLE_PIN_SECS in program/src/state.rs.
+const SETTLE_PIN_SECS = 90;
+
 export async function waitForFreshPythPrice(
   conn: Connection,
   closeTs: number,
   onWait?: (attempt: number) => void,
   feedAccount: PublicKey = SOL_USD_PUSH_FEED_ACCOUNT,
   feedIdHex: string = SOL_USD_FEED_ID_HEX,
-): Promise<boolean> {
+): Promise<FreshPythPriceStatus> {
   for (let i = 0; i < 120; i++) {
     try {
       const info = await fetchAccountInfoWithRetry(conn, feedAccount, 1);
       if (info?.data) {
-        const parsed = parsePythPublishTime(info.data, feedIdHex);
-        if (parsed !== null && parsed >= closeTs) return true;
+        const parsed = parsePythPriceTimes(info.data, feedIdHex);
+        if (parsed !== null && parsed.publishTime >= closeTs) {
+          if (parsed.publishTime <= closeTs + SETTLE_PIN_SECS) return 'ready';
+          return 'missed';
+        }
       }
     } catch {
       // Keep polling, a failed read is not a fresh price.
@@ -302,19 +324,32 @@ export async function waitForFreshPythPrice(
     if (onWait) onWait(i);
     await new Promise((r) => setTimeout(r, 5000));
   }
-  return false;
+  return 'timeout';
 }
 
-// Publish time of a Pyth PriceUpdateV2 account, in seconds, or null
-// if the account is not a Fully verified update for the given feed.
-export function parsePythPublishTime(data: Uint8Array, feedIdHex: string = SOL_USD_FEED_ID_HEX): number | null {
+// Publish time and previous publish time of a Pyth
+// PriceUpdateV2 account, in seconds, or null if the account is
+// not a Fully verified update for the given feed.
+// publishTime is at offset 52, prevPublishTime at offset 60,
+// same layout as program/src/oracle.rs.
+export function parsePythPriceTimes(data: Uint8Array, feedIdHex: string = SOL_USD_FEED_ID_HEX): { publishTime: number; prevPublishTime: number } | null {
   if (data.length < 134) return null;
   const buf = Buffer.from(data);
   if (buf.subarray(0, 8).toString('hex') !== '22f123639d7ef4cd') return null;
   if (buf[40] !== 1) return null;
   const off = 41;
   if (buf.subarray(off, off + 32).toString('hex') !== feedIdHex) return null;
-  return Number(buf.readBigInt64LE(off + 52));
+  return {
+    publishTime: Number(buf.readBigInt64LE(off + 52)),
+    prevPublishTime: Number(buf.readBigInt64LE(off + 60)),
+  };
+}
+
+// Publish time of a Pyth PriceUpdateV2 account, in seconds, or null
+// if the account is not a Fully verified update for the given feed.
+export function parsePythPublishTime(data: Uint8Array, feedIdHex: string = SOL_USD_FEED_ID_HEX): number | null {
+  const parsed = parsePythPriceTimes(data, feedIdHex);
+  return parsed === null ? null : parsed.publishTime;
 }
 
 export function marketPda(creator: PublicKey, id: bigint): [PublicKey, number] {
