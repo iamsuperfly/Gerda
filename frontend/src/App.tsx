@@ -1777,8 +1777,12 @@ export default function App() {
   // the combined odds, never above the 50 USDC slip limit.
   // Above this stake a win still only pays 100 USDC, so the
   // extra stake is wasted. No program change, app only.
+  // The Max button sets the max rounded to 2 decimals, for
+  // example 3.90 when the true max is 3.8986, so the gate
+  // compares in whole cents, otherwise 3.90 would fail it.
   const slipStakeOk =
-    multiStakeNum >= MULTI_MIN_STAKE_USDC && multiStakeNum <= slipMaxStake;
+    multiStakeNum >= MULTI_MIN_STAKE_USDC &&
+    Math.round(multiStakeNum * 100) <= Math.round(slipMaxStake * 100);
   const canPlaceMulti =
     publicKey !== null &&
     liveSlipLegs.length >= MULTI_MIN_LEGS &&
@@ -2357,7 +2361,12 @@ export default function App() {
             <p>Max bet {HOUSE_MAX_BET_USDC} USDC, {HOUSE_MAX_BET_LAST_MIN_USDC} USDC in the last {HOUSE_LAST_MIN_SECS} seconds before close.</p>
           )}
           <label>Amount (USDC)</label>
-          <input value={betAmount} onChange={(e) => setBetAmount(e.target.value)} />
+          <div className="stake-row">
+            <input value={betAmount} onChange={(e) => setBetAmount(e.target.value)} />
+            {isHouse && (
+              <button className="btn max" type="button" disabled={!!busy} onClick={() => setBetAmount(String(houseMaxBet))}>Max</button>
+            )}
+          </div>
           {overHouseMaxBet && (
             <p>Max bet is {houseMaxBet} USDC right now{timeLeft < HOUSE_LAST_MIN_SECS ? ', last minute before close' : ''}.</p>
           )}
@@ -2407,7 +2416,10 @@ export default function App() {
           <div>
             <p>{displaySlipLegs.length} picks · Total odds {formatOdds(slipCombined)}{slipCapped ? ` · Effective odds ${formatOdds(slipEffective)}` : ''}</p>
             <label>Stake (USDC)</label>
-            <input value={multiStake} onChange={(e) => { setMultiStake(e.target.value); setMultiConfirm(false); }} />
+            <div className="stake-row">
+              <input value={multiStake} onChange={(e) => { setMultiStake(e.target.value); setMultiConfirm(false); }} />
+              <button className="btn max" type="button" disabled={!!busy} onClick={() => { setMultiStake(slipMaxStake.toFixed(2)); setMultiConfirm(false); }}>Max</button>
+            </div>
             <p>Max stake for these picks: {slipMaxStake.toFixed(2)} USDC.</p>
             {!slipStakeOk && (
               <p>Stake is {MULTI_MIN_STAKE_USDC} to {slipMaxStake.toFixed(2)} USDC for these picks.</p>
