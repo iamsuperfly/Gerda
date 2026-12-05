@@ -203,7 +203,7 @@ market accounts as trailing accounts, derived from the market
 creator and the sibling ids, id = base + floor(now / duration), so
 a loaded sibling cannot be omitted. No market size change, no new
 instruction, no keeper or Supabase change. 150 USDC is about 11
-percent of the house pool, 1357.84 USDC at 22:05 WAT 5 Dec 2026,
+percent of the payout pool, 1357.84 USDC at 22:05 WAT 5 Dec 2026,
 so the worst case across all three assets is 450 USDC, a third of
 the pool.
 
@@ -227,7 +227,7 @@ open house markets.
   threshold, time left and the aggregate liability skew for its
   asset, exactly like a single house bet. 1.19 x 1.44 x 2.81 = 4.82x, 5 USDC pays 24.08 USDC.
 - Payout cap: payout = min(stake x combined odds, 100 USDC).
-  The cap is per slip, it is not the pool target: the house pool
+  The cap is per slip, it is not the pool target: the payout pool
   has no target. When the cap binds, the effective odds fall with
   it, and the slip shows this before the bettor confirms.
 - House checks, for the pool only: the capped payout must fit in the
@@ -289,7 +289,7 @@ open house markets.
 | 19 | ArithmeticOverflow | Checked arithmetic overflowed. |
 | 20 | InvalidMint | Token mint is not the devnet USDC mint. |
 | 21 | HouseLiabilityExceeded | Retained for compatibility, no longer returned. The 20 USDC per market net liability cap was removed 4 Dec 2026. |
-| 22 | PoolInsufficient | The house pool cannot cover a payout. |
+| 22 | PoolInsufficient | The payout pool cannot cover a payout. |
 | 23 | InvalidMode | Market mode is not house (1). Every market is house odds. |
 | 24 | MaxBetExceeded | Bet amount is over the max bet for this market and time left. |
 | 25 | InvalidLegCount | A multi bet needs 2 to 6 legs. |

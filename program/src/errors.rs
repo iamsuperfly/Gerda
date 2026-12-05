@@ -59,7 +59,7 @@ pub enum PredictionMarketError {
     /// cap was removed 4 Dec 2026: the only safety is the 100 USDC
     /// payout cap per bet and per slip.
     HouseLiabilityExceeded = 21,
-    /// The house pool cannot cover a payout.
+    /// The payout pool cannot cover a payout.
     PoolInsufficient = 22,
     /// Market mode is not house (1). Every market is house odds.
     InvalidMode = 23,

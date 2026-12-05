@@ -34,13 +34,13 @@ Built for the **Solana Perps and Prediction Markets Hackathon**
 
 ## The 60-second pitch
 
-Creating a prediction market today means finding liquidity, setting odds, and trusting someone to resolve it by hand. For a short market, like will SOL go up in the next 30 minutes, that work costs more than the market is worth, so those markets never exist.
+Creating a prediction market today means finding liquidity, setting odds, and trusting someone to resolve it by hand. For a short market, like will SOL, ETH or BTC go up in the next 30 minutes, that work costs more than the market is worth, so those markets never exist.
 
 Gerda turns it into three steps:
 
 1. **Pick a time**, 30m, 1h, 4h or 1d. The market is already there.
 2. **Bet Yes or No**, devnet USDC only. Odds are fixed at bet time, payout is stake times odds, capped at 100 USDC.
-3. **Claim your winnings**, winners are paid stake times their locked odds from the house pool. The Pyth oracle settles it, nobody resolves by hand.
+3. **Claim your winnings**, Gerda pays winners stake times their locked odds. The Pyth oracle settles it, nobody resolves by hand.
 
 Solana makes this practical: fees are tiny, settlement is fast, and a market works with just two people, because the house takes the other side of every bet instead of trading against an AMM.
 
@@ -52,11 +52,13 @@ Solana makes this practical: fees are tiny, settlement is fast, and a market wor
 | --- | --- | --- |
 | **Pick** | Choose 30m, 1h, 4h or 1d. The market for that time is already live. | No, read only |
 | **Bet** | Bet devnet USDC on Yes or No. One position per bettor per market, one side only. | Yes, `PlaceBet` |
-| **Resolve** | Anyone can settle it, using the first Pyth price published within 90 seconds after close. No human picks the price. | Yes, `Resolve` |
-| **Claim** | Winners get stake times their locked odds from the house pool, capped at 100 USDC. Losers get nothing back. If nobody bet on the winning side, the house keeps every stake. | Yes, `Claim` |
-| **Cancel** | If nobody resolves in time, anyone can cancel after 7 days and every bettor gets a full refund. | Yes, `CancelStale` |
+| **Resolve** | Anyone can settle it, using the first Pyth price published within 90 seconds after close. A price published before close is rejected, a price published from close to close plus 90 seconds settles, a price published after close plus 90 seconds is rejected. No human picks the price. | Yes, `Resolve` |
+| **Claim** | Gerda pays winners stake times their locked odds, capped at 100 USDC. Losers get nothing back. If nobody bet on the winning side, the house keeps every stake. | Yes, `Claim` |
+| **Cancel** | If no price lands in the window, the market stays open until the grace deadline, then anyone can cancel after 7 days and every bettor gets a full refund by claiming. A bettor who does nothing keeps the refund waiting on their position, nothing is paid automatically, they claim it when they come back. | Yes, `CancelStale` |
 
 If the Pyth price is not Fully verified, or its confidence is above 1%, Resolve fails and the market stays open until the grace period ends.
+
+Settlement, the 90 second rule: Resolve accepts only a Pyth price whose publish time is in the window from close to close plus 90 seconds. A price published before close is rejected with OraclePriceTooOld. A price published after close plus 90 seconds is rejected with SettlementWindowPassed. If no price lands in that window, Resolve fails, the market stays open until the grace deadline, then anyone can cancel it after 7 days with CancelStale, and bettors claim a full refund of their stake with Claim. A bettor who does nothing loses nothing, the refund waits on their position until they claim it. Resolve called before close fails with TooEarlyToResolve, and CancelStale called before the grace deadline fails with TooEarlyToResolve.
 
 ---
 
@@ -79,7 +81,7 @@ If the Pyth price is not Fully verified, or its confidence is above 1%, Resolve 
 | **Deploy tx** | `2RkR1D13PpWH3GH51KTqdjX9kchX3kYYW82qQ4oL4zJBrQrXtLwQWWuaqhR2Kp1GYmmKLQUm7RrrNzSFZu5umTL` |
 | **Deploy slot** | 529354611 |
 | **Source** | `program/src/lib.rs` |
-| **Tests** | 34 passed, 0 failed, `cargo test` |
+| **Tests** | 38 passed, 0 failed, `cargo test` |
 
 ---
 
@@ -103,8 +105,7 @@ If the Pyth price is not Fully verified, or its confidence is above 1%, Resolve 
 - Market ids: SOL 30m base 5000000, 1h 6000000, 4h 7000000, 1d 8000000; ETH 15000000, 16000000, 17000000, 18000000; BTC 25000000, 26000000, 27000000, 28000000. Id equals base plus floor(now divided by duration).
 - Close times are aligned to UTC epoch boundaries.
 - Price strictly above the threshold means Yes wins, otherwise No wins.
-- Winners are paid stake times their locked odds, from the house pool, capped at 100 USDC. Losers get nothing back.
-- The first market was: Will SOL close above $70 by Friday? Yes wins only if SOL closes strictly above $70.00.
+- Gerda pays winners stake times their locked odds, capped at 100 USDC. Losers get nothing back.
 
 ---
 
@@ -113,10 +114,12 @@ If the Pyth price is not Fully verified, or its confidence is above 1%, Resolve 
 The price is lognormal around the live Pyth price. p_yes = Phi(ln(price / threshold) / sigma_tau), where sigma_tau = sigma_hourly x sqrt(tau / 3600) and tau is the seconds left, floored at 30 seconds.
 Sigma is keeper computed realised vol, 25 percent 60 minute plus 75 percent 7 day, clamped 0.5 to 2.0 percent per hour, stored on the market at creation. The hardcoded fallback is SOL 3.0 percent, ETH 1.0 percent, BTC 0.8 percent per hour.
 Inventory skew moves the odds from the capped liability owed on each side, weight 0.35, scale 50 USDC. The skew reads the aggregate book for the asset, summed across all four open markets of that asset, so a pile on across durations shortens the odds on every duration of that asset. The side the house owes most on shortens.
-Aggregate exposure cap, fix 3, 5 Dec 2026: total capped payout owed on one side of one asset, summed across all four open markets of that asset, at most 150 USDC. When the cap binds the bet is refused and the page says the house limit is reached, the market stays open for bets on the other side. 150 USDC is about 11 percent of the house pool, 1357.84 USDC at 22:05 WAT 5 Dec 2026, so the worst case across all three assets is 450 USDC, a third of the pool.
+Aggregate exposure cap, fix 3, 5 Dec 2026: total capped payout owed on one side of one asset, summed across all four open markets of that asset, at most 150 USDC. When the cap binds the bet is refused and the page says the house limit is reached, the market stays open for bets on the other side. 150 USDC is about 11 percent of the payout pool, 1357.84 USDC at 22:05 WAT 5 Dec 2026, so the worst case across all three assets is 450 USDC, a third of the pool.
 Overround is 5 percent. Odds are clamped 1.01x to 50.00x and locked on chain at bet time.
 Payout is min(stake x locked odds, 100 USDC). The program recomputes the odds, PlaceBet takes only side and amount, no odds argument, so no caller can set their own odds.
 A single bet and a multi slip both cap the useful stake at 100 divided by the odds, so a stake above the cap is wasted. At 36.96x the max single stake is 2.71 USDC.
+
+The site shows the implied probability next to every odds figure, for example 65% next to 1.46x, from the same odds the program locks, and a public list of the last ten settled markets, with the asset, duration, threshold, close price, winner, and the odds offered.
 
 ---
 
@@ -125,7 +128,7 @@ A single bet and a multi slip both cap the useful stake at 100 divided by the od
 - **Smart contract**, Native Rust, no Anchor, deployed on Solana Devnet
 - **Frontend**, React 19 + Vite + TypeScript
 - **Onchain**, @solana/web3.js, Phantom and Solflare via wallet adapter, devnet only
-- **Oracle**, Pyth SOL/USD, sponsored push feed, Fully verified only
+- **Oracle**, Pyth SOL/USD, ETH/USD, BTC/USD, sponsored push feeds, Fully verified only
 - **Keeper**, Node, runs every 5 minutes, creates the next market in each series
 - **Deploy**, Vercel
 
@@ -167,6 +170,10 @@ Other verified constants, hardcoded in code, not env:
 - Pyth Core receiver: `rec5EKMGg6MxZYaMdyBfgwp4d5rB9T1VQH5pJv5LtFJ`
 - SOL/USD feed id: `ef0d8b6fda2ceba41da15d4095d1da392a0d2f8ed0c6c7bc0f4cfac8c280b56d`
 - SOL/USD push-feed account: `7UVimffxr9ow1uXYxsr4LHAcV58mLzhmwaeKvJ1pjLiE`
+- ETH/USD feed id: `ff61491a931112ddf1bd8147cd1b641375f79f5825126d665480874634fd0ace`
+- ETH/USD push-feed account: `4Ruku1Seg5iaUQT9pQmbfR9RB1r4iYWmiZhrh9A2idwo`, shard 1
+- BTC/USD feed id: `e62df6c8b4a85fe1a67db44dc12de5db330f7ac66b72dc658afedf0f4a415b43`
+- BTC/USD push-feed account: `4cSM2e6rvbGQUFiJbqytoVMi5GgghSMr8LwVrT9VPSPo`, shard 0
 
 ---
 
@@ -216,7 +223,7 @@ The program is deployed upgradeable by default, the wallet you deploy from stays
 | --- | --- |
 | Prediction market on Solana | Gerda, native Rust program, devnet |
 | Real product people would use | Pick a time, bet, claim, markets keep recurring |
-| Working end to end demo | Program deployed, 4 markets live on devnet, frontend builds |
+| Working end to end demo | Program deployed, 12 markets live on devnet, frontend builds |
 | Reason it belongs on Solana | Tiny fees, fast settlement, no liquidity needed |
 | Built during the hackathon | Built 4 Dec 2026, inside the 1 to 8 Dec window |
 | Public repo | https://github.com/iamsuperfly/Gerda |

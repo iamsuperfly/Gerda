@@ -250,7 +250,7 @@ pub const HOUSE_CASHOUT_FEE_BPS: u64 = 500; // 5 percent house cut on cash out
 /// USDC. SOL 30m, 1h, 4h and 1d are one directional bet, same
 /// for ETH and BTC, so a pile on across durations must be
 /// capped as one book, not four separate ones. 150 USDC is
-/// about 11 percent of the house pool, 1357.84 USDC at 22:05
+/// about 11 percent of the payout pool, 1357.84 USDC at 22:05
 /// WAT 5 Dec 2026, so the worst case, all three assets paying
 /// the cap on the winning side at once, is 450 USDC, a third
 /// of the pool, and the pool keeps about 908 USDC after it.
@@ -324,7 +324,7 @@ pub const HOUSE_SEED: &[u8] = b"house";
 /// Multi bet (accumulator) limits, decided 4 Dec 2026.
 /// One slip, one stake, combined odds multiply, max payout
 /// 100 USDC per slip. The 100 USDC cap is per slip, it is not
-/// the pool target: the house pool has no target, keep claiming
+/// the pool target: the payout pool has no target, keep claiming
 /// devnet USDC from the Circle faucet and sending it to the
 /// pool until Superfly says stop.
 pub const MULTI_SEED: &[u8] = b"multi";

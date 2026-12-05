@@ -341,7 +341,7 @@ exposure. The cap is a fixed USDC number, not a fraction of
 the pool balance, so the program and the frontend agree on
 it exactly with no pool read race.
 
-Why 150: the house pool is 1357.84 USDC at 22:05 WAT
+Why 150: the payout pool is 1357.84 USDC at 22:05 WAT
 5 Dec 2026, so 150 is about 11 percent of the pool per
 asset per direction, and the worst case, all three assets
 paying the cap on the winning side at once, is 450 USDC,
@@ -417,7 +417,7 @@ No 2.74x at the threshold. Frontend tsc clean, vite build
 clean, bundle index-zj_Z5aDs.js 800.28 kB. API tsc clean.
 Keeper node check clean.
 
-## 3. The house pool, and the SOL problem
+## 3. The payout pool, and the SOL problem
 
 ### 3.1 The flag, read this first
 
@@ -508,7 +508,7 @@ between a fun demo and a drained pool.
 
 | Limit | Proposed value | Why |
 |---|---|---|
-| House pool, initial | 100 USDC | 5 faucet claims of 20 USDC |
+| Payout pool, initial | 100 USDC | 5 faucet claims of 20 USDC |
 | Max bet, per bet | 5 USDC | Revised 4 Dec 2026, devnet, pool is small, down from 10 USDC at Superfly's say so. A 5 USDC bet at 50.00x pays 250 USDC gross, so the liability cap below is what actually binds |
 | Max liability, per market, worst case net loss | 20 USDC | One bad market costs at most 20 percent of the pool. Unchanged, even though max bet doubled, because the cap is on net loss, not on stake |
 | Max total stakes, per market | 100 USDC | Raised from 50, to match the 100 USDC pool. Stops a market growing past the liability cap |
@@ -1152,7 +1152,7 @@ it bigger, not smaller, which is why this is design only for now.
 
 ### 6.2 Still to do, when the program lands
 
-- Show the house pool balance live, from the chain.
+- Show the payout pool balance live, from the chain.
 - Show the liability remaining per market, so a bettor knows when
   a side is closed to new bets.
 - Bet button shows the locked odds for that bet, and the
@@ -1256,7 +1256,7 @@ bettors will see one odd and be charged another.
 
 ## 10. Open questions
 
-- Should the house pool be per market or one pool for all markets?
+- Should the payout pool be per market or one pool for all markets?
   This design uses one pool for all markets, simpler, and the
   4 x 20 USDC worst case maths in section 4 depends on it.
 - Should odds be shown as decimal, 2.81x, or as implied probability,

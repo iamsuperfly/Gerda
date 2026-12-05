@@ -85,7 +85,7 @@ pub enum PredictionMarketInstruction {
     Claim,
     /// Cash out early, house mode only. Sell your position back to the
     /// house before close, at the current odds, minus a 5 percent cut.
-    /// Accounts: bettor, market, position, house pool, bettor token
+    /// Accounts: bettor, market, position, payout pool, bettor token
     /// account, token program, Pyth price update account, then the
     /// three sibling market accounts for the aggregate book, fix 3,
     /// 5 Dec 2026, same order as PlaceBet. The current odds read
@@ -568,6 +568,21 @@ fn create_market(
     Ok(())
 }
 
+/// A claimed position takes no more bets. Claimed-position fix,
+/// 5 Dec 2026: PlaceBet calls this on an existing position, CashOut
+/// and Claim already refuse a claimed position with the same error,
+/// and PlaceMultiBet needs no equivalent check because it only ever
+/// creates a fresh multi account (an existing one fails with
+/// Unauthorized), while CashOutMulti and ClaimMulti refuse a settled
+/// slip with MultiAlreadySettled, code 28. Reuse AlreadyClaimed,
+/// code 5, so clients match on one error for a spent position.
+fn reject_claimed_position(position: &Position) -> Result<(), PredictionMarketError> {
+    if position.is_claimed() {
+        return Err(PredictionMarketError::AlreadyClaimed);
+    }
+    Ok(())
+}
+
 fn place_bet(
     program_id: &Pubkey,
     accounts: &[AccountInfo],
@@ -725,6 +740,14 @@ fn place_bet(
         if p.bettor != *bettor.key || p.market != *market_account.key {
             return Err(PredictionMarketError::Unauthorized.into());
         }
+        // Claimed-position fix, 5 Dec 2026: a position that was
+        // already claimed, by a cash out or a claim, takes no more
+        // bets. Without this a new stake lands in a position that
+        // CashOut and Claim both refuse as AlreadyClaimed, so the
+        // stake sits in the pool with no way out. Reuse
+        // AlreadyClaimed, code 5. Checked here, before any funds
+        // move, so a refused bet costs nothing but the fee.
+        reject_claimed_position(&p)?;
         p
     };
 
@@ -2000,6 +2023,29 @@ mod encoding_tests {
         assert_eq!(&b[9..13], &32u32.to_le_bytes());
         assert_eq!(b[61], 1);
         assert_eq!(&b[62..66], &242u32.to_le_bytes());
+    }
+
+    #[test]
+    fn second_bet_on_claimed_position_fails_first_bet_on_open_position_succeeds() {
+        // Claimed-position fix, 5 Dec 2026: a second bet on a
+        // position that was already claimed must fail with
+        // AlreadyClaimed, code 5, while a first bet on an open
+        // position passes the guard. Live proof of the quirk: a
+        // 2 USDC bet placed on an already claimed SOL 1d position
+        // landed in the pool and could not be cashed out or
+        // claimed afterwards.
+        let market = Pubkey::new_unique();
+        let bettor = Pubkey::new_unique();
+        let open = Position::new(market, bettor, SIDE_YES);
+        assert!(!open.is_claimed());
+        assert!(reject_claimed_position(&open).is_ok());
+        let mut claimed = Position::new(market, bettor, SIDE_YES);
+        claimed.claimed = 1;
+        assert!(claimed.is_claimed());
+        assert_eq!(
+            reject_claimed_position(&claimed),
+            Err(PredictionMarketError::AlreadyClaimed)
+        );
     }
 
     #[test]

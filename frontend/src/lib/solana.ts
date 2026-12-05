@@ -801,7 +801,7 @@ export async function cashOutIx(
   });
 }
 
-// Fund the house pool once, creating the pool token account owned by
+// Fund the payout pool once, creating the pool token account owned by
 // the house PDA. No args, discriminant 6.
 export function fundPoolIx(funder: PublicKey): TransactionInstruction {
   const [pool] = housePoolPda();

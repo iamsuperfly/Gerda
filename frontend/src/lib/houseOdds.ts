@@ -65,7 +65,7 @@ export const HOUSE_SKEW_SCALE_USDC = 50;
 // Aggregate exposure cap, fix 3, 5 Dec 2026: total capped
 // payout owed on one side of one asset, summed across all
 // four open markets of that asset, at most 150 USDC. 150 is
-// about 11 percent of the house pool, 1357.84 USDC at 22:05
+// about 11 percent of the payout pool, 1357.84 USDC at 22:05
 // WAT 5 Dec 2026, so the worst case, all three assets paying
 // the cap on the winning side at once, is 450 USDC, a third
 // of the pool. The recorded pile on, 12 bettors on one market,
@@ -259,6 +259,22 @@ export function houseOdds(input: HouseOddsInput): HouseOdds {
 
 export function formatOdds(odds: number): string {
   return `${odds.toFixed(2)}x`;
+}
+
+/** Implied probability of an odds figure, as a whole percent
+ * string, for example 65% next to 1.46x. The odds already carry
+ * the 5 percent overround, so the probability is 1 / (odds x 1.05),
+ * clamped to the same 1 to 99 percent range the odds use. For the
+ * live preview the exact houseOdds yesProb and noProb are shown
+ * instead, this inverse is only for a locked odds figure, where
+ * the probability that produced it is no longer on screen. */
+export function impliedProbForOdds(odds: number): number {
+  if (!odds || odds <= 0) return 0;
+  return Math.min(0.99, Math.max(0.01, 1 / (odds * HOUSE_OVERROUND)));
+}
+
+export function formatImpliedPct(prob: number): string {
+  return `${Math.round(prob * 100)}%`;
 }
 
 // Final payout for a single house bet: stake x odds, capped at
