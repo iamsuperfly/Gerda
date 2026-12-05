@@ -37,6 +37,15 @@
 //            The result comes from the chain, never from the
 //            caller. A slip is only claimable when every leg has
 //            won, and only the program pays, this only records it.
+//   refresh-keeper: { action, wallet, message, signature,
+//            market_address }. Keeper only, see below. After the
+//            keeper resolves a market, it refreshes every open
+//            multi slip with a leg on that market, so a slip
+//            settles in Supabase within one keeper pass, even
+//            if the owner never opens /profile. Without this,
+//            a slip stayed open in Supabase forever after its
+//            legs settled, until the owner loaded /profile.
+const KEEPER_WALLET = '92cd93P9rMioGAr9ztxq2NUxai1pD1VdyHfrwXrewBNP';
 //   cashout: { action, wallet, token, bet, cashout_usdc,
 //            tx_signature?, position_address } or the same with
 //            a signature. Records a cash out: the multi account
@@ -769,6 +778,48 @@ async function refreshMulti(wallet: string, multiAddress: string): Promise<any> 
   return { multi_address: multiAddress, status };
 }
 
+// Keeper only multi refresh, for one settled market.
+// The keeper wallet signs the same short message a wallet
+// signs, and the handler checks the signed wallet is exactly
+// KEEPER_WALLET before this runs, so no normal user can call
+// it, and the owner check in refreshMulti is not weakened for
+// normal users: it still runs, per slip, inside refreshMulti.
+// Only open slips with a leg on this market are touched, and
+// only if the market is settled on chain (status 1 resolved
+// or 2 cancelled). A slip that is claimed, cashed out or
+// refunded is never touched, and a slip with no leg on this
+// market is never touched. The result comes from the chain,
+// never from the caller, through refreshMulti, which also
+// fills in missing leg rows and syncs the owner's totals.
+// Best effort per slip: one slip failing never blocks the
+// others, and the caller logs it and moves on.
+async function refreshMultisForMarket(marketAddress: string): Promise<any> {
+  if (typeof marketAddress !== 'string' || !marketAddress) throw new Error('Missing market');
+  const marketInfo = await helius('getAccountInfo', [marketAddress, { encoding: 'base64' }]);
+  if (!marketInfo?.value?.data?.[0]) throw new Error('Leg market not found on chain');
+  const market = decodeMarket(marketInfo.value.data[0]);
+  if (market.status !== 1 && market.status !== 2) throw new Error('Leg market is not settled');
+  const legRows = await sb(
+    `multi_legs?market_address=eq.${encodeURIComponent(marketAddress)}&select=multi_bet_id&limit=${PAGE_SIZE}`,
+    'GET',
+  );
+  const ids = [...new Set((Array.isArray(legRows) ? legRows : []).map((r: any) => r.multi_bet_id).filter(Boolean))];
+  const refreshed: any[] = [];
+  const failed: any[] = [];
+  for (const id of ids) {
+    const rows = await sb(`multi_bets?id=eq.${encodeURIComponent(id)}&limit=1`, 'GET');
+    const saved = Array.isArray(rows) ? rows[0] : null;
+    if (!saved || saved.status !== 'open') continue;
+    try {
+      const done = await refreshMulti(saved.wallet_address, saved.multi_address);
+      refreshed.push(done);
+    } catch (e) {
+      failed.push({ multi_address: saved.multi_address, error: e instanceof Error ? e.message : 'Refresh failed' });
+    }
+  }
+  return { market_address: marketAddress, market_status: market.status, refreshed, failed };
+}
+
 // Record a cash out. A cash out is a multi bet sold back to the
 // house before any leg closes. The program marks the slip cashed
 // out and pays the cash out value from the pool. The saved row
@@ -901,12 +952,24 @@ export default async function handler(req: any, res: any): Promise<void> {
     return;
   }
   const { action } = body as Record<string, unknown>;
-  if (typeof action !== 'string' || !['list', 'record', 'refresh', 'cashout'].includes(action)) {
+  if (typeof action !== 'string' || !['list', 'record', 'refresh', 'refresh-keeper', 'cashout'].includes(action)) {
     json(res, 400, { error: 'Unknown action' });
     return;
   }
   try {
     const { wallet: authedWallet } = await authenticate(body as Record<string, unknown>);
+    if (action === 'refresh-keeper') {
+      // Keeper only. The signature was already verified by
+      // authenticate, for this wallet, in the last 10 minutes.
+      // The keeper never signs in through /api/auth, so it has
+      // no session token; a token for this wallet cannot exist.
+      // Any other wallet, even with a valid signature for its
+      // own wallet, is refused here.
+      if (authedWallet !== KEEPER_WALLET) throw new Error('Only the keeper can refresh multis');
+      const done = await refreshMultisForMarket((body as Record<string, unknown>).market_address as string);
+      json(res, 200, done);
+      return;
+    }
     if (action === 'list') {
       const multis = await listMultis(authedWallet);
       json(res, 200, { multis });

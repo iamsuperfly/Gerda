@@ -262,6 +262,37 @@ async function refreshSupabaseBets(keeper, marketAddress) {
   }
 }
 
+async function refreshSupabaseMultis(keeper, marketAddress) {
+  // Local keeper mirror of the Vercel keeper multi refresh.
+  // After the keeper settles a market, refresh every open
+  // multi slip with a leg on that market, so a slip settles
+  // in Supabase within one keeper pass, even if the owner
+  // never opens /profile. Same signed message as the bets
+  // refresh, checked server side in /api/multi, which only
+  // accepts the keeper wallet for this action. Best effort:
+  // a failed refresh is logged, it never fails the pass.
+  try {
+    const timeSecs = Math.floor(Date.now() / 1000);
+    const message = `Gerda sign in\nWallet: ${keeper.publicKey.toBase58()}\nTime: ${timeSecs}`;
+    const signature = ed25519.sign(new TextEncoder().encode(message), keeper.secretKey.slice(0, 32));
+    const res = await fetch(`${SITE_URL}/api/multi`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        action: 'refresh-keeper',
+        wallet: keeper.publicKey.toBase58(),
+        message,
+        signature: Buffer.from(signature).toString('base64'),
+        market_address: marketAddress.toBase58(),
+      }),
+    });
+    const data = await res.json().catch(() => null);
+    log({ action: 'supabase multi refresh', market: marketAddress.toBase58(), status: res.status, result: data });
+  } catch (e) {
+    log({ action: 'supabase multi refresh failed', market: marketAddress.toBase58(), error: String(e && e.message ? e.message : e) });
+  }
+}
+
 async function main() {
   const dryRun = process.argv.includes('--dry-run');
   const now = Math.floor(Date.now() / 1000);
@@ -338,6 +369,7 @@ async function main() {
       const sig = await sendAndConfirmHttps(connection, tx, [keeper], 'Resolve');
       log({ series: series.label, id: prevId, action: 'resolved', signature: sig });
       await refreshSupabaseBets(keeper, prevMarket);
+      await refreshSupabaseMultis(keeper, prevMarket);
     } catch (e) {
       log({ series: series.label, id: prevId, action: 'resolve failed', error: String(e && e.message ? e.message : e) });
     }

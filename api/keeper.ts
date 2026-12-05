@@ -309,6 +309,37 @@ export default async function handler(req: any, res: any): Promise<void> {
     }
   }
 
+  async function refreshSupabaseMultis(keeper: Keypair, marketAddress: PublicKey): Promise<void> {
+    // After the keeper settles a market, refresh every open
+    // multi slip with a leg on that market, so a slip settles
+    // in Supabase within one keeper pass, even if the owner
+    // never opens /profile. Same signed message as the bets
+    // refresh, same 10 minute expiry, checked server side in
+    // /api/multi, which only accepts the keeper wallet for
+    // this action. Best effort, same as refreshSupabaseBets:
+    // a failed refresh is logged, it never fails the pass.
+    try {
+      const timeSecs = Math.floor(Date.now() / 1000);
+      const message = `Gerda sign in\nWallet: ${keeper.publicKey.toBase58()}\nTime: ${timeSecs}`;
+      const signature = ed25519.sign(new TextEncoder().encode(message), keeper.secretKey.slice(0, 32));
+      const r = await fetch(`${SITE_URL}/api/multi`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          action: 'refresh-keeper',
+          wallet: keeper.publicKey.toBase58(),
+          message,
+          signature: Buffer.from(signature).toString('base64'),
+          market_address: marketAddress.toBase58(),
+        }),
+      });
+      const data = await r.json().catch(() => null);
+      log({ action: 'supabase multi refresh', market: marketAddress.toBase58(), status: r.status, result: data });
+    } catch (e: any) {
+      log({ action: 'supabase multi refresh failed', market: marketAddress.toBase58(), error: String(e && e.message ? e.message : e) });
+    }
+  }
+
   try {
     const now = Math.floor(Date.now() / 1000);
     const connection = new Connection(RPC_URL, 'confirmed');
@@ -394,6 +425,15 @@ export default async function handler(req: any, res: any): Promise<void> {
         log({ series: series.label, id: prevId, action: 'resolved', signature: sig });
         resolved.push({ series: series.label, id: prevId, signature: sig });
         await refreshSupabaseBets(keeper, prevMarket);
+        // Multi slips with a leg on this market settle in
+        // Supabase now, not only when the owner opens /profile.
+        // Best effort, and skipped if the pass budget is low,
+        // the next pass retries it, same as the bets refresh.
+        if (timeLeft() >= 8000) {
+          await refreshSupabaseMultis(keeper, prevMarket);
+        } else {
+          skipped.push({ series: series.label, id: prevId, action: 'multi refresh skipped, pass budget low, next pass retries' });
+        }
       } catch (e: any) {
         if (String(e.message).includes('not confirmed in time')) {
           resolved.push({ series: series.label, id: prevId, pending: true });
