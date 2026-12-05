@@ -34,6 +34,7 @@ import {
 } from './lib/solana';
 import {
   KEEPER_CREATOR,
+  KEEPER_CREATORS,
   SERIES,
   closeTsFor,
   marketIdFor,
@@ -141,9 +142,24 @@ type FoundBet = {
   positionAddress: ReturnType<typeof positionPda>[0];
 };
 
+// How far back the once per session full repair scan looks, in
+// markets per series. 50 covers about 25 hours of 30m markets,
+// about 2 days of 1h, about 8 days of 4h and 50 days of 1d. The
+// old last 10 only covered 5 hours of 30m markets, so a 5 USDC
+// bet on 30m market 1997989, 27 epochs back, was never repaired.
+// The per load diff below still uses 10, only the full scan uses
+// 50, so the cost lands once per page session, not every load.
 // Scan the last few markets in one series from the chain and
 // return the bets this wallet placed there. Market and position
 // reads run six at a time, so a full scan does not take a minute.
+// Both keeper creators are checked: markets created before the
+// 5 Dec 2026 key rotation live under OLD_KEEPER_CREATOR, markets
+// after it under KEEPER_CREATOR, and the two are different
+// accounts for the same market id, so checking only the new
+// creator misses every pre rotation bet, including the user 20
+// USDC win on 1h market 2498998 and the bettor 5 USDC win on 30m
+// market 1997989. A wallet can hold a bet in both parallel
+// markets for one id, so both are kept, never deduped by id.
 async function scanSeriesBets(
   conn: ReturnType<typeof makeConnection>,
   wallet: import('@solana/web3.js').PublicKey,
@@ -152,17 +168,19 @@ async function scanSeriesBets(
 ): Promise<FoundBet[]> {
   const nowSecs = Math.floor(Date.now() / 1000);
   const epoch = Math.floor(nowSecs / def.seconds);
-  const ids: bigint[] = [];
-  for (let offset = 1; offset <= count; offset += 1) {
-    ids.push(BigInt(def.baseId + epoch - offset));
+  const ids: { id: bigint; creator: import('@solana/web3.js').PublicKey }[] = [];
+  for (const creator of KEEPER_CREATORS) {
+    for (let offset = 1; offset <= count; offset += 1) {
+      ids.push({ id: BigInt(def.baseId + epoch - offset), creator });
+    }
   }
   const found: FoundBet[] = [];
   for (let start = 0; start < ids.length; start += 6) {
     const batch = await Promise.all(
-      ids.slice(start, start + 6).map(async (id) => {
+      ids.slice(start, start + 6).map(async ({ id, creator }) => {
         let addr;
         try {
-          [addr] = marketPda(KEEPER_CREATOR, id);
+          [addr] = marketPda(creator, id);
         } catch {
           return null;
         }
@@ -257,7 +275,9 @@ export default function App() {
   // Each entry keeps its saved row plus the live market and
   // position from the chain, so Settle and Claim still work per
   // entry. When Supabase has no rows for a wallet yet, the page
-  // backfills the last 10 markets from the chain and saves them.
+  // backfills the last 50 markets from the chain, both keeper
+  // creators, and saves them, then refreshes any that already
+  // resolved so the profile counts the win and the payout.
   const [myBets, setMyBets] = useState<
     { row: BetRow; market: ReturnType<typeof decodeMarket>; position: ReturnType<typeof decodePosition> }[]
   >([]);
@@ -682,9 +702,10 @@ export default function App() {
       // any bet it finds missing, so a failed save is retried on
       // the next load instead of being lost silently.
       // The full repair runs once per wallet per page session: all
-      // eight series, house and parimutuel, last 10 markets each.
-      // Every load after that diffs only the selected series, last
-      // 10 markets, which is cheap because the reads are cached.
+      // eight series, house and parimutuel, both creators, last 50
+      // markets each. Every load after that diffs only the
+      // selected series, last 10 markets, both creators, which is
+      // cheap because the reads are cached.
       // A bet found on chain but missing from Supabase is recorded
       // with its position as proof, exactly like a bet that just
       // landed, so the server still checks chain truth first.
@@ -695,7 +716,7 @@ export default function App() {
         if (fullBackfillWallet.current !== publicKey.toBase58()) {
           fullBackfillWallet.current = publicKey.toBase58();
           for (const def of ALL_SERIES) {
-            const found = await scanSeriesBets(conn, publicKey, def, 10);
+            const found = await scanSeriesBets(conn, publicKey, def, 50);
             scanned.push(...found);
           }
         } else {
@@ -710,6 +731,19 @@ export default function App() {
               savedAddrs.add(addr);
               savedByAddr.set(addr, savedRow);
               added = true;
+              // A bet recorded here is saved as open, even when
+              // its market already resolved long ago, and the
+              // keeper only refreshes markets it settles itself,
+              // so nothing would ever mark it won or claimed and
+              // the profile would count the stake but never the
+              // win or the payout. Refresh it right away, with
+              // this wallet's position as proof, so a claimed win
+              // lands as claimed with its payout. The server
+              // refresh skips cashed out rows and never moves a
+              // claimed bet back, so this is safe to repeat.
+              if (found.market.status !== 0) {
+                await refreshMarketInSupabase(auth, addr, found.positionAddress.toBase58());
+              }
             } else {
               // A failed save is not silent any more. It stays
               // missing, so the diff on the next load retries it.
@@ -740,19 +774,23 @@ export default function App() {
       }
       if (rows === null) {
         // Supabase is not reachable, or this wallet cannot sign.
-        // Fall back to the chain, last 10 markets in this series,
-        // and save what is found, not just display it: before this
-        // the fallback never called recordBet, so a bet shown here
-        // was never saved, and the next load showed it missing
-        // again. A save that fails here is retried by the diff on
-        // the next load, once Supabase answers again.
-        const scanned = await scanSeriesBets(conn, publicKey, { label: series.label, seconds: series.seconds, baseId: series.baseId }, 10);
+        // Fall back to the chain, last 50 markets in this series,
+        // both creators, and save what is found, not just display
+        // it: before this the fallback never called recordBet, so
+        // a bet shown here was never saved, and the next load
+        // showed it missing again. A save that fails here is
+        // retried by the diff on the next load, once Supabase
+        // answers again.
+        const scanned = await scanSeriesBets(conn, publicKey, { label: series.label, seconds: series.seconds, baseId: series.baseId }, 50);
         if (auth) {
           for (const item of scanned) {
             const savedRow = await recordBet(auth, betInputFor(item), undefined, item.positionAddress.toBase58());
             if (!savedRow) console.error('[Gerda] fallback record failed', item.address.toBase58());
             if (item.market.status === 0 && item.position.claimed) {
               await recordCashOut(auth, betInputFor(item), null, undefined, item.positionAddress.toBase58());
+            }
+            if (item.market.status !== 0) {
+              await refreshMarketInSupabase(auth, item.address.toBase58(), item.positionAddress.toBase58());
             }
           }
         }

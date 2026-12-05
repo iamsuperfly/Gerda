@@ -4,6 +4,22 @@ export const KEEPER_CREATOR = new PublicKey(
   '92cd93P9rMioGAr9ztxq2NUxai1pD1VdyHfrwXrewBNP',
 );
 
+// The deploy wallet before the key rotation on 5 Dec 2026, about
+// 00:20 WAT. Its private key was public on GitHub, so the upgrade
+// authority moved to KEEPER_CREATOR above and the old wallet was
+// revoked. Markets created before the rotation live under this old
+// creator PDA, market seeds are [market, creator, id], so a scan
+// that only checks the new creator can never find them. Never
+// remove this address: the old markets, and any bet in them, are
+// still on chain under it.
+export const OLD_KEEPER_CREATOR = new PublicKey(
+  '2L2rThbRv4vBgWQfMhTVoq5BgeEUjbC9gwdQ7BN49hDb',
+);
+
+// Both creators, new first. The backfill scan checks both, so a
+// bet placed before the rotation is repaired just like a new one.
+export const KEEPER_CREATORS = [KEEPER_CREATOR, OLD_KEEPER_CREATOR];
+
 export interface Series {
   label: string;
   seconds: number;
