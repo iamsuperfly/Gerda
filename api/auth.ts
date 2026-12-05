@@ -87,7 +87,7 @@ function json(res: any, status: number, body: unknown): void {
 }
 
 const B58_ALPHABET = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz';
-function base58Decode(s: string): Uint8Array {
+function base58Decode(s: string): Uint8Array<ArrayBuffer> {
   const bytes: number[] = [0];
   for (const ch of s) {
     const v = B58_ALPHABET.indexOf(ch);
@@ -113,7 +113,7 @@ function base58Decode(s: string): Uint8Array {
   return out;
 }
 
-function base64Decode(s: string): Uint8Array {
+function base64Decode(s: string): Uint8Array<ArrayBuffer> {
   return Uint8Array.from(Buffer.from(s, 'base64'));
 }
 
