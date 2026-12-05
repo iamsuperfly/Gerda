@@ -1518,17 +1518,23 @@ fn cash_out_multi(program_id: &Pubkey, accounts: &[AccountInfo]) -> ProgramResul
     let mut markets: Vec<Market> = Vec::with_capacity(multi.leg_count as usize);
     let mut current_odds: Vec<u32> = Vec::with_capacity(multi.leg_count as usize);
     let mut locked_cashout_odds: Vec<u32> = Vec::with_capacity(multi.leg_count as usize);
-    for (i, leg) in multi.legs().iter().enumerate() {
-        if *market_accounts[i].key != leg.market {
+    for i in 0..multi.leg_count as usize {
+        // Copy the leg fields first: the loop writes the leg
+        // result back into multi, so it cannot also hold a
+        // borrow on multi.legs() at the same time.
+        let leg_market = multi.legs[i].market;
+        let leg_side = multi.legs[i].side;
+        let leg_locked_odds_milli = multi.legs[i].locked_odds_milli;
+        if *market_accounts[i].key != leg_market {
             return Err(PredictionMarketError::Unauthorized.into());
         }
         let market = load_market(&market_accounts[i])?;
         match market.status {
             STATUS_RESOLVED => {
-                if market.winning_side == leg.side {
+                if market.winning_side == leg_side {
                     multi.legs[i].result = MULTI_LEG_WON;
                     current_odds.push(1000);
-                    locked_cashout_odds.push(leg.locked_odds_milli);
+                    locked_cashout_odds.push(leg_locked_odds_milli);
                 } else {
                     return Err(PredictionMarketError::MultiNotClaimable.into());
                 }
@@ -1542,12 +1548,12 @@ fn cash_out_multi(program_id: &Pubkey, accounts: &[AccountInfo]) -> ProgramResul
                     return Err(PredictionMarketError::MarketNotOpen.into());
                 }
                 let time_left = market.close_ts - clock.unix_timestamp;
-                let total_yes_ex = if leg.side == SIDE_YES {
+                let total_yes_ex = if leg_side == SIDE_YES {
                     market.total_yes.saturating_sub(multi.stake)
                 } else {
                     market.total_yes
                 };
-                let total_no_ex = if leg.side == SIDE_NO {
+                let total_no_ex = if leg_side == SIDE_NO {
                     market.total_no.saturating_sub(multi.stake)
                 } else {
                     market.total_no
@@ -1558,10 +1564,10 @@ fn cash_out_multi(program_id: &Pubkey, accounts: &[AccountInfo]) -> ProgramResul
                     time_left,
                     total_yes_ex,
                     total_no_ex,
-                    leg.side,
+                    leg_side,
                 )?;
                 current_odds.push(odds);
-                locked_cashout_odds.push(leg.locked_odds_milli);
+                locked_cashout_odds.push(leg_locked_odds_milli);
             }
             _ => return Err(PredictionMarketError::MarketNotOpen.into()),
         }
