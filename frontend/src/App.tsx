@@ -271,6 +271,14 @@ export default function App() {
   // My bets filter: All bets, Single bets or Multi bets.
   // Default All, so single bets and multi slips show together.
   const [betsFilter, setBetsFilter] = useState<'all' | 'single' | 'multi'>('all');
+  // The filter menu is custom, not a native <select>, so it
+  // matches the Gerda theme instead of the phone system menu.
+  const [betsFilterOpen, setBetsFilterOpen] = useState(false);
+  // True while My bets or My multi bets are loading, so the
+  // section can say Loading instead of "No bets yet" while the
+  // first load is still running.
+  const [myBetsLoading, setMyBetsLoading] = useState(false);
+  const [myMultisLoading, setMyMultisLoading] = useState(false);
   // The full repair scan runs once per wallet per page session,
   // not on every 30 second reload, because it reads all eight
   // series. The selected series diff below runs every load.
@@ -683,10 +691,80 @@ export default function App() {
     }
     if (myBetsInFlight.current) return;
     myBetsInFlight.current = true;
+    setMyBetsLoading(true);
     const conn = makeConnection();
     try {
+      // Enrich saved rows with the live market and position.
+      // Settled and claimed rows need no chain read.
+      const enrichRows = async (rowsToEnrich: BetRow[]): Promise<{ row: BetRow; market: ReturnType<typeof decodeMarket>; position: ReturnType<typeof decodePosition> }[]> => {
+      // Enrich every saved row with the live market and position.
+      // Settled and claimed rows need no chain read.
+      const enriched: { row: BetRow; market: ReturnType<typeof decodeMarket>; position: ReturnType<typeof decodePosition> }[] = [];
+      for (const row of rowsToEnrich) {
+        const addr = new PublicKey(row.market_address);
+        let decoded: ReturnType<typeof decodeMarket> | null = null;
+        let pos: ReturnType<typeof decodePosition> | null = null;
+        try {
+          const info = await fetchAccountInfoWithRetry(conn, addr, 1);
+          if (info) decoded = decodeMarket(addr, info.data);
+        } catch {
+          decoded = null;
+        }
+        try {
+          const [posAddr] = positionPda(addr, publicKey);
+          const posInfo = await fetchAccountInfoWithRetry(conn, posAddr, 1);
+          if (posInfo) pos = decodePosition(posInfo.data);
+        } catch {
+          pos = null;
+        }
+        if (!decoded || !pos) {
+          // The chain read failed for this bet. Show the saved
+          // row anyway, with the saved result, rather than
+          // dropping the bet from the list. Settle and Claim
+          // still work from the saved address and mode.
+          const stubMarket = {
+            address: addr,
+            creator: KEEPER_CREATOR,
+            question: `Will SOL close above $${row.threshold_usd.toFixed(2)} in ${row.series}?`,
+            thresholdMicroUsd: BigInt(Math.round(row.threshold_usd * 1000000)),
+            closeTs: BigInt(row.close_ts),
+            settleDeadline: BigInt(row.close_ts + 600),
+            graceDeadline: BigInt(row.close_ts + 7 * 24 * 3600),
+            totalYes: 0n,
+            totalNo: 0n,
+            status: row.status === 'open' || row.status === 'cashed_out' ? 0 : row.status === 'cancelled' ? 2 : 1,
+            winningSide: row.status === 'won' ? row.side : row.side === SIDE_YES ? SIDE_NO : SIDE_YES,
+            resolvedPriceMicroUsd: BigInt(Math.round(row.threshold_usd * 1000000)),
+            resolvedAt: BigInt(row.close_ts),
+            mode: row.mode,
+            yesLiability: 0n,
+            noLiability: 0n,
+          };
+          const stakeBase = BigInt(Math.round(row.stake_usdc * 1000000));
+          const stubPosition = {
+            market: addr,
+            bettor: publicKey,
+            side: row.side,
+            claimed: row.claimed,
+            amountYes: row.side === SIDE_YES ? stakeBase : 0n,
+            amountNo: row.side === SIDE_NO ? stakeBase : 0n,
+            lockedOddsMilli: row.locked_odds_milli ?? 0,
+          };
+          enriched.push({ row, market: stubMarket, position: stubPosition });
+          continue;
+        }
+        enriched.push({ row, market: decoded, position: pos });
+      }
+      return enriched;
+      };
       const auth = await getAuth();
       let rows: BetRow[] | null = auth ? await fetchMyBets(auth) : null;
+      if (rows !== null) {
+        // Show the saved bets right away, before the slow
+        // backfill scan below, so My bets loads on its own
+        // in seconds instead of only once the scan finishes.
+        setMyBets(await enrichRows(rows));
+      }
       // Backfill, every load, not only when Supabase has zero rows.
       // Before this, the backfill only ran when rows.length was 0,
       // so once any one bet was saved the older bets were never
@@ -764,7 +842,10 @@ export default function App() {
             }
           }
         }
-        if (added) rows = await fetchMyBets(auth);
+        if (added) {
+          const fresh = await fetchMyBets(auth);
+          if (fresh) setMyBets(await enrichRows(fresh));
+        }
       }
       if (rows === null) {
         // Supabase is not reachable, or this wallet cannot sign.
@@ -821,67 +902,9 @@ export default function App() {
         setMyBets(found);
         return;
       }
-      // Enrich every saved row with the live market and position.
-      // Settled and claimed rows need no chain read.
-      const enriched: { row: BetRow; market: ReturnType<typeof decodeMarket>; position: ReturnType<typeof decodePosition> }[] = [];
-      for (const row of rows) {
-        const addr = new PublicKey(row.market_address);
-        let decoded: ReturnType<typeof decodeMarket> | null = null;
-        let pos: ReturnType<typeof decodePosition> | null = null;
-        try {
-          const info = await fetchAccountInfoWithRetry(conn, addr, 1);
-          if (info) decoded = decodeMarket(addr, info.data);
-        } catch {
-          decoded = null;
-        }
-        try {
-          const [posAddr] = positionPda(addr, publicKey);
-          const posInfo = await fetchAccountInfoWithRetry(conn, posAddr, 1);
-          if (posInfo) pos = decodePosition(posInfo.data);
-        } catch {
-          pos = null;
-        }
-        if (!decoded || !pos) {
-          // The chain read failed for this bet. Show the saved
-          // row anyway, with the saved result, rather than
-          // dropping the bet from the list. Settle and Claim
-          // still work from the saved address and mode.
-          const stubMarket = {
-            address: addr,
-            creator: KEEPER_CREATOR,
-            question: `Will SOL close above $${row.threshold_usd.toFixed(2)} in ${row.series}?`,
-            thresholdMicroUsd: BigInt(Math.round(row.threshold_usd * 1000000)),
-            closeTs: BigInt(row.close_ts),
-            settleDeadline: BigInt(row.close_ts + 600),
-            graceDeadline: BigInt(row.close_ts + 7 * 24 * 3600),
-            totalYes: 0n,
-            totalNo: 0n,
-            status: row.status === 'open' || row.status === 'cashed_out' ? 0 : row.status === 'cancelled' ? 2 : 1,
-            winningSide: row.status === 'won' ? row.side : row.side === SIDE_YES ? SIDE_NO : SIDE_YES,
-            resolvedPriceMicroUsd: BigInt(Math.round(row.threshold_usd * 1000000)),
-            resolvedAt: BigInt(row.close_ts),
-            mode: row.mode,
-            yesLiability: 0n,
-            noLiability: 0n,
-          };
-          const stakeBase = BigInt(Math.round(row.stake_usdc * 1000000));
-          const stubPosition = {
-            market: addr,
-            bettor: publicKey,
-            side: row.side,
-            claimed: row.claimed,
-            amountYes: row.side === SIDE_YES ? stakeBase : 0n,
-            amountNo: row.side === SIDE_NO ? stakeBase : 0n,
-            lockedOddsMilli: row.locked_odds_milli ?? 0,
-          };
-          enriched.push({ row, market: stubMarket, position: stubPosition });
-          continue;
-        }
-        enriched.push({ row, market: decoded, position: pos });
-      }
-      setMyBets(enriched);
     } finally {
       myBetsInFlight.current = false;
+      setMyBetsLoading(false);
     }
   }, [getAuth, marketId, publicKey, series.label]);
 
@@ -909,16 +932,20 @@ export default function App() {
     }
     if (myMultisInFlight.current) return;
     myMultisInFlight.current = true;
+    setMyMultisLoading(true);
     const conn = makeConnection();
     try {
       const auth = await getAuth();
       const rows = auth ? await fetchMyMultiBets(auth) : null;
-      if (!rows) {
+      // A multi slip with no picks is a broken save, never show
+      // it, no Claim or Share for a 0-pick slip.
+      const rowsWithLegs = rows ? rows.filter((r) => r.legs && r.legs.length > 0) : null;
+      if (!rowsWithLegs) {
         setMyMultis([]);
         return;
       }
       const enriched: { row: MultiBetRow; legs: { leg: MultiBetRow['legs'][number]; market: ReturnType<typeof decodeMarket> | null }[] }[] = [];
-      for (const row of rows) {
+      for (const row of rowsWithLegs) {
         const legs: { leg: MultiBetRow['legs'][number]; market: ReturnType<typeof decodeMarket> | null }[] = [];
         for (const leg of row.legs) {
           let decoded: ReturnType<typeof decodeMarket> | null = null;
@@ -936,6 +963,7 @@ export default function App() {
       setMyMultis(enriched);
     } finally {
       myMultisInFlight.current = false;
+      setMyMultisLoading(false);
     }
   }, [getAuth, publicKey]);
 
@@ -944,6 +972,16 @@ export default function App() {
     const t = setInterval(loadMyMultis, 30_000);
     return () => clearInterval(t);
   }, [loadMyMultis]);
+
+  // Reload My bets once the sign-in is restored, so a first
+  // load that ran before the stored session was ready does
+  // not stay empty until the 30 second interval.
+  useEffect(() => {
+    if (signedIn) {
+      loadMyBets();
+      loadMyMultis();
+    }
+  }, [signedIn, loadMyBets, loadMyMultis]);
 
   // Load a shared bet from the link, /bet/<code>. No sign in is
   // needed to open one. The saved bet is shown even if the
@@ -1574,9 +1612,14 @@ export default function App() {
     ? `SOL $${livePrice.priceUsd.toFixed(2)}${pctText ? ` (${pctText})` : ''}  |  YES ${yesOdds}%  |  NO ${noOdds}%  |  THRESHOLD $${threshold !== null ? threshold.toFixed(2) : '?'}  |  CLOSES IN ${formatTimeLeft(timeLeft)}  |  `
     : `${priceError || 'LOADING LIVE SOL PRICE'}  |  `;
 
-  // Your profile and My bets, kept together. On /
-  // they show only once a wallet is connected. On /profile they
-  // show always, with the connect prompt when no wallet is there.
+  // A multi slip with no picks is a broken save, never show
+  // it in My bets, no Claim or Share for a 0-pick slip.
+  const visibleMultis = myMultis.filter((m) => m.row.legs.length > 0);
+
+  // Your profile and My bets, kept together. They live only on
+  // /profile, a whole different page, never on the home page.
+  // On /profile they show always, with the connect prompt when
+  // no wallet is there.
   const profileGroup = (
     <>
       {(isProfilePage || publicKey) && (
@@ -1670,19 +1713,33 @@ export default function App() {
         )}
       </section>
       )}
-      {publicKey && (myBets.length > 0 || myMultis.length > 0) && (
+      {publicKey && (
         <section className="card" id="mybets">
           <h2>My bets</h2>
           <p>All your bets, newest first. Claim your winnings here, even after the next market has started.</p>
-          <label>Show</label>
-          <select value={betsFilter} onChange={(e) => setBetsFilter(e.target.value as 'all' | 'single' | 'multi')} aria-label="Show bets">
-            <option value="all">All bets</option>
-            <option value="single">Single bets</option>
-            <option value="multi">Multi bets</option>
-          </select>
+          {(myBetsLoading || myMultisLoading) && myBets.length === 0 && visibleMultis.length === 0 && (
+            <p>Loading your bets...</p>
+          )}
+          <div className="bets-filter">
+            <button type="button" className="bets-filter-btn" aria-haspopup="listbox" aria-expanded={betsFilterOpen} onClick={() => setBetsFilterOpen((o) => !o)}>
+              Show: {betsFilter === 'all' ? 'All bets' : betsFilter === 'single' ? 'Single bets' : 'Multi bets'} <span aria-hidden="true">▾</span>
+            </button>
+            {betsFilterOpen && (
+              <>
+                <button type="button" className="bets-filter-backdrop" aria-label="Close filter menu" onClick={() => setBetsFilterOpen(false)} />
+                <div className="bets-filter-menu" role="listbox" aria-label="Show bets">
+                  {(['all', 'single', 'multi'] as const).map((f) => (
+                    <button key={f} type="button" role="option" aria-selected={betsFilter === f} className={`bets-filter-option${betsFilter === f ? ' selected' : ''}`} onClick={() => { setBetsFilter(f); setBetsFilterOpen(false); }}>
+                      {f === 'all' ? 'All bets' : f === 'single' ? 'Single bets' : 'Multi bets'}
+                    </button>
+                  ))}
+                </div>
+              </>
+            )}
+          </div>
           {betsFilter !== 'multi' && (
             <>
-              {myBets.length === 0 && (<p>No single bets yet.</p>)}
+              {myBets.length === 0 && !myBetsLoading && (<p>No single bets yet.</p>)}
           {myBets.map(({ row, market: prev, position: prevPos }) => {
             const prevStake = Number(prevPos.amountYes + prevPos.amountNo) / 1000000;
             const prevOdds = prevPos.lockedOddsMilli > 0 ? prevPos.lockedOddsMilli / 1000 : null;
@@ -1731,8 +1788,8 @@ export default function App() {
           {betsFilter !== 'single' && (
             <>
               <h3>Multi bets</h3>
-              {myMultis.length === 0 && (<p>No multi bets yet.</p>)}
-          {myMultis.map(({ row, legs }) => {
+              {visibleMultis.length === 0 && !myMultisLoading && (<p>No multi bets yet.</p>)}
+          {visibleMultis.map(({ row, legs }) => {
             const results = legs.map(({ leg, market: legMarket }) =>
               legMarket
                 ? legResult(legMarket.status, legMarket.winningSide, leg.side)
@@ -1904,7 +1961,7 @@ export default function App() {
     <div className="page">
       <header className="topbar">
         <div className="logo">GERDA<small>SOLANA PREDICTION MARKET</small></div>
-        <div className="walletbtn"><WalletMultiButton /></div>
+        <div className="walletbtn">{publicKey ? (<a className="profile-top-btn" href="/profile">Profile</a>) : (<WalletMultiButton />)}</div>
       </header>
 
       <div className="evidence">
@@ -1966,7 +2023,7 @@ export default function App() {
                 </div>
               )}
               {sharedMultiExpired && (
-                <p>This slip has closed. The result will show under My bets once it settles.</p>
+                <p>This slip has closed.</p>
               )}
             </section>
           );
@@ -2034,8 +2091,6 @@ export default function App() {
         <p className="meta">{livePrice ? `Source: ${livePrice.source}, updated ${livePrice.ageSeconds}s ago` : (priceError || 'Loading live price, retrying every 10 seconds.')}</p>
         <p style={{ fontFamily: 'Georgia, serif', margin: '10px 0 0' }}>{displayQuestion}{threshold !== null ? ` Threshold $${threshold.toFixed(2)}, strictly above means Yes wins.` : ''}</p>
       </section>
-      {profileGroup}
-
 
       </div>
       <div className="col-side">
@@ -2261,7 +2316,7 @@ export default function App() {
               <a className="footer-brand" href="#pick">GERDA</a>
               <span>Built by <a href="https://x.com/iamsuperflly" target="_blank" rel="noopener">Superfly</a>.</span>
             </div>
-            <nav aria-label="Footer navigation"><a href="#pick">Pick a time</a><a href="#market">Market</a><a href="#bet">Bet</a><a href="/profile">Profile</a></nav>
+            <nav aria-label="Footer navigation"><a href="#pick">Pick a time</a><a href="#market">Market</a><a href="#bet">Bet</a></nav>
           </div>
           <p className="footer-note">Pick a time. Bet Yes or No. Winners are paid their stake times the odds they bet at. No real money is involved.</p>
         </div>
