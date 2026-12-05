@@ -17,7 +17,7 @@ export interface BetRow {
   wallet_address: string;
   market_address: string;
   market_id: number;
-  // Asset of the bet, 'SOL' or 'ETH'. Null on rows saved before
+  // Asset of the bet, 'SOL', 'ETH' or 'BTC'. Null on rows saved before
   // the asset column existed, which are all SOL.
   asset?: string | null;
   series: string;
@@ -185,7 +185,7 @@ export async function recordCashOut(
 export interface MultiLegRow {
   market_address: string;
   market_id: number;
-  // Asset of the leg, 'SOL' or 'ETH'. Null on rows saved before
+  // Asset of the leg, 'SOL', 'ETH' or 'BTC'. Null on rows saved before
   // the asset column existed, which are all SOL.
   asset?: string | null;
   series: string;

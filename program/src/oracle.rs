@@ -154,9 +154,9 @@ pub fn norm_cdf(z: f64) -> f64 {
 /// lognormal base probability from price distance and time left,
 /// money flow adjustment, 5 percent overround, clamped 1.01 to 50.00.
 /// Sigma comes from the market feed id: SOL 0.030 per hour, ETH
-/// 0.010 per hour, so the same relative price move prices
-/// differently per asset, as it should. The caller passes the
-/// market feed id, never a hardcoded sigma.
+/// 0.010 per hour, BTC 0.008 per hour, so the same relative price
+/// move prices differently per asset, as it should. The caller passes
+/// the market feed id, never a hardcoded sigma.
 pub fn house_odds_milli(
     price_micro_usd: i64,
     threshold_micro_usd: u64,
@@ -178,6 +178,8 @@ pub fn house_odds_milli(
     // cut to 0.05. See HOUSE_ODDS_DESIGN.md section 2.
     // ETH sigma 0.010, step 6, 5 Dec 2026: ETH moves less per
     // hour than SOL, so its range is narrower.
+    // BTC sigma 0.008, step 6, 5 Dec 2026: BTC moves less per
+    // hour than ETH, so its range is the narrowest of the three.
     let sigma_hourly = sigma_hourly_bps_for_feed(feed_id) as f64 / 10000.0;
     let sigma = sigma_hourly * (tau / 3600.0).sqrt();
     let z = ((price_micro_usd as f64) / (threshold_micro_usd as f64)).ln() / sigma;
@@ -565,6 +567,20 @@ mod tests {
         assert!((sol_yes - 2.99).abs() < 0.05, "SOL Yes odds {}, expected about 2.99", sol_yes);
         let eth_at = house_odds_milli(1_407_000_000, 1_407_000_000, 1800, 0, 0, crate::state::SIDE_YES, &crate::state::eth_usd_feed_id()).unwrap() as f64 / 1000.0;
         assert!((eth_at - 1.90).abs() < 0.02);
+    }
+
+    #[test]
+    fn btc_odds_use_btc_sigma() {
+        // BTC sigma 0.008 per hour, ETH 0.010, SOL 0.030. Same
+        // relative move, same time left, BTC odds are the most
+        // extreme because its range is the narrowest. Price 1
+        // percent below threshold, 30m left, empty pot: BTC Yes
+        // about 25.11x, ETH Yes about 12.11x, SOL Yes about
+        // 2.99x. At the threshold all three are 1.90x.
+        let btc_yes = house_odds_milli(43_300_000_000, 43_737_000_000, 1800, 0, 0, crate::state::SIDE_YES, &crate::state::btc_usd_feed_id()).unwrap() as f64 / 1000.0;
+        assert!((btc_yes - 25.11).abs() < 0.05, "BTC Yes odds {}, expected about 25.11", btc_yes);
+        let btc_at = house_odds_milli(43_737_000_000, 43_737_000_000, 1800, 0, 0, crate::state::SIDE_YES, &crate::state::btc_usd_feed_id()).unwrap() as f64 / 1000.0;
+        assert!((btc_at - 1.90).abs() < 0.02);
     }
 
     #[test]

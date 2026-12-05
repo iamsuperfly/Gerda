@@ -7,7 +7,8 @@
 // sigma made odds jump on a 0.5 percent price move, so cash out
 // swung by half a stake on noise. Doubling sigma halves that
 // sensitivity. Odds still move, just slower and smoother.
-/** Volatility per hour, SOL. ETH is 0.010, see HOUSE_SIGMA_ETH_HOURLY. */
+/** Volatility per hour, SOL. ETH is 0.010, BTC is 0.008,
+ * see HOUSE_SIGMA_ETH_HOURLY and HOUSE_SIGMA_BTC_HOURLY. */
 export const HOUSE_SIGMA_HOURLY = 0.030;
 
 /** Volatility per hour, ETH. ETH usually moves less per hour
@@ -16,8 +17,15 @@ export const HOUSE_SIGMA_HOURLY = 0.030;
  * from the market feed id, sigma_hourly_bps_for_feed. */
 export const HOUSE_SIGMA_ETH_HOURLY = 0.010;
 
-/** Volatility per hour for an asset, 'SOL' or 'ETH'. */
+/** Volatility per hour, BTC. BTC usually moves less per hour
+ * than ETH, so it gets the narrowest range of the three. The
+ * program uses the same value, picked from the market feed id,
+ * sigma_hourly_bps_for_feed. */
+export const HOUSE_SIGMA_BTC_HOURLY = 0.008;
+
+/** Volatility per hour for an asset, 'SOL', 'ETH' or 'BTC'. */
 export function sigmaForAsset(asset: string): number {
+  if (asset === 'BTC') return HOUSE_SIGMA_BTC_HOURLY;
   return asset === 'ETH' ? HOUSE_SIGMA_ETH_HOURLY : HOUSE_SIGMA_HOURLY;
 }
 export const HOUSE_OVERROUND = 1.05;
@@ -49,8 +57,9 @@ export interface HouseOddsInput {
   // Greed at market open, in points, -100 to +100. Default 0, no
   // shift, so existing callers and vectors are unchanged.
   sentimentDelta?: number;
-  // Volatility per hour for this asset, SOL 0.030, ETH 0.010.
-  // Defaults to SOL. The program picks sigma from the market
+  // Volatility per hour for this asset, SOL 0.030, ETH 0.010,
+  // BTC 0.008. Defaults to SOL. The program picks sigma from
+  // the market
   // feed id, so this must match it, or the preview and the
   // locked odds will disagree.
   sigmaUsd?: number;

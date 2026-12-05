@@ -9,6 +9,10 @@
 // - ETH/USD sponsored push-feed account (devnet), shard 0, derived
 //   with Pyth's own SDK rule and verified live on devnet 5 Dec 2026,
 //   Step 0, see RUN_LOG.md: 42amVS4KgzR9rA28tkVYqVXjq9Qa8dcZQMbH5EYFX6XC
+// - BTC/USD feed id: e62df6c8b4a85fe1a67db44dc12de5db330f7ac66b72dc658afedf0f4a415b43
+// - BTC/USD sponsored push-feed account (devnet), shard 0, derived
+//   with Pyth's own SDK rule and verified live on devnet 5 Dec 2026,
+//   Step 0, see RUN_LOG.md: 4cSM2e6rvbGQUFiJbqytoVMi5GgghSMr8LwVrT9VPSPo
 import {
   Connection,
   PublicKey,
@@ -68,27 +72,38 @@ export const ETH_USD_PUSH_FEED_ACCOUNT = new PublicKey(
 );
 export const ETH_USD_FEED_ID_HEX =
   'ff61491a931112ddf1bd8147cd1b641375f79f5825126d665480874634fd0ace';
+export const BTC_USD_PUSH_FEED_ACCOUNT = new PublicKey(
+  '4cSM2e6rvbGQUFiJbqytoVMi5GgghSMr8LwVrT9VPSPo',
+);
+export const BTC_USD_FEED_ID_HEX =
+  'e62df6c8b4a85fe1a67db44dc12de5db330f7ac66b72dc658afedf0f4a415b43';
 
-/** Push feed account for an asset, 'SOL' or 'ETH'. */
+/** Push feed account for an asset, 'SOL', 'ETH' or 'BTC'. */
 export function pushFeedAccountForAsset(asset: string): PublicKey {
+  if (asset === 'BTC') return BTC_USD_PUSH_FEED_ACCOUNT;
   return asset === 'ETH' ? ETH_USD_PUSH_FEED_ACCOUNT : SOL_USD_PUSH_FEED_ACCOUNT;
 }
 
-/** Feed id hex for an asset, 'SOL' or 'ETH'. */
+/** Feed id hex for an asset, 'SOL', 'ETH' or 'BTC'. */
 export function feedIdHexForAsset(asset: string): string {
+  if (asset === 'BTC') return BTC_USD_FEED_ID_HEX;
   return asset === 'ETH' ? ETH_USD_FEED_ID_HEX : SOL_USD_FEED_ID_HEX;
 }
 
 /** Asset for a market feed id hex. Unknown ids are SOL, the old
  * behaviour, so markets created before ETH keep working. */
-export function assetForFeedIdHex(feedIdHex: string): 'SOL' | 'ETH' {
-  return feedIdHex.toLowerCase() === ETH_USD_FEED_ID_HEX ? 'ETH' : 'SOL';
+export function assetForFeedIdHex(feedIdHex: string): 'SOL' | 'ETH' | 'BTC' {
+  const hex = feedIdHex.toLowerCase();
+  if (hex === BTC_USD_FEED_ID_HEX) return 'BTC';
+  return hex === ETH_USD_FEED_ID_HEX ? 'ETH' : 'SOL';
 }
 
 /** Asset for a market id. ETH series use bases 11000000 to
- * 18000000, SOL series use 1000000 to 8000000, same rule as
- * the program, feed_id_for_market_id in state.rs. */
-export function assetForMarketId(marketId: number): 'SOL' | 'ETH' {
+ * 18000000, BTC series use bases 21000000 to 28000000, SOL
+ * series use 1000000 to 8000000, same rule as the program,
+ * feed_id_for_market_id in state.rs. */
+export function assetForMarketId(marketId: number): 'SOL' | 'ETH' | 'BTC' {
+  if (marketId >= 21_000_000 && marketId <= 28_999_999) return 'BTC';
   return marketId >= 11_000_000 && marketId <= 18_999_999 ? 'ETH' : 'SOL';
 }
 
@@ -353,8 +368,9 @@ export interface MarketState {
   thresholdMicroUsd: bigint;
   /** Pyth feed id stored on the market, offset 208, 32 bytes.
    * This is the authority for which price settles the market:
-   * SOL feed for SOL markets, ETH feed for ETH markets. The
-   * asset is read from here, never guessed from the market id. */
+   * SOL feed for SOL markets, ETH feed for ETH markets, BTC
+   * feed for BTC markets. The asset is read from here, never
+   * guessed from the market id. */
   feedIdHex: string;
   closeTs: bigint;
   settleDeadline: bigint;
@@ -528,8 +544,8 @@ export async function placeBetIx(
   if (mode === MODE_HOUSE) {
     // House mode needs the live price to lock the odds, and the pool
     // to take the stake, as two trailing accounts after rent.
-    // The price account is the market's own asset price, SOL or
-    // ETH, never a fixed SOL account.
+    // The price account is the market's own asset price, SOL,
+    // ETH or BTC, never a fixed SOL account.
     const [pool] = housePoolPda();
     keys.push(
       { pubkey: feedAccount, isSigner: false, isWritable: false },
@@ -721,8 +737,9 @@ export interface MultiLegArg {
   side: number;
   /** Pyth push feed account for this leg's asset. Defaults to
    * SOL when not given, the old behaviour. A mixed slip passes
-   * the SOL account for SOL legs and the ETH account for ETH
-   * legs, one price account per leg, in leg order. */
+   * the SOL account for SOL legs, the ETH account for ETH legs
+   * and the BTC account for BTC legs, one price account per
+   * leg, in leg order. */
   feedAccount?: PublicKey;
 }
 
@@ -758,7 +775,7 @@ export async function placeMultiBetIx(
       { pubkey: SYSVAR_RENT_PUBKEY, isSigner: false, isWritable: false },
       // One price account per leg, in leg order, then one market
       // account per leg. Each leg is priced against its own asset
-      // price, so a slip can mix SOL and ETH legs.
+      // price, so a slip can mix SOL, ETH and BTC legs.
       ...legs.map((leg) => ({
         pubkey: leg.feedAccount ?? SOL_USD_PUSH_FEED_ACCOUNT,
         isSigner: false,

@@ -1,4 +1,4 @@
-// Live SOL and ETH prices. Binance is the first source: its public
+// Live SOL, ETH and BTC prices. Binance is the first source: its public
 // ticker endpoint is free, needs no key, and works in a browser.
 // Binance.com is geo blocked from here, Binance.us works, so try
 // .us first, then .com, then CoinGecko, then Pyth on chain last.
@@ -10,6 +10,8 @@
 // not a price, so it needs the RPC fallback in solana.ts instead.
 import { Connection, PublicKey } from '@solana/web3.js';
 import {
+  BTC_USD_FEED_ID_HEX,
+  BTC_USD_PUSH_FEED_ACCOUNT,
   ETH_USD_FEED_ID_HEX,
   ETH_USD_PUSH_FEED_ACCOUNT,
   SOL_USD_FEED_ID_HEX,
@@ -61,12 +63,12 @@ async function fetchJson(url: string, timeoutMs = 8000): Promise<unknown> {
   }
 }
 
-async function fetchCoinGecko(asset: 'SOL' | 'ETH' = 'SOL'): Promise<LivePrice | null> {
-  const id = asset === 'ETH' ? 'ethereum' : 'solana';
+async function fetchCoinGecko(asset: 'SOL' | 'ETH' | 'BTC' = 'SOL'): Promise<LivePrice | null> {
+  const id = asset === 'ETH' ? 'ethereum' : asset === 'BTC' ? 'bitcoin' : 'solana';
   const data = await fetchJson(
     `https://api.coingecko.com/api/v3/simple/price?ids=${id}&vs_currencies=usd`,
-  ) as { solana?: { usd?: number }; ethereum?: { usd?: number } } | null;
-  const price = asset === 'ETH' ? data?.ethereum?.usd : data?.solana?.usd;
+  ) as { solana?: { usd?: number }; ethereum?: { usd?: number }; bitcoin?: { usd?: number } } | null;
+  const price = asset === 'ETH' ? data?.ethereum?.usd : asset === 'BTC' ? (data as any)?.bitcoin?.usd : data?.solana?.usd;
   if (typeof price !== 'number' || price <= 0) return null;
   return {
     priceUsd: price,
@@ -137,10 +139,29 @@ export async function fetchLiveEthPrice(
   );
 }
 
-/** Live price for an asset, 'SOL' or 'ETH'. */
+// Live BTC/USD price, same sources and same order as SOL and ETH:
+// Binance .us, Binance .com, CoinGecko, then the Pyth push feed
+// on chain last. The BTC feed account is
+// 4cSM2e6rvbGQUFiJbqytoVMi5GgghSMr8LwVrT9VPSPo, verified live on
+// devnet 5 Dec 2026, Step 0: BTC $43746.95, 47 seconds old.
+export async function fetchLiveBtcPrice(
+  connection: Connection,
+  account: PublicKey = BTC_USD_PUSH_FEED_ACCOUNT,
+): Promise<LivePrice | null> {
+  void account;
+  return (
+    (await fetchBinance('https://api.binance.us/api/v3/ticker/price?symbol=BTCUSDT')) ??
+    (await fetchBinance('https://api.binance.com/api/v3/ticker/price?symbol=BTCUSDT')) ??
+    (await fetchCoinGecko('BTC')) ??
+    (await fetchPyth(connection, BTC_USD_PUSH_FEED_ACCOUNT, BTC_USD_FEED_ID_HEX))
+  );
+}
+
+/** Live price for an asset, 'SOL', 'ETH' or 'BTC'. */
 export async function fetchLivePrice(
   asset: string,
   connection: Connection,
 ): Promise<LivePrice | null> {
+  if (asset === 'BTC') return fetchLiveBtcPrice(connection);
   return asset === 'ETH' ? fetchLiveEthPrice(connection) : fetchLiveSolPrice(connection);
 }

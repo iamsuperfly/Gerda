@@ -31,8 +31,8 @@ export interface SlipLeg {
   marketId: number;
   series: string;
   side: number;
-  // Asset of this pick, 'SOL' or 'ETH'. The price account and
-  // the odds sigma follow it, so a slip can mix SOL and ETH
+  // Asset of this pick, 'SOL', 'ETH' or 'BTC'. The price account and
+  // the odds sigma follow it, so a slip can mix SOL, ETH and BTC
   // legs. Defaults to SOL when not given, the old behaviour.
   asset?: string;
   // Odds shown when the pick was added, from the live house odds

@@ -24,17 +24,18 @@ export interface Series {
   label: string;
   seconds: number;
   baseId: number;
-  asset: 'SOL' | 'ETH';
+  asset: 'SOL' | 'ETH' | 'BTC';
 }
 
 export const SERIES: Series[] = [
   // House mode series. The keeper creates these markets, base ids
-  // 5000000 to 8000000 for SOL and 15000000 to 18000000 for ETH,
-  // with HOUSE_ENABLED true. Parimutuel series 1000000 to 4000000
-  // for SOL and 11000000 to 14000000 for ETH still exist on chain
-  // but are not shown here. The bases are the asset identity too:
-  // the program picks the Pyth feed id from the market id, same
-  // ranges, feed_id_for_market_id in state.rs.
+  // 5000000 to 8000000 for SOL, 15000000 to 18000000 for ETH and
+  // 25000000 to 28000000 for BTC, with HOUSE_ENABLED true.
+  // Parimutuel series 1000000 to 4000000 for SOL, 11000000 to
+  // 14000000 for ETH and 21000000 to 24000000 for BTC still exist
+  // on chain but are not shown here. The bases are the asset
+  // identity too: the program picks the Pyth feed id from the
+  // market id, same ranges, feed_id_for_market_id in state.rs.
   { label: '30m', seconds: 1800, baseId: 5000000, asset: 'SOL' },
   { label: '1h', seconds: 3600, baseId: 6000000, asset: 'SOL' },
   { label: '4h', seconds: 14400, baseId: 7000000, asset: 'SOL' },
@@ -43,6 +44,10 @@ export const SERIES: Series[] = [
   { label: '1h', seconds: 3600, baseId: 16000000, asset: 'ETH' },
   { label: '4h', seconds: 14400, baseId: 17000000, asset: 'ETH' },
   { label: '1d', seconds: 86400, baseId: 18000000, asset: 'ETH' },
+  { label: '30m', seconds: 1800, baseId: 25000000, asset: 'BTC' },
+  { label: '1h', seconds: 3600, baseId: 26000000, asset: 'BTC' },
+  { label: '4h', seconds: 14400, baseId: 27000000, asset: 'BTC' },
+  { label: '1d', seconds: 86400, baseId: 28000000, asset: 'BTC' },
 ];
 
 /** Series for one asset, in the same order as SERIES. */
@@ -51,7 +56,8 @@ export function seriesForAsset(asset: string): Series[] {
 }
 
 /** Asset for a market id, same rule as the program. */
-export function assetForMarketId(marketId: number): 'SOL' | 'ETH' {
+export function assetForMarketId(marketId: number): 'SOL' | 'ETH' | 'BTC' {
+  if (marketId >= 21_000_000 && marketId <= 28_999_999) return 'BTC';
   return marketId >= 11_000_000 && marketId <= 18_999_999 ? 'ETH' : 'SOL';
 }
 
@@ -68,9 +74,19 @@ export function closeTsFor(series: Series, nowSecs: number): number {
 }
 
 export function questionFor(series: Series, thresholdUsd: number): string {
-  return `Will ${series.asset} close above $${thresholdUsd.toFixed(2)} in ${series.label}?`;
+  const thr = series.asset === 'BTC' ? thresholdUsd.toFixed(0) : thresholdUsd.toFixed(2);
+  return `Will ${series.asset} close above $${thr} in ${series.label}?`;
 }
 
-export function roundThresholdUsd(priceUsd: number): number {
+// Threshold from the live price: 2 decimals for SOL and ETH,
+// whole dollars for BTC, so a BTC market asks about $43747,
+// not $43746.95.
+export function roundThresholdUsd(priceUsd: number, asset: string = 'SOL'): number {
+  if (asset === 'BTC') return Math.max(1, Math.round(priceUsd));
   return Math.max(0.01, Math.round(priceUsd * 100) / 100);
+}
+
+// Threshold as text: whole dollars for BTC, 2 decimals otherwise.
+export function formatThresholdUsd(asset: string, thresholdUsd: number): string {
+  return asset === 'BTC' ? `$${thresholdUsd.toFixed(0)}` : `$${thresholdUsd.toFixed(2)}`;
 }

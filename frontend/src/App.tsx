@@ -12,8 +12,7 @@ import {
   MODE_HOUSE,
   baseUnitsToUsdc,
   assetForFeedIdHex,
-  ETH_USD_FEED_ID_HEX,
-  SOL_USD_FEED_ID_HEX,
+  feedIdHexForAsset,
   cashOutIx,
   cashOutMultiIx,
   claimIx,
@@ -42,11 +41,12 @@ import {
   SERIES,
   closeTsFor,
   marketIdFor,
+  formatThresholdUsd,
   questionFor,
   roundThresholdUsd,
   seriesForAsset,
 } from './lib/recurring';
-import { fetchLiveEthPrice, fetchLivePrice, type LivePrice } from './lib/pyth';
+import { fetchLiveBtcPrice, fetchLiveEthPrice, fetchLivePrice, type LivePrice } from './lib/pyth';
 import { cappedPayoutFor, cashOutFor, formatOdds, houseOdds, payoutFor, sigmaForAsset } from './lib/houseOdds';
 import {
   MULTI_MAX_LEGS,
@@ -106,12 +106,14 @@ import {
   type SignedIn,
 } from './lib/auth';
 
-// All sixteen series the keeper creates, house and parimutuel,
-// 30m, 1h, 4h, 1d, SOL and ETH. The picker only shows the four
+// All twenty four series the keeper creates, house and parimutuel,
+// 30m, 1h, 4h, 1d, SOL, ETH and BTC. The picker only shows the four
 // house series of the picked asset, but a wallet can have bets
-// in any of the sixteen, so the repair scan below walks all of
+// in any of the twenty four, so the repair scan below walks all of
 // them. ETH series, 5 Dec 2026, step 6, ETH first: parimutuel
-// 11000000 to 14000000, house 15000000 to 18000000.
+// 11000000 to 14000000, house 15000000 to 18000000. BTC series,
+// 5 Dec 2026, step 6, BTC after ETH: parimutuel 21000000 to
+// 24000000, house 25000000 to 28000000.
 const ALL_SERIES: { label: string; seconds: number; baseId: number; asset: string }[] = [
   { label: '30m', seconds: 1800, baseId: 1000000, asset: 'SOL' },
   { label: '1h', seconds: 3600, baseId: 2000000, asset: 'SOL' },
@@ -129,6 +131,14 @@ const ALL_SERIES: { label: string; seconds: number; baseId: number; asset: strin
   { label: '1h', seconds: 3600, baseId: 16000000, asset: 'ETH' },
   { label: '4h', seconds: 14400, baseId: 17000000, asset: 'ETH' },
   { label: '1d', seconds: 86400, baseId: 18000000, asset: 'ETH' },
+  { label: '30m', seconds: 1800, baseId: 21000000, asset: 'BTC' },
+  { label: '1h', seconds: 3600, baseId: 22000000, asset: 'BTC' },
+  { label: '4h', seconds: 14400, baseId: 23000000, asset: 'BTC' },
+  { label: '1d', seconds: 86400, baseId: 24000000, asset: 'BTC' },
+  { label: '30m', seconds: 1800, baseId: 25000000, asset: 'BTC' },
+  { label: '1h', seconds: 3600, baseId: 26000000, asset: 'BTC' },
+  { label: '4h', seconds: 14400, baseId: 27000000, asset: 'BTC' },
+  { label: '1d', seconds: 86400, baseId: 28000000, asset: 'BTC' },
 ];
 
 type FoundBet = {
@@ -226,12 +236,15 @@ function labelForMarketId(marketId: number): string {
     5000000: '30m', 6000000: '1h', 7000000: '4h', 8000000: '1d',
     11000000: '30m', 12000000: '1h', 13000000: '4h', 14000000: '1d',
     15000000: '30m', 16000000: '1h', 17000000: '4h', 18000000: '1d',
+    21000000: '30m', 22000000: '1h', 23000000: '4h', 24000000: '1d',
+    25000000: '30m', 26000000: '1h', 27000000: '4h', 28000000: '1d',
   };
   return labels[base] ?? '30m';
 }
 
 /** Asset for a market id, same rule as the program. */
 function assetForMarketId(marketId: number): string {
+  if (marketId >= 21_000_000 && marketId <= 28_999_999) return 'BTC';
   return marketId >= 11_000_000 && marketId <= 18_999_999 ? 'ETH' : 'SOL';
 }
 
@@ -265,16 +278,18 @@ function formatTimeLeft(secs: number): string {
 export default function App() {
   const { connection } = useConnection();
   const { publicKey, sendTransaction, signMessage } = useWallet();
-  // Asset picker, SOL or ETH, default SOL. Everything below
+  // Asset picker, SOL, ETH or BTC, default SOL. Everything below
   // follows the pick: live price, threshold, market list, odds.
-  // Multi slips can still mix both assets, a leg keeps its own
-  // asset, the picker only chooses what the main market shows.
-  const [asset, setAsset] = useState<'SOL' | 'ETH'>('SOL');
+  // Multi slips can still mix all three assets, a leg keeps its
+  // own asset, the picker only chooses what the main market shows.
+  const [asset, setAsset] = useState<'SOL' | 'ETH' | 'BTC'>('SOL');
   const [liveSolPrice, setLiveSolPrice] = useState<LivePrice | null>(null);
   const [liveEthPrice, setLiveEthPrice] = useState<LivePrice | null>(null);
-  // Live price of the picked asset. Both assets are fetched, so
-  // a multi slip with legs in both still prices each leg live.
-  const livePrice = asset === 'ETH' ? liveEthPrice : liveSolPrice;
+  const [liveBtcPrice, setLiveBtcPrice] = useState<LivePrice | null>(null);
+  // Live price of the picked asset. All three assets are fetched,
+  // so a multi slip with legs in any of them still prices each
+  // leg live.
+  const livePrice = asset === 'BTC' ? liveBtcPrice : asset === 'ETH' ? liveEthPrice : liveSolPrice;
   const [priceError, setPriceError] = useState('');
   const [sentiment, setSentiment] = useState<Sentiment | null>(null);
   const [sentimentSamples, setSentimentSamples] = useState<SentimentSample[]>(() =>
@@ -410,7 +425,7 @@ export default function App() {
   const assetSeries = seriesForAsset(asset);
   const series = assetSeries[duration] ?? SERIES[duration];
   const seriesClose = closeTsFor(series, nowSecs);
-  const previewThreshold = livePrice ? roundThresholdUsd(livePrice.priceUsd) : null;
+  const previewThreshold = livePrice ? roundThresholdUsd(livePrice.priceUsd, asset) : null;
   const previewQuestion = previewThreshold !== null
     ? questionFor(series, previewThreshold)
     : `Will ${asset} close above the live price in ${series.label}?`;
@@ -481,14 +496,16 @@ export default function App() {
     let stop = false;
     const tick = async () => {
       try {
-        const [sol, eth] = await Promise.all([
+        const [sol, eth, btc] = await Promise.all([
           fetchLivePrice('SOL', connection),
           fetchLiveEthPrice(connection),
+          fetchLiveBtcPrice(connection),
         ]);
         if (stop) return;
         if (sol) setLiveSolPrice(sol);
         if (eth) setLiveEthPrice(eth);
-        if (sol || eth) {
+        if (btc) setLiveBtcPrice(btc);
+        if (sol || eth || btc) {
           setPriceError('');
         } else {
           setPriceError('Live price is unavailable right now, retrying.');
@@ -761,9 +778,9 @@ export default function App() {
           const stubMarket = {
             address: addr,
             creator: KEEPER_CREATOR,
-            question: `Will ${row.asset ?? 'SOL'} close above $${row.threshold_usd.toFixed(2)} in ${row.series}?`,
+            question: `Will ${row.asset ?? 'SOL'} close above ${formatThresholdUsd(row.asset ?? 'SOL', row.threshold_usd)} in ${row.series}?`,
             thresholdMicroUsd: BigInt(Math.round(row.threshold_usd * 1000000)),
-            feedIdHex: (row.asset ?? 'SOL') === 'ETH' ? ETH_USD_FEED_ID_HEX : SOL_USD_FEED_ID_HEX,
+            feedIdHex: feedIdHexForAsset(row.asset ?? 'SOL'),
             closeTs: BigInt(row.close_ts),
             settleDeadline: BigInt(row.close_ts + 600),
             graceDeadline: BigInt(row.close_ts + 7 * 24 * 3600),
@@ -1241,7 +1258,7 @@ export default function App() {
         : 1.9,
       thresholdUsd: l.threshold_usd,
       closeTs: l.close_ts,
-      question: `Will ${l.asset ?? 'SOL'} close above $${l.threshold_usd.toFixed(2)} in ${l.series}?`,
+      question: `Will ${l.asset ?? 'SOL'} close above ${formatThresholdUsd(l.asset ?? 'SOL', l.threshold_usd)} in ${l.series}?`,
     }));
     setSlipLegs(legs);
     setMultiStake(String(sharedBet.stake_usdc));
@@ -1669,8 +1686,8 @@ export default function App() {
   const sentimentDelta = sentimentShift !== null ? sentimentShift.delta : 0;
   // The market asset is the authority, read from the market feed
   // id, never from the picker alone. SOL sigma 0.030, ETH 0.010,
-  // same values as the program, so the preview matches the odds
-  // the program locks at bet time.
+  // BTC 0.008, same values as the program, so the preview matches
+  // the odds the program locks at bet time.
   const marketAsset = market ? assetForFeedIdHex(market.feedIdHex) : asset;
   const house = livePrice && threshold !== null && timeLeft > 0
     ? houseOdds({
@@ -1790,7 +1807,7 @@ export default function App() {
     slipStakeOk &&
     !busy;
   const tapeText = livePrice
-    ? `${asset} $${livePrice.priceUsd.toFixed(2)}${pctText ? ` (${pctText})` : ''}  |  YES ${yesOdds}%  |  NO ${noOdds}%  |  THRESHOLD $${threshold !== null ? threshold.toFixed(2) : '?'}  |  CLOSES IN ${formatTimeLeft(timeLeft)}  |  `
+    ? `${asset} $${livePrice.priceUsd.toFixed(2)}${pctText ? ` (${pctText})` : ''}  |  YES ${yesOdds}%  |  NO ${noOdds}%  |  THRESHOLD ${threshold !== null ? formatThresholdUsd(asset, threshold) : '?'}  |  CLOSES IN ${formatTimeLeft(timeLeft)}  |  `
     : `${priceError || `LOADING LIVE ${asset} PRICE`}  |  `;
 
   // A multi slip with no picks is a broken save, never show
@@ -2007,7 +2024,7 @@ export default function App() {
               // each leg right. The leg asset comes from the saved
               // row, old rows without it are SOL.
               const legAsset = leg.asset ?? 'SOL';
-              const legPrice = legAsset === 'ETH' ? liveEthPrice : liveSolPrice;
+              const legPrice = legAsset === 'BTC' ? liveBtcPrice : legAsset === 'ETH' ? liveEthPrice : liveSolPrice;
               if (!legPrice) return null;
               const timeLeftLeg = Number(legMarket.closeTs) - nowSecs;
               if (timeLeftLeg <= 0) return null;
@@ -2044,7 +2061,7 @@ export default function App() {
                     nowSecs <= Number(legMarket.closeTs) + RESOLVE_WINDOW;
                   return (
                     <div key={leg.market_address}>
-                      <p>Will {leg.asset ?? 'SOL'} close above ${leg.threshold_usd.toFixed(2)} in {leg.series}? {leg.side === SIDE_YES ? 'Yes' : 'No'} {leg.locked_odds_milli !== null && leg.locked_odds_milli !== undefined ? formatOdds(leg.locked_odds_milli / 1000) : ''} · {results[i] === 'won' ? 'Won' : results[i] === 'lost' ? 'Lost' : results[i] === 'void' ? 'Void, market cancelled' : 'Waiting for result'}</p>
+                      <p>Will {leg.asset ?? 'SOL'} close above {formatThresholdUsd(leg.asset ?? 'SOL', leg.threshold_usd)} in {leg.series}? {leg.side === SIDE_YES ? 'Yes' : 'No'} {leg.locked_odds_milli !== null && leg.locked_odds_milli !== undefined ? formatOdds(leg.locked_odds_milli / 1000) : ''} · {results[i] === 'won' ? 'Won' : results[i] === 'lost' ? 'Lost' : results[i] === 'void' ? 'Void, market cancelled' : 'Waiting for result'}</p>
                       {legCanSettle && legMarket && (
                         <button className="btn" disabled={!publicKey || !!busy} onClick={() => resolveMarket(legMarket)}>Settle</button>
                       )}
@@ -2203,7 +2220,7 @@ export default function App() {
               <h2>Shared multi bet</h2>
               <p>{sharedBet.legs.length} picks · Total odds {sharedBet.combined_odds_milli ? formatOdds(sharedBet.combined_odds_milli / 1000) : ''} · Stake {sharedBet.stake_usdc.toFixed(2)} USDC{sharedBet.capped_payout_usdc !== null && sharedBet.capped_payout_usdc !== undefined ? ` · You could win ${sharedBet.capped_payout_usdc.toFixed(2)} USDC` : ''} if all picks win.</p>
               {sharedBet.legs.map((l) => (
-                <p key={l.market_address}>Will {l.asset ?? 'SOL'} close above ${l.threshold_usd.toFixed(2)} in {l.series}? {l.side === SIDE_YES ? 'Yes' : 'No'} {l.locked_odds_milli !== null && l.locked_odds_milli !== undefined ? formatOdds(l.locked_odds_milli / 1000) : ''} · Closes {new Date(l.close_ts * 1000).toLocaleString()}</p>
+                <p key={l.market_address}>Will {l.asset ?? 'SOL'} close above {formatThresholdUsd(l.asset ?? 'SOL', l.threshold_usd)} in {l.series}? {l.side === SIDE_YES ? 'Yes' : 'No'} {l.locked_odds_milli !== null && l.locked_odds_milli !== undefined ? formatOdds(l.locked_odds_milli / 1000) : ''} · Closes {new Date(l.close_ts * 1000).toLocaleString()}</p>
               ))}
               <button className="btn" type="button" onClick={clearSharedBet}>Close</button>
               {!sharedMultiExpired && (
@@ -2258,7 +2275,7 @@ export default function App() {
       <section className="card" id="pick">
         <h2>Pick a market</h2>
         <div className="sidegrid">
-          {(['SOL', 'ETH'] as const).map((a) => (
+          {(['SOL', 'ETH', 'BTC'] as const).map((a) => (
             <button
               key={a}
               type="button"
@@ -2282,11 +2299,11 @@ export default function App() {
             </button>
           ))}
         </div>
-        <p>Next {series.label} market closes {new Date(seriesClose * 1000).toLocaleTimeString()}{previewThreshold !== null ? `, threshold $${previewThreshold.toFixed(2)} at the live price now` : ', threshold set from the live price when it loads'}.</p>
+        <p>Next {series.label} market closes {new Date(seriesClose * 1000).toLocaleTimeString()}{previewThreshold !== null ? `, threshold ${formatThresholdUsd(asset, previewThreshold)} at the live price now` : ', threshold set from the live price when it loads'}.</p>
       </section>
 
       <div className="counters">
-        <div className="counter"><div className="big">{threshold !== null ? `$${threshold.toFixed(2)}` : '...'}</div><div className="lbl">Threshold</div></div>
+        <div className="counter"><div className="big">{threshold !== null ? formatThresholdUsd(asset, threshold) : '...'}</div><div className="lbl">Threshold</div></div>
         <div className="counter"><div className="big">{market ? baseUnitsToUsdc(pot) : '0'}</div><div className="lbl">Total stakes, USDC</div></div>
         <div className="counter"><div className="big">{yesOdds}%</div><div className="lbl">Yes</div></div>
         <div className="counter"><div className="big">{formatTimeLeft(timeLeft)}</div><div className="lbl">Time left</div></div>
@@ -2300,7 +2317,7 @@ export default function App() {
           <div className="price">No price</div>
         )}
         <p className="meta">{livePrice ? `Source: ${livePrice.source}, updated ${livePrice.ageSeconds}s ago` : (priceError || 'Loading live price, retrying every 10 seconds.')}</p>
-        <p style={{ fontFamily: 'Georgia, serif', margin: '10px 0 0' }}>{displayQuestion}{threshold !== null ? ` Threshold $${threshold.toFixed(2)}, strictly above means Yes wins.` : ''}</p>
+        <p style={{ fontFamily: 'Georgia, serif', margin: '10px 0 0' }}>{displayQuestion}{threshold !== null ? ` Threshold ${formatThresholdUsd(asset, threshold)}, strictly above means Yes wins.` : ''}</p>
       </section>
 
       </div>
@@ -2323,7 +2340,7 @@ export default function App() {
         {market && (
           <div>
             <h3 style={{ marginBottom: 4 }}>{market.question}</h3>
-            <p>Status: {STATUS_LABEL[market.status] ?? 'Unknown'} · Threshold: {microUsdToUsd(market.thresholdMicroUsd)} · Closes: {new Date(Number(market.closeTs) * 1000).toLocaleString()}</p>
+            <p>Status: {STATUS_LABEL[market.status] ?? 'Unknown'} · Threshold: {formatThresholdUsd(marketAsset, Number(market.thresholdMicroUsd) / 1000000)} · Closes: {new Date(Number(market.closeTs) * 1000).toLocaleString()}</p>
             <div className="oddsbar"><div className="y" style={{ width: `${yesOdds}%` }} /><div className="n" style={{ width: `${noOdds}%` }} /></div>
             <p>Total stakes: {baseUnitsToUsdc(pot)} USDC · Yes: {baseUnitsToUsdc(market.totalYes)} ({yesOdds}%) · No: {baseUnitsToUsdc(market.totalNo)} ({noOdds}%)</p>
             {market.status === 1 && (

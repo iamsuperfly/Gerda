@@ -257,10 +257,11 @@ async function sb(path: string, method: string, body?: unknown, prefer?: string)
   return JSON.parse(text);
 }
 
-// Asset of a bet, 'SOL' or 'ETH'. Old callers send none, which
-// means SOL, the old behaviour.
+// Asset of a bet, 'SOL', 'ETH' or 'BTC'. Old callers send none,
+// which means SOL, the old behaviour.
 function assetOf(bet: any): string {
-  return typeof bet?.asset === 'string' && bet.asset === 'ETH' ? 'ETH' : 'SOL';
+  if (typeof bet?.asset === 'string' && (bet.asset === 'ETH' || bet.asset === 'BTC')) return bet.asset;
+  return 'SOL';
 }
 
 // Insert a row that carries the asset column, falling back to

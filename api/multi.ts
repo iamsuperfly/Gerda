@@ -232,10 +232,11 @@ async function sb(path: string, method: string, body?: unknown, prefer?: string)
   return JSON.parse(text);
 }
 
-// Asset of a leg, 'SOL' or 'ETH'. Old callers send none, which
-// means SOL, the old behaviour.
+// Asset of a leg, 'SOL', 'ETH' or 'BTC'. Old callers send none,
+// which means SOL, the old behaviour.
 function assetOf(leg: any): string {
-  return typeof leg?.asset === 'string' && leg.asset === 'ETH' ? 'ETH' : 'SOL';
+  if (typeof leg?.asset === 'string' && (leg.asset === 'ETH' || leg.asset === 'BTC')) return leg.asset;
+  return 'SOL';
 }
 
 // Send a leg row that carries the asset column, falling back to
@@ -480,12 +481,15 @@ function seriesForMarketId(marketId: number): string {
     5000000: '30m', 6000000: '1h', 7000000: '4h', 8000000: '1d',
     11000000: '30m', 12000000: '1h', 13000000: '4h', 14000000: '1d',
     15000000: '30m', 16000000: '1h', 17000000: '4h', 18000000: '1d',
+    21000000: '30m', 22000000: '1h', 23000000: '4h', 24000000: '1d',
+    25000000: '30m', 26000000: '1h', 27000000: '4h', 28000000: '1d',
   };
   return labels[base] ?? '';
 }
 
 /** Asset for a market id, same rule as the program. */
 function assetForMarketId(marketId: number): string {
+  if (marketId >= 21_000_000 && marketId <= 28_999_999) return 'BTC';
   return marketId >= 11_000_000 && marketId <= 18_999_999 ? 'ETH' : 'SOL';
 }
 

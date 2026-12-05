@@ -37,9 +37,11 @@ The close price is modelled as lognormal around the live price.
 The volatility used is per asset: SOL sigma_hour = 0.030, that
 is 3.0 percent per hour, revised 5 Dec 2026 in cash out v2, up
 from 0.015. ETH sigma_hour = 0.010, 1.0 percent per hour, added
-5 Dec 2026 with ETH markets, step 6, ETH first. ETH usually
-moves less per hour than SOL, so it gets a narrower range and
-fairer, shorter odds near the middle. That is a design constant,
+5 Dec 2026 with ETH markets, step 6, ETH first. BTC sigma_hour =
+0.008, 0.8 percent per hour, added 5 Dec 2026 with BTC markets,
+step 6, BTC after ETH. BTC usually moves less per hour than ETH,
+so it gets the narrowest range of the three. That is a design
+constant,
 not a market fact. SOL hourly moves are typically about 1 to 2
 percent. It must be calibrated from recent realised volatility
 before mainnet, and it is the single most important tuning knob
@@ -62,10 +64,11 @@ threshold measured in standard deviations of price movement left.
 The program picks sigma from the market feed id,
 sigma_hourly_bps_for_feed in state.rs, and the frontend passes the
 same value as sigmaUsd in houseOdds, so the preview and the locked
-odds agree. A SOL market and an ETH market price the same relative
+odds agree. A SOL, an ETH and a BTC market price the same relative
 move differently, as they should: price 1 percent below threshold,
 30m left, empty pot, ETH Yes is about 12.11x, SOL Yes is about
-2.99x. At the threshold both are 1.90x.
+2.99x, BTC Yes is about 25.11x. At the threshold all three are
+1.90x.
 
 Worked examples, pot empty, no money flow yet, cash out v2 numbers:
 
@@ -575,6 +578,39 @@ unavailable, the keeper skips the ETH series only, SOL markets
 keep running. Linked picks stay OFF: same asset same direction
 overlapping legs are not blocked.
 
+### 5.7c BTC markets, 5 Dec 2026, step 6, BTC after ETH
+
+BTC is a third asset on the same program, same pool, same
+instructions, no new instruction, no market size change. The
+feed id is stored on the market at creation, offset 208, 32
+bytes, picked from the market id: BTC series bases 21000000
+to 28000000 get the BTC feed, ETH series bases 11000000 to
+18000000 get the ETH feed, everything else gets SOL. Every
+price check after creation reads the feed id from the market,
+never a fixed SOL value. Resolve, PlaceBet house odds and
+CashOut pass the market's own price account. PlaceMultiBet
+and CashOutMulti take one price account per leg, in leg order,
+then one market account per leg, so a slip can mix SOL, ETH
+and BTC legs, each priced against its own asset price, checked
+against that leg market's stored feed id. ClaimMulti takes no
+price account, it reads resolved markets only, so it is
+unchanged. BTC sigma 0.008 per hour, ETH stays 0.010, SOL
+stays 0.030, picked from the feed id in both the program and
+the frontend preview. BTC thresholds round to whole dollars,
+not 2 decimals: a BTC market asks about $43747, not $43746.95.
+The BTC push feed account is
+4cSM2e6rvbGQUFiJbqytoVMi5GgghSMr8LwVrT9VPSPo, verified live
+on devnet 5 Dec 2026, Step 0: BTC $43746.95, 47 seconds old,
+confidence 0.08 percent, owner the Pyth receiver, feed id
+e62df6c8b4a85fe1a67db44dc12de5db330f7ac66b72dc658afedf0f4a415b43.
+Keeper creates BTC series 21M to 24M parimutuel and 25M to
+28M house, same timing rule, create only if 10 minutes or
+more are left, and resolves with the BTC price account. If
+the BTC price is unavailable, the keeper skips the BTC series
+only, SOL and ETH markets keep running. Linked picks stay OFF.
+No new Supabase migration: the asset column already exists,
+BTC is just a third value in it.
+
 ### 5.8 Keeper
 
 No new instruction is needed to create a house market, CreateMarket
@@ -768,6 +804,7 @@ bettors will see one odd and be charged another.
 3. Volatility constant, sigma_hour 0.030 for SOL, and flow weight 0.05,
    revised 5 Dec 2026 in cash out v2, from 0.015 and 0.15.
    ETH sigma_hour 0.010, added 5 Dec 2026 with ETH markets, step 6.
+   BTC sigma_hour 0.008, added 5 Dec 2026 with BTC markets, step 6.
    These are tuning knobs, approve the starting values, expect
    them to change after the first real markets.
 4. Redeploy, same program ID

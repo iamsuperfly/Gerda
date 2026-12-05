@@ -54,14 +54,21 @@ const PYTH_FEED_ID_HEX = 'ef0d8b6fda2ceba41da15d4095d1da392a0d2f8ed0c6c7bc0f4cfa
 // devnet 5 Dec 2026, Step 0, see RUN_LOG.md.
 const PYTH_ETH_FEED_ACCOUNT = new PublicKey('42amVS4KgzR9rA28tkVYqVXjq9Qa8dcZQMbH5EYFX6XC');
 const PYTH_ETH_FEED_ID_HEX = 'ff61491a931112ddf1bd8147cd1b641375f79f5825126d665480874634fd0ace';
+// BTC/USD sponsored push-feed account, shard 0, verified live on
+// devnet 5 Dec 2026, Step 0, see RUN_LOG.md: BTC $43746.95, 47 seconds old.
+const PYTH_BTC_FEED_ACCOUNT = new PublicKey('4cSM2e6rvbGQUFiJbqytoVMi5GgghSMr8LwVrT9VPSPo');
+const PYTH_BTC_FEED_ID_HEX = 'e62df6c8b4a85fe1a67db44dc12de5db330f7ac66b72dc658afedf0f4a415b43';
 const SETTLE_WINDOW_SECS = 600;
 const SITE_URL = process.env.GERDA_SITE_URL || 'https://gerda-gold.vercel.app';
 
 // ETH series, 5 Dec 2026, step 6, ETH first. ETH parimutuel
 // bases 11000000 to 14000000, ETH house bases 15000000 to
 // 18000000, same ranges as the program, feed_id_for_market_id
-// in state.rs. One shared pool for both assets. Rounding is 2
-// decimals for ETH, same as SOL.
+// in state.rs. BTC series, 5 Dec 2026, step 6, BTC after ETH:
+// BTC parimutuel bases 21000000 to 24000000, BTC house bases
+// 25000000 to 28000000. One shared pool for all three assets.
+// Rounding is 2 decimals for ETH, same as SOL, whole dollars
+// for BTC.
 const SERIES = [
   { label: '30m', seconds: 1800, baseId: 1000000, mode: 0, asset: 'SOL', feedAccount: PYTH_FEED_ACCOUNT, feedIdHex: PYTH_FEED_ID_HEX },
   { label: '1h', seconds: 3600, baseId: 2000000, mode: 0, asset: 'SOL', feedAccount: PYTH_FEED_ACCOUNT, feedIdHex: PYTH_FEED_ID_HEX },
@@ -71,6 +78,10 @@ const SERIES = [
   { label: '1h', seconds: 3600, baseId: 12000000, mode: 0, asset: 'ETH', feedAccount: PYTH_ETH_FEED_ACCOUNT, feedIdHex: PYTH_ETH_FEED_ID_HEX },
   { label: '4h', seconds: 14400, baseId: 13000000, mode: 0, asset: 'ETH', feedAccount: PYTH_ETH_FEED_ACCOUNT, feedIdHex: PYTH_ETH_FEED_ID_HEX },
   { label: '1d', seconds: 86400, baseId: 14000000, mode: 0, asset: 'ETH', feedAccount: PYTH_ETH_FEED_ACCOUNT, feedIdHex: PYTH_ETH_FEED_ID_HEX },
+  { label: '30m', seconds: 1800, baseId: 21000000, mode: 0, asset: 'BTC', feedAccount: PYTH_BTC_FEED_ACCOUNT, feedIdHex: PYTH_BTC_FEED_ID_HEX },
+  { label: '1h', seconds: 3600, baseId: 22000000, mode: 0, asset: 'BTC', feedAccount: PYTH_BTC_FEED_ACCOUNT, feedIdHex: PYTH_BTC_FEED_ID_HEX },
+  { label: '4h', seconds: 14400, baseId: 23000000, mode: 0, asset: 'BTC', feedAccount: PYTH_BTC_FEED_ACCOUNT, feedIdHex: PYTH_BTC_FEED_ID_HEX },
+  { label: '1d', seconds: 86400, baseId: 24000000, mode: 0, asset: 'BTC', feedAccount: PYTH_BTC_FEED_ACCOUNT, feedIdHex: PYTH_BTC_FEED_ID_HEX },
 ];
 
 // House mode series, mode 1. Same durations, separate base ids so a
@@ -85,12 +96,28 @@ const HOUSE_SERIES = [
   { label: '1h', seconds: 3600, baseId: 16000000, mode: 1, asset: 'ETH', feedAccount: PYTH_ETH_FEED_ACCOUNT, feedIdHex: PYTH_ETH_FEED_ID_HEX },
   { label: '4h', seconds: 14400, baseId: 17000000, mode: 1, asset: 'ETH', feedAccount: PYTH_ETH_FEED_ACCOUNT, feedIdHex: PYTH_ETH_FEED_ID_HEX },
   { label: '1d', seconds: 86400, baseId: 18000000, mode: 1, asset: 'ETH', feedAccount: PYTH_ETH_FEED_ACCOUNT, feedIdHex: PYTH_ETH_FEED_ID_HEX },
+  { label: '30m', seconds: 1800, baseId: 25000000, mode: 1, asset: 'BTC', feedAccount: PYTH_BTC_FEED_ACCOUNT, feedIdHex: PYTH_BTC_FEED_ID_HEX },
+  { label: '1h', seconds: 3600, baseId: 26000000, mode: 1, asset: 'BTC', feedAccount: PYTH_BTC_FEED_ACCOUNT, feedIdHex: PYTH_BTC_FEED_ID_HEX },
+  { label: '4h', seconds: 14400, baseId: 27000000, mode: 1, asset: 'BTC', feedAccount: PYTH_BTC_FEED_ACCOUNT, feedIdHex: PYTH_BTC_FEED_ID_HEX },
+  { label: '1d', seconds: 86400, baseId: 28000000, mode: 1, asset: 'BTC', feedAccount: PYTH_BTC_FEED_ACCOUNT, feedIdHex: PYTH_BTC_FEED_ID_HEX },
 ];
 
 // Do not create house markets before the program redeploy. The old
 // program would settle them parimutuel and the house odds display
 // would be a lie. Flip to true only after the v2 program is live.
 const HOUSE_ENABLED = true;
+
+// Threshold from the live price: 2 decimals for SOL and ETH,
+// whole dollars for BTC.
+function thresholdForAsset(asset, priceUsd) {
+  if (asset === 'BTC') return Math.max(1, Math.round(priceUsd));
+  return Math.max(0.01, Math.round(priceUsd * 100) / 100);
+}
+
+// Threshold as text in a market question: whole dollars for BTC.
+function thresholdTextForAsset(asset, thresholdUsd) {
+  return asset === 'BTC' ? thresholdUsd.toFixed(0) : thresholdUsd.toFixed(2);
+}
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const KEYPAIR_PATH = path.join(__dirname, '..', 'hidden_files', 'deploy-wallet-v2.json');
@@ -320,8 +347,9 @@ async function main() {
   log({ keeper: keeper.publicKey.toBase58(), balanceLamports: balance, balanceSol: balance / 1e9, dryRun, now });
 
   // Live price per asset, fetched once per pass. SOL failing
-  // aborts the pass, as before. ETH failing only skips the ETH
-  // series, so a stale ETH feed never stops SOL markets.
+  // aborts the pass, as before. ETH or BTC failing only skips
+  // that asset's series, so a stale feed never stops the other
+  // assets' markets.
   const feedInfo = await connection.getAccountInfo(PYTH_FEED_ACCOUNT);
   const live = feedInfo ? parsePythPrice(feedInfo.data, PYTH_FEED_ID_HEX) : null;
   if (!live) {
@@ -331,9 +359,13 @@ async function main() {
   const ethFeedInfo = await connection.getAccountInfo(PYTH_ETH_FEED_ACCOUNT);
   const ethLive = ethFeedInfo ? parsePythPrice(ethFeedInfo.data, PYTH_ETH_FEED_ID_HEX) : null;
   if (!ethLive) log({ action: 'live ETH price unavailable, ETH series skipped this pass' });
-  const prices = { SOL: live, ETH: ethLive };
-  log({ livePriceUsd: live.priceUsd, thresholdUsd: Math.max(0.01, Math.round(live.priceUsd * 100) / 100), publishTime: live.publishTime });
-  if (ethLive) log({ asset: 'ETH', livePriceUsd: ethLive.priceUsd, thresholdUsd: Math.max(0.01, Math.round(ethLive.priceUsd * 100) / 100), publishTime: ethLive.publishTime });
+  const btcFeedInfo = await connection.getAccountInfo(PYTH_BTC_FEED_ACCOUNT);
+  const btcLive = btcFeedInfo ? parsePythPrice(btcFeedInfo.data, PYTH_BTC_FEED_ID_HEX) : null;
+  if (!btcLive) log({ action: 'live BTC price unavailable, BTC series skipped this pass' });
+  const prices = { SOL: live, ETH: ethLive, BTC: btcLive };
+  log({ livePriceUsd: live.priceUsd, thresholdUsd: thresholdForAsset('SOL', live.priceUsd), publishTime: live.publishTime });
+  if (ethLive) log({ asset: 'ETH', livePriceUsd: ethLive.priceUsd, thresholdUsd: thresholdForAsset('ETH', ethLive.priceUsd), publishTime: ethLive.publishTime });
+  if (btcLive) log({ asset: 'BTC', livePriceUsd: btcLive.priceUsd, thresholdUsd: thresholdForAsset('BTC', btcLive.priceUsd), publishTime: btcLive.publishTime });
   // House markets stay off until HOUSE_ENABLED flips after the v2
   // program redeploy. Until then only the parimutuel series run.
   const activeSeries = HOUSE_ENABLED ? [...SERIES, ...HOUSE_SERIES] : SERIES;
@@ -345,11 +377,11 @@ async function main() {
       log({ series: series.label, asset: series.asset, action: 'skip, live price unavailable for this asset' });
       continue;
     }
-    const thresholdUsd = Math.max(0.01, Math.round(assetLive.priceUsd * 100) / 100);
+    const thresholdUsd = thresholdForAsset(series.asset, assetLive.priceUsd);
     const epoch = Math.floor(now / series.seconds);
     const id = series.baseId + epoch;
     const closeTs = (epoch + 1) * series.seconds;
-    const question = `Will ${series.asset} close above $${thresholdUsd.toFixed(2)} in ${series.label}?`;
+    const question = `Will ${series.asset} close above $${thresholdTextForAsset(series.asset, thresholdUsd)} in ${series.label}?`;
     const [market] = marketPda(keeper.publicKey, id);
     const info = await connection.getAccountInfo(market);
     if (info) {

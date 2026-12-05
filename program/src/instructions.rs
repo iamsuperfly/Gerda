@@ -85,7 +85,7 @@ pub enum PredictionMarketInstruction {
     /// HousePool, token program, SystemProgram, rent, then one
     /// Pyth price update account per leg, in leg order, then one
     /// market account per leg, in leg order. One price account
-    /// per leg is what lets a slip mix SOL and ETH legs: each
+    /// per leg is what lets a slip mix SOL, ETH and BTC legs: each
     /// leg is priced against its own asset price, checked
     /// against that leg market's stored feed id.
     PlaceMultiBet {
@@ -407,7 +407,8 @@ fn create_market(
     )?;
 
     // The feed id follows the market id: ETH series bases
-    // 11000000 to 18000000 get the ETH feed, everything else
+    // 11000000 to 18000000 get the ETH feed, BTC series bases
+    // 21000000 to 28000000 get the BTC feed, everything else
     // gets SOL, the old behaviour. The feed id is stored on
     // the market, offset 208, 32 bytes, and every price check
     // after creation reads it from there, never a fixed value.
@@ -1163,7 +1164,7 @@ fn place_multi_bet(
     // one market account per leg, in leg order. Each leg is
     // priced against its own asset price, checked against that
     // leg market's stored feed id, so a slip can mix SOL and
-    // ETH legs. Two legs on the same asset pass the same price
+    // ETH and BTC legs. Two legs on the same asset pass the same price
     // account twice, which is fine, it is read only.
     let rest: &[AccountInfo] = iter.as_slice();
     let price_accounts: &[AccountInfo] = &rest[..legs.len().min(rest.len())];
@@ -1223,7 +1224,7 @@ fn place_multi_bet(
     // the live price of each leg's own asset, each market's own
     // threshold, time left and money flow, exactly like a single
     // house bet. The price is validated against the leg market's
-    // stored feed id before any funds move, so an ETH leg can
+    // stored feed id before any funds move, so an ETH or BTC leg can
     // never be priced with a SOL price, or the other way round.
     let mut markets: Vec<Market> = Vec::with_capacity(legs.len());
     let mut leg_odds: Vec<u32> = Vec::with_capacity(legs.len());
@@ -1511,7 +1512,7 @@ fn cash_out_multi(program_id: &Pubkey, accounts: &[AccountInfo]) -> ProgramResul
     // which is read from the multi account below, before the
     // count check. Each open leg is priced against its own asset
     // price, checked against that leg market's stored feed id,
-    // so a mixed SOL and ETH slip cashes out correctly. Two legs
+    // so a mixed SOL, ETH and BTC slip cashes out correctly. Two legs
     // on the same asset pass the same price account twice, which
     // is fine, it is read only.
     let rest: &[AccountInfo] = iter.as_slice();

@@ -424,7 +424,7 @@ async function createShare(wallet: string, bet: any, txSignature: unknown, posit
     const legsWithOdds = legs.map((leg: any) => ({
       market_address: leg.market_address,
       market_id: Number(leg.market_id),
-      asset: typeof leg.asset === 'string' && leg.asset === 'ETH' ? 'ETH' : 'SOL',
+      asset: typeof leg.asset === 'string' && (leg.asset === 'ETH' || leg.asset === 'BTC') ? leg.asset : 'SOL',
       series: typeof leg.series === 'string' ? leg.series : '',
       side: Number(leg.side),
       locked_odds_milli: lockedByMarket[leg.market_address] ?? leg.locked_odds_milli ?? null,

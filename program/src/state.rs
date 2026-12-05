@@ -69,6 +69,19 @@ pub fn eth_usd_feed_id() -> [u8; 32] {
     feed_id_from_hex(ETH_USD_FEED_ID_HEX)
 }
 
+/// Pyth BTC/USD price feed id (32 bytes, hex).
+/// Verified live on devnet 5 Dec 2026, Step 0: the same PDA
+/// derivation reproduces the known SOL and ETH accounts exactly,
+/// and the BTC account is owned by the receiver, holds the BTC
+/// feed id, is Fully verified, and priced BTC at $43746.95,
+/// 47 seconds old at the check, confidence 0.08 percent.
+pub const BTC_USD_FEED_ID_HEX: &str =
+    "e62df6c8b4a85fe1a67db44dc12de5db330f7ac66b72dc658afedf0f4a415b43";
+
+pub fn btc_usd_feed_id() -> [u8; 32] {
+    feed_id_from_hex(BTC_USD_FEED_ID_HEX)
+}
+
 fn feed_id_from_hex(hex: &str) -> [u8; 32] {
     let mut out = [0u8; 32];
     for (i, chunk) in hex.as_bytes().chunks(2).enumerate() {
@@ -81,14 +94,16 @@ fn feed_id_from_hex(hex: &str) -> [u8; 32] {
 /// The feed id a market id belongs to. Market ids are base +
 /// epoch, and the base is the asset identity: SOL series use
 /// bases 1000000 to 8000000, ETH series use bases 11000000 to
-/// 18000000, BTC later uses 21000000 to 28000000. The feed id
+/// 18000000, BTC series use bases 21000000 to 28000000. The feed id
 /// is stored on the market at creation, and every price check
 /// after that reads it from the market, never from a fixed
 /// value, so this mapping only runs once, at creation. Unknown
 /// ids default to SOL, which is the old behaviour, so old
 /// markets and tests keep working.
 pub fn feed_id_for_market_id(id: u64) -> [u8; 32] {
-    if (11_000_000..=18_999_999).contains(&id) {
+    if (21_000_000..=28_999_999).contains(&id) {
+        btc_usd_feed_id()
+    } else if (11_000_000..=18_999_999).contains(&id) {
         eth_usd_feed_id()
     } else {
         sol_usd_feed_id()
@@ -100,11 +115,15 @@ pub fn feed_id_for_market_id(id: u64) -> [u8; 32] {
 /// the step 6 design and approved with ETH first, 5 Dec 2026:
 /// ETH usually moves less per hour than SOL, so it gets a
 /// narrower range and fairer, shorter odds near the middle.
+/// BTC 0.008, step 6, 5 Dec 2026: BTC usually moves less per
+/// hour than ETH, so it gets the narrowest range of the three.
 /// The program picks the sigma from the market feed id, so
-/// a SOL market and an ETH market price the same relative
-/// move differently, as they should.
+/// a SOL market, an ETH market and a BTC market price the same
+/// relative move differently, as they should.
 pub fn sigma_hourly_bps_for_feed(feed_id: &[u8; 32]) -> u64 {
-    if *feed_id == eth_usd_feed_id() {
+    if *feed_id == btc_usd_feed_id() {
+        80
+    } else if *feed_id == eth_usd_feed_id() {
         100
     } else {
         HOUSE_SIGMA_HOURLY_BPS
@@ -130,6 +149,16 @@ pub const SOL_USD_PUSH_FEED_ACCOUNT_DEVNET: &str =
 /// program, same owner, only the feed id differs.
 pub const ETH_USD_PUSH_FEED_ACCOUNT_DEVNET: &str =
     "42amVS4KgzR9rA28tkVYqVXjq9Qa8dcZQMbH5EYFX6XC";
+
+/// Sponsored Pyth push-feed account for BTC/USD on Solana devnet,
+/// shard 0. Same derivation rule as SOL and ETH, verified live
+/// on devnet 5 Dec 2026, Step 0: the same derivation reproduces
+/// the known SOL and ETH accounts exactly, and the BTC account
+/// is owned by the receiver, holds the BTC feed id, is Fully
+/// verified, and priced BTC at $43746.95, 47 seconds old at the
+/// check, confidence 0.08 percent.
+pub const BTC_USD_PUSH_FEED_ACCOUNT_DEVNET: &str =
+    "4cSM2e6rvbGQUFiJbqytoVMi5GgghSMr8LwVrT9VPSPo";
 
 /// Settlement window after close during which resolve must use a price
 /// published in that window: 10 minutes.
@@ -556,6 +585,8 @@ mod tests {
         assert_eq!(sol_usd_feed_id()[31], 0x6d);
         assert_eq!(eth_usd_feed_id()[0], 0xff);
         assert_eq!(eth_usd_feed_id()[31], 0xce);
+        assert_eq!(btc_usd_feed_id()[0], 0xe6);
+        assert_eq!(btc_usd_feed_id()[31], 0x43);
     }
 
     #[test]
@@ -568,9 +599,14 @@ mod tests {
         assert_eq!(feed_id_for_market_id(11999999), eth_usd_feed_id());
         assert_eq!(feed_id_for_market_id(15999999), eth_usd_feed_id());
         assert_eq!(feed_id_for_market_id(18000000), eth_usd_feed_id());
+        // BTC series, parimutuel 21 to 24M, house 25 to 28M.
+        assert_eq!(feed_id_for_market_id(21999999), btc_usd_feed_id());
+        assert_eq!(feed_id_for_market_id(25999999), btc_usd_feed_id());
+        assert_eq!(feed_id_for_market_id(28000000), btc_usd_feed_id());
         // Unknown ids default to SOL, the old behaviour.
         assert_eq!(feed_id_for_market_id(999), sol_usd_feed_id());
-        // Sigma follows the feed: ETH 0.010, SOL 0.030.
+        // Sigma follows the feed: BTC 0.008, ETH 0.010, SOL 0.030.
+        assert_eq!(sigma_hourly_bps_for_feed(&btc_usd_feed_id()), 80);
         assert_eq!(sigma_hourly_bps_for_feed(&eth_usd_feed_id()), 100);
         assert_eq!(sigma_hourly_bps_for_feed(&sol_usd_feed_id()), 300);
     }
