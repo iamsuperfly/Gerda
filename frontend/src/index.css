@@ -63,11 +63,6 @@ h1.hero em { font-family: Georgia, serif; font-style: italic; text-transform: no
 .side.no { background: #ffb300; color: #000; }
 .side.off { background: #fff; color: #999; box-shadow: 2px 2px 0 #999; }
 .oddsbar { display: flex; height: 28px; border: 3px solid #000; margin: 10px 0; overflow: hidden; }
-.house-odds { border: 3px solid #000; background: #0d0d0d; color: #f5f5f0; padding: 12px; margin: 4px 0 12px; }
-.house-odds-title { font-family: ui-monospace, monospace; font-size: 11px; letter-spacing: 0.1em; text-transform: uppercase; color: #ffd400; }
-.house-odds-row { display: flex; gap: 24px; font-size: 22px; font-weight: 900; margin: 8px 0 4px; }
-.house-odds-row b { color: #ffd400; }
-.house-odds p { font-size: 13px; color: #bdbdbd; margin: 4px 0 0; }
 .oddsbar .y { background: #22c55e; }
 .oddsbar .n { background: #ffb300; }
 .mono { font-family: ui-monospace, monospace; font-size: 12px; color: #555; overflow-wrap: anywhere; }

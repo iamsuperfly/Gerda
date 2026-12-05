@@ -1509,7 +1509,7 @@ export default function App() {
     sentiment?.fearGreed ?? null,
     livePrice?.priceUsd ?? null,
   );
-  // House odds, v2, live. Winners are paid their stake times the
+  // Odds, v2, live. Winners are paid their stake times the
   // odds they bet at. Odds move with the live price, with time left,
   // with money flow, and with the sentiment shift for this series
   // window, see houseOdds.ts section 2.6.
@@ -1559,13 +1559,6 @@ export default function App() {
       ? HOUSE_MAX_BET_LAST_MIN_USDC
       : HOUSE_MAX_BET_USDC;
   const overHouseMaxBet = isHouse && betAmountNum > houseMaxBet;
-  // Single house bet payout, capped at 100 USDC, the only safety.
-  // The raw payout is shown too when the cap binds, so the bettor
-  // knows the win is capped, not that the odds changed.
-  const singleOdds = house !== null ? (betSide === SIDE_YES ? house.yesOdds : house.noOdds) : null;
-  const singleRawPayout = singleOdds !== null ? payoutFor(betAmountNum, singleOdds) : 0;
-  const singleCappedPayout = singleOdds !== null ? cappedPayoutFor(betAmountNum, singleOdds) : 0;
-  const singleCapped = singleOdds !== null && isPayoutCapped(betAmountNum, singleOdds);
   const canResolve =
     market !== null &&
     market.status === 0 &&
@@ -2144,25 +2137,6 @@ export default function App() {
                 {slipLegs.some((l) => l.marketAddress === market.address.toBase58() && l.side === SIDE_NO) ? 'Remove No from slip' : 'Add No to slip'}
               </button>
               <p>Add a pick to your multi bet slip. One slip, several picks, one stake, all picks must win.</p>
-            </div>
-          )}
-          {house && (
-            <div className="house-odds">
-              <div className="house-odds-title">House odds, {isHouse ? 'live' : 'v2 preview'}</div>
-              <div className="house-odds-row">
-                <span>Yes <b>{formatOdds(house.yesOdds)}</b></span>
-                <span>No <b>{formatOdds(house.noOdds)}</b></span>
-              </div>
-              {betAmountNum > 0 && (
-                <p>
-                  {betAmountNum} USDC on {betSide === SIDE_YES ? 'Yes' : 'No'} at {formatOdds(betSide === SIDE_YES ? house.yesOdds : house.noOdds)} pays {singleCappedPayout.toFixed(2)} USDC if {betSide === SIDE_YES ? 'Yes' : 'No'} wins.
-                  {singleCapped && (
-                    <> Payout capped at {HOUSE_MAX_PAYOUT_USDC} USDC (raw payout {singleRawPayout.toFixed(2)} USDC).</>
-                  )}
-                </p>
-              )}
-              <p>Your odds are set when you bet. Winners are paid their stake times the odds they bet at, capped at {HOUSE_MAX_PAYOUT_USDC} USDC per bet, no matter the stake and the odds.</p>
-              <p>Odds shown here use the live {livePrice ? livePrice.source : 'price'} price. The program locks odds from the Pyth price at bet time, so the locked odds can differ from these preview odds.</p>
             </div>
           )}
           {isHouse && (
