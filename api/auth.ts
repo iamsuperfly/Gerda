@@ -256,6 +256,11 @@ async function sb(path: string, method: string, body?: unknown, prefer?: string)
   });
   const text = await res.text();
   if (!res.ok) {
+    // Never leak Postgres internals into the API response: the
+    // PostgREST code/message can carry a constraint name (for
+    // example sessions_wallet_address_fkey) and a Postgres code
+    // (for example 23503). Log it server side only, and return
+    // a generic failure to the caller.
     let detail = '';
     try {
       const parsed = JSON.parse(text);
@@ -265,7 +270,8 @@ async function sb(path: string, method: string, body?: unknown, prefer?: string)
     } catch {
       detail = '';
     }
-    throw new Error(`Supabase request failed (${res.status})${detail ? `: ${detail}` : ''}`);
+    console.error('Supabase request failed', res.status, detail);
+    throw new Error(`Supabase request failed (${res.status})`);
   }
   if (!text) return null;
   return JSON.parse(text);
@@ -514,15 +520,24 @@ export default async function handler(req: any, res: any): Promise<void> {
       return;
     }
     const { wallet, session: tokenSession } = await authenticate(record);
+    // Register / profile first, session second. The users row
+    // must exist before a session row can reference it:
+    // sessions.wallet_address has a foreign key to users, so
+    // creating the session first made every first-time sign-up
+    // fail with a 409 foreign key error, while a wallet that
+    // had placed a bet first worked, because recordBet upserts
+    // the users row first. A failed register / profile now also
+    // leaves no orphan session row behind.
+    let user: any;
+    if (action === 'register') {
+      user = await register(wallet, record.referral_code);
+    } else {
+      user = await profile(wallet);
+    }
     const session = tokenSession ?? (await createSession(wallet));
     const sessionOut = { wallet, token: session.token, expires_at: session.expires_at };
-    if (action === 'register') {
-      const user = await register(wallet, record.referral_code);
-      json(res, 200, { profile: user, session: sessionOut });
-      return;
-    }
-    const user = await profile(wallet);
     json(res, 200, { profile: user, session: sessionOut });
+    return;
   } catch (e) {
     const reason = e instanceof Error ? e.message : 'Request failed';
     // Never leak a key or a stack trace. The message is the plain
