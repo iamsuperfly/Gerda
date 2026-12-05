@@ -47,16 +47,13 @@ import {
   seriesForAsset,
 } from './lib/recurring';
 import { fetchLiveEthPrice, fetchLivePrice, type LivePrice } from './lib/pyth';
-import { cappedPayoutFor, cashOutFor, formatOdds, houseOdds, isPayoutCapped, payoutFor, sigmaForAsset } from './lib/houseOdds';
+import { cappedPayoutFor, cashOutFor, formatOdds, houseOdds, payoutFor, sigmaForAsset } from './lib/houseOdds';
 import {
   MULTI_MAX_LEGS,
-  MULTI_MAX_PAYOUT_USDC,
   MULTI_MIN_LEGS,
   MULTI_MIN_STAKE_USDC,
   cappedPayoutUsdc,
   combinedOdds,
-  effectiveOdds,
-  isCapped,
   legResult,
   maxStakeForCap,
   multiCashOutFor,
@@ -1770,9 +1767,12 @@ export default function App() {
   const slipCombined = combinedOdds(slipOdds);
   const multiStakeNum = Number.parseFloat(multiStake) || 0;
   const slipPayout = cappedPayoutUsdc(multiStakeNum, slipOdds);
-  const slipCapped = isCapped(multiStakeNum, slipOdds);
-  const slipEffective = effectiveOdds(multiStakeNum, slipOdds);
   const slipMaxStake = maxStakeForCap(slipOdds);
+  // When the combined odds are over 100x, the useful max stake
+  // falls below the 1 USDC minimum stake, so no legal stake
+  // exists. The program would take 1 USDC and pay 100, but the
+  // app must not offer a slip that can never be placed.
+  const slipTooBig = slipMaxStake < MULTI_MIN_STAKE_USDC;
   // Cap the stake in the app at the useful max: 100 divided by
   // the combined odds, never above the 50 USDC slip limit.
   // Above this stake a win still only pays 100 USDC, so the
@@ -2333,7 +2333,7 @@ export default function App() {
               <p>No one bet on the winning side, so everyone gets a full refund.</p>
             )}
             {position && (
-              <p>Your bet: {position.side === SIDE_YES ? 'Yes' : 'No'} {baseUnitsToUsdc(position.amountYes + position.amountNo)} USDC{isHouse && lockedOdds !== null ? ` at ${formatOdds(lockedOdds)}, pays ${cappedPayoutFor(positionStakeUsdc, lockedOdds).toFixed(2)} USDC if ${position.side === SIDE_YES ? 'Yes' : 'No'} wins${isPayoutCapped(positionStakeUsdc, lockedOdds) ? ` (payout capped at ${HOUSE_MAX_PAYOUT_USDC} USDC)` : ''}` : ''}{position.claimed ? ' · Claimed' : ''}</p>
+              <p>Your bet: {position.side === SIDE_YES ? 'Yes' : 'No'} {baseUnitsToUsdc(position.amountYes + position.amountNo)} USDC{isHouse && lockedOdds !== null ? ` at ${formatOdds(lockedOdds)}, pays ${cappedPayoutFor(positionStakeUsdc, lockedOdds).toFixed(2)} USDC if ${position.side === SIDE_YES ? 'Yes' : 'No'} wins` : ''}{position.claimed ? ' · Claimed' : ''}</p>
             )}
           </div>
         )}
@@ -2414,7 +2414,11 @@ export default function App() {
         )}
         {displaySlipLegs.length >= MULTI_MIN_LEGS && (
           <div>
-            <p>{displaySlipLegs.length} picks · Total odds {formatOdds(slipCombined)}{slipCapped ? ` · Effective odds ${formatOdds(slipEffective)}` : ''}</p>
+            <p>{displaySlipLegs.length} picks · Total odds {formatOdds(slipCombined)}</p>
+            {slipTooBig ? (
+              <p>These picks pay too much to place as one slip. Remove a pick to lower the total odds.</p>
+            ) : (
+              <>
             <label>Stake (USDC)</label>
             <div className="stake-row">
               <input value={multiStake} onChange={(e) => { setMultiStake(e.target.value); setMultiConfirm(false); }} />
@@ -2425,16 +2429,13 @@ export default function App() {
               <p>Stake is {MULTI_MIN_STAKE_USDC} to {slipMaxStake.toFixed(2)} USDC for these picks.</p>
             )}
             <p>You could win {slipPayout.toFixed(2)} USDC if all picks win.</p>
-            {slipCapped && (
-              <p>Payout capped at {MULTI_MAX_PAYOUT_USDC} USDC (raw payout {(multiStakeNum * slipCombined).toFixed(2)} USDC at {formatOdds(slipCombined)} total odds). You still win {slipPayout.toFixed(2)} USDC if all picks win.</p>
-            )}
             {!multiConfirm ? (
               <button className="btn green" disabled={!canPlaceMulti} onClick={() => setMultiConfirm(true)}>
                 Place multi bet
               </button>
             ) : (
               <div>
-                <p>Place this slip? {displaySlipLegs.length} picks · Total odds {formatOdds(slipCombined)} · Stake {multiStakeNum.toFixed(2)} USDC · You could win {slipPayout.toFixed(2)} USDC if all picks win{slipCapped ? ` (payout capped at ${MULTI_MAX_PAYOUT_USDC} USDC)` : ''}. All picks must win, one loss ends the slip.</p>
+                <p>Place this slip? {displaySlipLegs.length} picks · Total odds {formatOdds(slipCombined)} · Stake {multiStakeNum.toFixed(2)} USDC · You could win {slipPayout.toFixed(2)} USDC if all picks win. All picks must win, one loss ends the slip.</p>
                 <button
                   className="btn green"
                   disabled={!canPlaceMulti}
@@ -2455,7 +2456,9 @@ export default function App() {
                 <button className="btn" type="button" disabled={!!busy} onClick={() => setMultiConfirm(false)}>Keep building</button>
               </div>
             )}
-            {!publicKey && (
+              </>
+            )}
+            {!publicKey && !slipTooBig && (
               <p>Connect a wallet to place this slip.</p>
             )}
           </div>
