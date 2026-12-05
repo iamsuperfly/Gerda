@@ -11,6 +11,9 @@ import {
   HOUSE_MAX_PAYOUT_USDC,
   MODE_HOUSE,
   baseUnitsToUsdc,
+  assetForFeedIdHex,
+  ETH_USD_FEED_ID_HEX,
+  SOL_USD_FEED_ID_HEX,
   cashOutIx,
   cashOutMultiIx,
   claimIx,
@@ -24,6 +27,7 @@ import {
   fetchWalletUsdcBalance,
   marketPda,
   microUsdToUsd,
+  pushFeedAccountForAsset,
   multiPda,
   placeBetIx,
   placeMultiBetIx,
@@ -40,9 +44,10 @@ import {
   marketIdFor,
   questionFor,
   roundThresholdUsd,
+  seriesForAsset,
 } from './lib/recurring';
-import { fetchLiveSolPrice, type LivePrice } from './lib/pyth';
-import { cappedPayoutFor, cashOutFor, formatOdds, houseOdds, isPayoutCapped, payoutFor } from './lib/houseOdds';
+import { fetchLiveEthPrice, fetchLivePrice, type LivePrice } from './lib/pyth';
+import { cappedPayoutFor, cashOutFor, formatOdds, houseOdds, isPayoutCapped, payoutFor, sigmaForAsset } from './lib/houseOdds';
 import {
   MULTI_MAX_LEGS,
   MULTI_MAX_PAYOUT_USDC,
@@ -104,19 +109,29 @@ import {
   type SignedIn,
 } from './lib/auth';
 
-// All eight series the keeper creates, house and parimutuel,
-// 30m, 1h, 4h, 1d. The picker only shows the four house series,
-// but a wallet can have bets in any of the eight, so the repair
-// scan below walks all of them.
-const ALL_SERIES: { label: string; seconds: number; baseId: number }[] = [
-  { label: '30m', seconds: 1800, baseId: 1000000 },
-  { label: '1h', seconds: 3600, baseId: 2000000 },
-  { label: '4h', seconds: 14400, baseId: 3000000 },
-  { label: '1d', seconds: 86400, baseId: 4000000 },
-  { label: '30m', seconds: 1800, baseId: 5000000 },
-  { label: '1h', seconds: 3600, baseId: 6000000 },
-  { label: '4h', seconds: 14400, baseId: 7000000 },
-  { label: '1d', seconds: 86400, baseId: 8000000 },
+// All sixteen series the keeper creates, house and parimutuel,
+// 30m, 1h, 4h, 1d, SOL and ETH. The picker only shows the four
+// house series of the picked asset, but a wallet can have bets
+// in any of the sixteen, so the repair scan below walks all of
+// them. ETH series, 5 Dec 2026, step 6, ETH first: parimutuel
+// 11000000 to 14000000, house 15000000 to 18000000.
+const ALL_SERIES: { label: string; seconds: number; baseId: number; asset: string }[] = [
+  { label: '30m', seconds: 1800, baseId: 1000000, asset: 'SOL' },
+  { label: '1h', seconds: 3600, baseId: 2000000, asset: 'SOL' },
+  { label: '4h', seconds: 14400, baseId: 3000000, asset: 'SOL' },
+  { label: '1d', seconds: 86400, baseId: 4000000, asset: 'SOL' },
+  { label: '30m', seconds: 1800, baseId: 5000000, asset: 'SOL' },
+  { label: '1h', seconds: 3600, baseId: 6000000, asset: 'SOL' },
+  { label: '4h', seconds: 14400, baseId: 7000000, asset: 'SOL' },
+  { label: '1d', seconds: 86400, baseId: 8000000, asset: 'SOL' },
+  { label: '30m', seconds: 1800, baseId: 11000000, asset: 'ETH' },
+  { label: '1h', seconds: 3600, baseId: 12000000, asset: 'ETH' },
+  { label: '4h', seconds: 14400, baseId: 13000000, asset: 'ETH' },
+  { label: '1d', seconds: 86400, baseId: 14000000, asset: 'ETH' },
+  { label: '30m', seconds: 1800, baseId: 15000000, asset: 'ETH' },
+  { label: '1h', seconds: 3600, baseId: 16000000, asset: 'ETH' },
+  { label: '4h', seconds: 14400, baseId: 17000000, asset: 'ETH' },
+  { label: '1d', seconds: 86400, baseId: 18000000, asset: 'ETH' },
 ];
 
 type FoundBet = {
@@ -209,14 +224,25 @@ async function scanSeriesBets(
 
 function labelForMarketId(marketId: number): string {
   const base = Math.floor(marketId / 1000000) * 1000000;
-  const idx = base >= 5000000 ? (base - 5000000) / 1000000 : (base - 1000000) / 1000000;
-  return ['30m', '1h', '4h', '1d'][Math.min(3, Math.max(0, idx))];
+  const labels: Record<number, string> = {
+    1000000: '30m', 2000000: '1h', 3000000: '4h', 4000000: '1d',
+    5000000: '30m', 6000000: '1h', 7000000: '4h', 8000000: '1d',
+    11000000: '30m', 12000000: '1h', 13000000: '4h', 14000000: '1d',
+    15000000: '30m', 16000000: '1h', 17000000: '4h', 18000000: '1d',
+  };
+  return labels[base] ?? '30m';
+}
+
+/** Asset for a market id, same rule as the program. */
+function assetForMarketId(marketId: number): string {
+  return marketId >= 11_000_000 && marketId <= 18_999_999 ? 'ETH' : 'SOL';
 }
 
 function betInputFor(found: FoundBet): BetInput {
   return {
     market_address: found.address.toBase58(),
     market_id: found.marketId,
+    asset: assetForMarketId(found.marketId),
     series: labelForMarketId(found.marketId),
     mode: found.market.mode,
     side: found.position.side,
@@ -242,7 +268,16 @@ function formatTimeLeft(secs: number): string {
 export default function App() {
   const { connection } = useConnection();
   const { publicKey, sendTransaction, signMessage } = useWallet();
-  const [livePrice, setLivePrice] = useState<LivePrice | null>(null);
+  // Asset picker, SOL or ETH, default SOL. Everything below
+  // follows the pick: live price, threshold, market list, odds.
+  // Multi slips can still mix both assets, a leg keeps its own
+  // asset, the picker only chooses what the main market shows.
+  const [asset, setAsset] = useState<'SOL' | 'ETH'>('SOL');
+  const [liveSolPrice, setLiveSolPrice] = useState<LivePrice | null>(null);
+  const [liveEthPrice, setLiveEthPrice] = useState<LivePrice | null>(null);
+  // Live price of the picked asset. Both assets are fetched, so
+  // a multi slip with legs in both still prices each leg live.
+  const livePrice = asset === 'ETH' ? liveEthPrice : liveSolPrice;
   const [priceError, setPriceError] = useState('');
   const [sentiment, setSentiment] = useState<Sentiment | null>(null);
   const [sentimentSamples, setSentimentSamples] = useState<SentimentSample[]>(() =>
@@ -375,12 +410,13 @@ export default function App() {
   const [nowSecs, setNowSecs] = useState(Math.floor(Date.now() / 1000));
   const loadInFlight = useRef(false);
 
-  const series = SERIES[duration];
+  const assetSeries = seriesForAsset(asset);
+  const series = assetSeries[duration] ?? SERIES[duration];
   const seriesClose = closeTsFor(series, nowSecs);
   const previewThreshold = livePrice ? roundThresholdUsd(livePrice.priceUsd) : null;
   const previewQuestion = previewThreshold !== null
     ? questionFor(series, previewThreshold)
-    : `Will SOL close above the live price in ${series.label}?`;
+    : `Will ${asset} close above the live price in ${series.label}?`;
 
   // marketId is a bigint that only changes when the epoch
   // rolls, so the market address below is stable for the whole epoch.
@@ -448,10 +484,14 @@ export default function App() {
     let stop = false;
     const tick = async () => {
       try {
-        const price = await fetchLiveSolPrice(connection);
+        const [sol, eth] = await Promise.all([
+          fetchLivePrice('SOL', connection),
+          fetchLiveEthPrice(connection),
+        ]);
         if (stop) return;
-        if (price) {
-          setLivePrice(price);
+        if (sol) setLiveSolPrice(sol);
+        if (eth) setLiveEthPrice(eth);
+        if (sol || eth) {
           setPriceError('');
         } else {
           setPriceError('Live price is unavailable right now, retrying.');
@@ -724,8 +764,9 @@ export default function App() {
           const stubMarket = {
             address: addr,
             creator: KEEPER_CREATOR,
-            question: `Will SOL close above $${row.threshold_usd.toFixed(2)} in ${row.series}?`,
+            question: `Will ${row.asset ?? 'SOL'} close above $${row.threshold_usd.toFixed(2)} in ${row.series}?`,
             thresholdMicroUsd: BigInt(Math.round(row.threshold_usd * 1000000)),
+            feedIdHex: (row.asset ?? 'SOL') === 'ETH' ? ETH_USD_FEED_ID_HEX : SOL_USD_FEED_ID_HEX,
             closeTs: BigInt(row.close_ts),
             settleDeadline: BigInt(row.close_ts + 600),
             graceDeadline: BigInt(row.close_ts + 7 * 24 * 3600),
@@ -796,6 +837,7 @@ export default function App() {
                   {
                     market_address: addr,
                     market_id: item.row.market_id,
+                    asset: item.row.asset ?? 'SOL',
                     series: item.row.series,
                     mode: item.row.mode,
                     side: item.row.side,
@@ -1161,6 +1203,7 @@ export default function App() {
       const bet: BetInput = {
         market_address: market.address.toBase58(),
         market_id: Number(marketId),
+        asset: market ? assetForFeedIdHex(market.feedIdHex) : asset,
         series: series.label,
         mode: market.mode,
         side: betSide,
@@ -1195,12 +1238,13 @@ export default function App() {
       marketId: l.market_id,
       series: l.series,
       side: l.side,
+      asset: l.asset ?? 'SOL',
       odds: l.locked_odds_milli !== null && l.locked_odds_milli !== undefined
         ? l.locked_odds_milli / 1000
         : 1.9,
       thresholdUsd: l.threshold_usd,
       closeTs: l.close_ts,
-      question: `Will SOL close above $${l.threshold_usd.toFixed(2)} in ${l.series}?`,
+      question: `Will ${l.asset ?? 'SOL'} close above $${l.threshold_usd.toFixed(2)} in ${l.series}?`,
     }));
     setSlipLegs(legs);
     setMultiStake(String(sharedBet.stake_usdc));
@@ -1242,6 +1286,7 @@ export default function App() {
       marketId: Number(marketId),
       series: series.label,
       side,
+      asset: assetForFeedIdHex(market.feedIdHex),
       odds,
       thresholdUsd: Number(market.thresholdMicroUsd) / 1000000,
       closeTs: Number(market.closeTs),
@@ -1311,6 +1356,7 @@ export default function App() {
       const bet: BetInput = {
         market_address: market.address.toBase58(),
         market_id: Number(marketId),
+        asset: assetForFeedIdHex(market.feedIdHex),
         series: series.label,
         mode: market.mode,
         side: position.side,
@@ -1354,6 +1400,7 @@ export default function App() {
           return {
             market_address: l.market.toBase58(),
             market_id: slip ? slip.marketId : 0,
+            asset: slip ? (slip.asset ?? 'SOL') : 'SOL',
             series: slip ? slip.series : '',
             side: l.side,
             locked_odds_milli: l.lockedOddsMilli > 0 ? l.lockedOddsMilli : null,
@@ -1395,6 +1442,7 @@ export default function App() {
         legs: row.legs.map((l) => ({
           market_address: l.market_address,
           market_id: l.market_id,
+          asset: l.asset ?? 'SOL',
           series: l.series,
           side: l.side,
           locked_odds_milli: l.locked_odds_milli,
@@ -1560,6 +1608,7 @@ export default function App() {
     setBusy('Settle');
     setNotice('Waiting for the closing price, this can take up to a minute.');
     try {
+      const feedAccount = pushFeedAccountForAsset(assetForFeedIdHex(targetMarket.feedIdHex));
       const fresh = await waitForFreshPythPrice(
         connection,
         Number(targetMarket.closeTs),
@@ -1568,13 +1617,15 @@ export default function App() {
             setNotice('Waiting for the closing price, this can take up to a minute.');
           }
         },
+        feedAccount,
+        targetMarket.feedIdHex,
       );
       if (!fresh) {
         setNotice('Closing price is not ready yet, try again in a moment.');
         return;
       }
       setNotice('Closing price is ready, settling the market.');
-      const tx = new Transaction().add(resolveIx(publicKey, targetMarket.address));
+      const tx = new Transaction().add(resolveIx(publicKey, targetMarket.address, feedAccount));
       const sig = await sendTransaction(tx, connection);
       await confirmTransactionHttps(connection, sig);
       setNotice('Settle confirmed.');
@@ -1619,6 +1670,11 @@ export default function App() {
   // with money flow, and with the sentiment shift for this series
   // window, see houseOdds.ts section 2.6.
   const sentimentDelta = sentimentShift !== null ? sentimentShift.delta : 0;
+  // The market asset is the authority, read from the market feed
+  // id, never from the picker alone. SOL sigma 0.030, ETH 0.010,
+  // same values as the program, so the preview matches the odds
+  // the program locks at bet time.
+  const marketAsset = market ? assetForFeedIdHex(market.feedIdHex) : asset;
   const house = livePrice && threshold !== null && timeLeft > 0
     ? houseOdds({
         livePriceUsd: livePrice.priceUsd,
@@ -1627,6 +1683,7 @@ export default function App() {
         totalYesUsdc: market ? Number(market.totalYes) / 1000000 : 0,
         totalNoUsdc: market ? Number(market.totalNo) / 1000000 : 0,
         sentimentDelta,
+        sigmaUsd: sigmaForAsset(marketAsset),
       })
     : null;
   const betAmountNum = Number.parseFloat(betAmount) || 0;
@@ -1655,6 +1712,7 @@ export default function App() {
           timeLeftSecs: timeLeft,
           totalYesUsdc: Math.max(0, Number(market.totalYes) / 1000000 - (position.side === SIDE_YES ? positionStakeUsdc : 0)),
           totalNoUsdc: Math.max(0, Number(market.totalNo) / 1000000 - (position.side === SIDE_NO ? positionStakeUsdc : 0)),
+          sigmaUsd: sigmaForAsset(marketAsset),
         })
       : null;
   const positionCurrentOdds =
@@ -1728,8 +1786,8 @@ export default function App() {
     slipStakeOk &&
     !busy;
   const tapeText = livePrice
-    ? `SOL $${livePrice.priceUsd.toFixed(2)}${pctText ? ` (${pctText})` : ''}  |  YES ${yesOdds}%  |  NO ${noOdds}%  |  THRESHOLD $${threshold !== null ? threshold.toFixed(2) : '?'}  |  CLOSES IN ${formatTimeLeft(timeLeft)}  |  `
-    : `${priceError || 'LOADING LIVE SOL PRICE'}  |  `;
+    ? `${asset} $${livePrice.priceUsd.toFixed(2)}${pctText ? ` (${pctText})` : ''}  |  YES ${yesOdds}%  |  NO ${noOdds}%  |  THRESHOLD $${threshold !== null ? threshold.toFixed(2) : '?'}  |  CLOSES IN ${formatTimeLeft(timeLeft)}  |  `
+    : `${priceError || `LOADING LIVE ${asset} PRICE`}  |  `;
 
   // A multi slip with no picks is a broken save, never show
   // it in My bets, no Claim or Share for a 0-pick slip.
@@ -1939,15 +1997,23 @@ export default function App() {
             const multiCurrentOdds = legs.map(({ leg, market: legMarket }, i) => {
               if (results[i] === 'won' || results[i] === 'void') return 1;
               if (results[i] === 'lost') return null;
-              if (!legMarket || !livePrice) return null;
+              if (!legMarket) return null;
+              // Each leg is priced with its own asset price and
+              // its own sigma, so a mixed SOL and ETH slip prices
+              // each leg right. The leg asset comes from the saved
+              // row, old rows without it are SOL.
+              const legAsset = leg.asset ?? 'SOL';
+              const legPrice = legAsset === 'ETH' ? liveEthPrice : liveSolPrice;
+              if (!legPrice) return null;
               const timeLeftLeg = Number(legMarket.closeTs) - nowSecs;
               if (timeLeftLeg <= 0) return null;
               const o = houseOdds({
-                livePriceUsd: livePrice.priceUsd,
+                livePriceUsd: legPrice.priceUsd,
                 thresholdUsd: Number(legMarket.thresholdMicroUsd) / 1000000,
                 timeLeftSecs: timeLeftLeg,
                 totalYesUsdc: Math.max(0, Number(legMarket.totalYes) / 1000000 - (leg.side === SIDE_YES ? row.stake_usdc : 0)),
                 totalNoUsdc: Math.max(0, Number(legMarket.totalNo) / 1000000 - (leg.side === SIDE_NO ? row.stake_usdc : 0)),
+                sigmaUsd: sigmaForAsset(legAsset),
               });
               return leg.side === SIDE_YES ? o.yesOdds : o.noOdds;
             });
@@ -1974,7 +2040,7 @@ export default function App() {
                     nowSecs <= Number(legMarket.closeTs) + RESOLVE_WINDOW;
                   return (
                     <div key={leg.market_address}>
-                      <p>Will SOL close above ${leg.threshold_usd.toFixed(2)} in {leg.series}? {leg.side === SIDE_YES ? 'Yes' : 'No'} {leg.locked_odds_milli !== null && leg.locked_odds_milli !== undefined ? formatOdds(leg.locked_odds_milli / 1000) : ''} · {results[i] === 'won' ? 'Won' : results[i] === 'lost' ? 'Lost' : results[i] === 'void' ? 'Void, market cancelled' : 'Waiting for result'}</p>
+                      <p>Will {leg.asset ?? 'SOL'} close above ${leg.threshold_usd.toFixed(2)} in {leg.series}? {leg.side === SIDE_YES ? 'Yes' : 'No'} {leg.locked_odds_milli !== null && leg.locked_odds_milli !== undefined ? formatOdds(leg.locked_odds_milli / 1000) : ''} · {results[i] === 'won' ? 'Won' : results[i] === 'lost' ? 'Lost' : results[i] === 'void' ? 'Void, market cancelled' : 'Waiting for result'}</p>
                       {legCanSettle && legMarket && (
                         <button className="btn" disabled={!publicKey || !!busy} onClick={() => resolveMarket(legMarket)}>Settle</button>
                       )}
@@ -2013,6 +2079,7 @@ export default function App() {
                                     publicKey!,
                                     new PublicKey(row.multi_address),
                                     row.legs.map((l) => new PublicKey(l.market_address)),
+                                    row.legs.map((l) => pushFeedAccountForAsset(l.asset ?? 'SOL')),
                                   ),
                                 );
                                 return tx;
@@ -2094,18 +2161,18 @@ export default function App() {
       <div className="evidence">
         <span className="dot" />LIVE{' '}
         {livePrice ? (
-          <>SOL <b>${livePrice.priceUsd.toFixed(2)}</b>{pctText ? <> <span className={pctClass}>{pctText}</span></> : null} via {livePrice.source}</>
+          <>{asset} <b>${livePrice.priceUsd.toFixed(2)}</b>{pctText ? <> <span className={pctClass}>{pctText}</span></> : null} via {livePrice.source}</>
         ) : (
           <>{priceError || 'loading live price'}</>
         )}
-        <br />Pick a time, the market is already there. <b>{displayQuestion}</b>
+        <br />Pick a time. The next market starts at the live price when it opens. <b>{displayQuestion}</b>
       </div>
 
       <h1 className="hero">{displayQuestion} <em>Every price leaves a trail.</em></h1>
       <p className="lede">Gerda is a yes or no prediction market. Pick a time, bet on the outcome, Gerda settles the market when it closes, winners are paid their stake times the odds they bet at.</p>
 
       <div className="steps">
-        <div className="step"><div className="num">01</div><div className="t">Pick a time</div><p>30 minutes, 1 hour, 4 hours or 1 day. The market is already there.</p></div>
+        <div className="step"><div className="num">01</div><div className="t">Pick a time</div><p>30 minutes, 1 hour, 4 hours or 1 day. The next market starts at the live price when it opens.</p></div>
         <div className="step"><div className="num">02</div><div className="t">Bet Yes or No</div><p>Odds move with price, time, money flow and sentiment.</p></div>
         <div className="step"><div className="num">03</div><div className="t">Claim your share</div><p>Winners are paid their stake times the odds they bet at. Losers get nothing back.</p></div>
       </div>
@@ -2132,7 +2199,7 @@ export default function App() {
               <h2>Shared multi bet</h2>
               <p>{sharedBet.legs.length} picks · Total odds {sharedBet.combined_odds_milli ? formatOdds(sharedBet.combined_odds_milli / 1000) : ''} · Stake {sharedBet.stake_usdc.toFixed(2)} USDC{sharedBet.capped_payout_usdc !== null && sharedBet.capped_payout_usdc !== undefined ? ` · You could win ${sharedBet.capped_payout_usdc.toFixed(2)} USDC` : ''} if all picks win.</p>
               {sharedBet.legs.map((l) => (
-                <p key={l.market_address}>Will SOL close above ${l.threshold_usd.toFixed(2)} in {l.series}? {l.side === SIDE_YES ? 'Yes' : 'No'} {l.locked_odds_milli !== null && l.locked_odds_milli !== undefined ? formatOdds(l.locked_odds_milli / 1000) : ''} · Closes {new Date(l.close_ts * 1000).toLocaleString()}</p>
+                <p key={l.market_address}>Will {l.asset ?? 'SOL'} close above ${l.threshold_usd.toFixed(2)} in {l.series}? {l.side === SIDE_YES ? 'Yes' : 'No'} {l.locked_odds_milli !== null && l.locked_odds_milli !== undefined ? formatOdds(l.locked_odds_milli / 1000) : ''} · Closes {new Date(l.close_ts * 1000).toLocaleString()}</p>
               ))}
               <button className="btn" type="button" onClick={clearSharedBet}>Close</button>
               {!sharedMultiExpired && (
@@ -2185,9 +2252,22 @@ export default function App() {
       <div className="desktop-grid">
       <div className="col-main">
       <section className="card" id="pick">
-        <h2>Pick a time</h2>
+        <h2>Pick a market</h2>
         <div className="sidegrid">
-          {SERIES.map((s, i) => (
+          {(['SOL', 'ETH'] as const).map((a) => (
+            <button
+              key={a}
+              type="button"
+              className={`side ${a === asset ? 'yes' : 'off'}`}
+              onClick={() => setAsset(a)}
+            >
+              {a}
+            </button>
+          ))}
+        </div>
+        <h2 style={{ marginTop: 16 }}>Pick a time</h2>
+        <div className="sidegrid">
+          {assetSeries.map((s, i) => (
             <button
               key={s.label}
               type="button"
@@ -2209,7 +2289,7 @@ export default function App() {
       </div>
 
       <section className="pricecard">
-        <div className="lbl">LIVE SOL PRICE</div>
+        <div className="lbl">LIVE {asset} PRICE</div>
         {livePrice ? (
           <div className="price">${livePrice.priceUsd.toFixed(2)}{pctText ? <span className={pctClass}> {pctText}</span> : null}</div>
         ) : (
@@ -2293,6 +2373,7 @@ export default function App() {
                     betSide,
                     usdcToBaseUnits(betAmount),
                     market.mode,
+                    pushFeedAccountForAsset(marketAsset),
                   ),
                 );
                 return tx;
@@ -2348,7 +2429,7 @@ export default function App() {
                   onClick={() => {
                     const id = BigInt(Date.now()) * 1000n + BigInt(Math.floor(Math.random() * 1000));
                     placedMultiId.current = id;
-                    const legs = liveSlipLegs.map((l) => ({ market: new PublicKey(l.marketAddress), side: l.side }));
+                    const legs = liveSlipLegs.map((l) => ({ market: new PublicKey(l.marketAddress), side: l.side, feedAccount: pushFeedAccountForAsset(l.asset ?? 'SOL') }));
                     run('Place multi bet', async () => {
                       const tx = new Transaction().add(
                         await placeMultiBetIx(publicKey!, id, usdcToBaseUnits(multiStake), legs),
@@ -2386,7 +2467,7 @@ export default function App() {
                 onClick={() =>
                   run('Cash out', async () => {
                     const tx = new Transaction().add(
-                      await cashOutIx(publicKey!, market.address),
+                      await cashOutIx(publicKey!, market.address, pushFeedAccountForAsset(marketAsset)),
                     );
                     return tx;
                   })

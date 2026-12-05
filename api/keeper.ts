@@ -45,6 +45,11 @@ const PROGRAM_ID = new PublicKey('13NXgDuZUdnjrRcmbDhQUhcoa6fGBcjr8dKh7HfvCpjv')
 const USDC_MINT = new PublicKey('4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU');
 const PYTH_FEED_ACCOUNT = new PublicKey('7UVimffxr9ow1uXYxsr4LHAcV58mLzhmwaeKvJ1pjLiE');
 const PYTH_FEED_ID_HEX = 'ef0d8b6fda2ceba41da15d4095d1da392a0d2f8ed0c6c7bc0f4cfac8c280b56d';
+// ETH/USD sponsored push-feed account, shard 0, derived with
+// Pyth's own SDK rule and verified live on devnet 5 Dec 2026,
+// Step 0, see RUN_LOG.md.
+const PYTH_ETH_FEED_ACCOUNT = new PublicKey('42amVS4KgzR9rA28tkVYqVXjq9Qa8dcZQMbH5EYFX6XC');
+const PYTH_ETH_FEED_ID_HEX = 'ff61491a931112ddf1bd8147cd1b641375f79f5825126d665480874634fd0ace';
 const SETTLE_WINDOW_SECS = 600;
 const SITE_URL = process.env.GERDA_SITE_URL || 'https://gerda-gold.vercel.app';
 // Whole pass budget, under cron-job.org's 30 second cap.
@@ -53,18 +58,32 @@ const PASS_BUDGET_MS = 25_000;
 const PYTH_WAIT_POLLS = 4;
 const PYTH_WAIT_MS = 5_000;
 
+// ETH series, 5 Dec 2026, step 6, ETH first. ETH parimutuel
+// bases 11000000 to 14000000, ETH house bases 15000000 to
+// 18000000, same ranges as the program, feed_id_for_market_id
+// in state.rs. One shared pool for both assets, same as the
+// design: the pool does not care which asset a bet was on.
+// Rounding is 2 decimals for ETH, same as SOL.
 const SERIES = [
-  { label: '30m', seconds: 1800, baseId: 1000000, mode: 0 },
-  { label: '1h', seconds: 3600, baseId: 2000000, mode: 0 },
-  { label: '4h', seconds: 14400, baseId: 3000000, mode: 0 },
-  { label: '1d', seconds: 86400, baseId: 4000000, mode: 0 },
+  { label: '30m', seconds: 1800, baseId: 1000000, mode: 0, asset: 'SOL', feedAccount: PYTH_FEED_ACCOUNT, feedIdHex: PYTH_FEED_ID_HEX },
+  { label: '1h', seconds: 3600, baseId: 2000000, mode: 0, asset: 'SOL', feedAccount: PYTH_FEED_ACCOUNT, feedIdHex: PYTH_FEED_ID_HEX },
+  { label: '4h', seconds: 14400, baseId: 3000000, mode: 0, asset: 'SOL', feedAccount: PYTH_FEED_ACCOUNT, feedIdHex: PYTH_FEED_ID_HEX },
+  { label: '1d', seconds: 86400, baseId: 4000000, mode: 0, asset: 'SOL', feedAccount: PYTH_FEED_ACCOUNT, feedIdHex: PYTH_FEED_ID_HEX },
+  { label: '30m', seconds: 1800, baseId: 11000000, mode: 0, asset: 'ETH', feedAccount: PYTH_ETH_FEED_ACCOUNT, feedIdHex: PYTH_ETH_FEED_ID_HEX },
+  { label: '1h', seconds: 3600, baseId: 12000000, mode: 0, asset: 'ETH', feedAccount: PYTH_ETH_FEED_ACCOUNT, feedIdHex: PYTH_ETH_FEED_ID_HEX },
+  { label: '4h', seconds: 14400, baseId: 13000000, mode: 0, asset: 'ETH', feedAccount: PYTH_ETH_FEED_ACCOUNT, feedIdHex: PYTH_ETH_FEED_ID_HEX },
+  { label: '1d', seconds: 86400, baseId: 14000000, mode: 0, asset: 'ETH', feedAccount: PYTH_ETH_FEED_ACCOUNT, feedIdHex: PYTH_ETH_FEED_ID_HEX },
 ];
 
 const HOUSE_SERIES = [
-  { label: '30m', seconds: 1800, baseId: 5000000, mode: 1 },
-  { label: '1h', seconds: 3600, baseId: 6000000, mode: 1 },
-  { label: '4h', seconds: 14400, baseId: 7000000, mode: 1 },
-  { label: '1d', seconds: 86400, baseId: 8000000, mode: 1 },
+  { label: '30m', seconds: 1800, baseId: 5000000, mode: 1, asset: 'SOL', feedAccount: PYTH_FEED_ACCOUNT, feedIdHex: PYTH_FEED_ID_HEX },
+  { label: '1h', seconds: 3600, baseId: 6000000, mode: 1, asset: 'SOL', feedAccount: PYTH_FEED_ACCOUNT, feedIdHex: PYTH_FEED_ID_HEX },
+  { label: '4h', seconds: 14400, baseId: 7000000, mode: 1, asset: 'SOL', feedAccount: PYTH_FEED_ACCOUNT, feedIdHex: PYTH_FEED_ID_HEX },
+  { label: '1d', seconds: 86400, baseId: 8000000, mode: 1, asset: 'SOL', feedAccount: PYTH_FEED_ACCOUNT, feedIdHex: PYTH_FEED_ID_HEX },
+  { label: '30m', seconds: 1800, baseId: 15000000, mode: 1, asset: 'ETH', feedAccount: PYTH_ETH_FEED_ACCOUNT, feedIdHex: PYTH_ETH_FEED_ID_HEX },
+  { label: '1h', seconds: 3600, baseId: 16000000, mode: 1, asset: 'ETH', feedAccount: PYTH_ETH_FEED_ACCOUNT, feedIdHex: PYTH_ETH_FEED_ID_HEX },
+  { label: '4h', seconds: 14400, baseId: 17000000, mode: 1, asset: 'ETH', feedAccount: PYTH_ETH_FEED_ACCOUNT, feedIdHex: PYTH_ETH_FEED_ID_HEX },
+  { label: '1d', seconds: 86400, baseId: 18000000, mode: 1, asset: 'ETH', feedAccount: PYTH_ETH_FEED_ACCOUNT, feedIdHex: PYTH_ETH_FEED_ID_HEX },
 ];
 
 const HOUSE_ENABLED = true;
@@ -176,13 +195,13 @@ function createMarketIx(
   });
 }
 
-function resolveIx(resolver: PublicKey, market: PublicKey): TransactionInstruction {
+function resolveIx(resolver: PublicKey, market: PublicKey, feedAccount: PublicKey = PYTH_FEED_ACCOUNT): TransactionInstruction {
   return new TransactionInstruction({
     programId: PROGRAM_ID,
     keys: [
       { pubkey: resolver, isSigner: true, isWritable: true },
       { pubkey: market, isSigner: false, isWritable: true },
-      { pubkey: PYTH_FEED_ACCOUNT, isSigner: false, isWritable: false },
+      { pubkey: feedAccount, isSigner: false, isWritable: false },
     ],
     data: instructionData(2),
   });
@@ -198,13 +217,13 @@ function decodeMarket(data: Uint8Array): any {
   };
 }
 
-function parsePythPrice(data: Uint8Array): any {
+function parsePythPrice(data: Uint8Array, feedIdHex: string = PYTH_FEED_ID_HEX): any {
   const buf = Buffer.from(data);
   if (buf.length < 134) return null;
   if (buf.subarray(0, 8).toString('hex') !== '22f123639d7ef4cd') return null;
   if (buf[40] !== 1) return null;
   const off = 41;
-  if (buf.subarray(off, off + 32).toString('hex') !== PYTH_FEED_ID_HEX) return null;
+  if (buf.subarray(off, off + 32).toString('hex') !== feedIdHex) return null;
   const price = buf.readBigInt64LE(off + 32);
   const exponent = buf.readInt32LE(off + 48);
   const publishTime = Number(buf.readBigInt64LE(off + 52));
@@ -275,11 +294,11 @@ export default async function handler(req: any, res: any): Promise<void> {
     throw new Error(`${label} sent but not confirmed in time`);
   }
 
-  async function waitForFreshPythPrice(connection: Connection, closeTs: number): Promise<boolean> {
+  async function waitForFreshPythPrice(connection: Connection, closeTs: number, feedAccount: PublicKey = PYTH_FEED_ACCOUNT, feedIdHex: string = PYTH_FEED_ID_HEX): Promise<boolean> {
     for (let i = 0; i < PYTH_WAIT_POLLS; i++) {
       if (timeLeft() < 8000) return false;
-      const feedInfo = await connection.getAccountInfo(PYTH_FEED_ACCOUNT);
-      const live = feedInfo ? parsePythPrice(feedInfo.data) : null;
+      const feedInfo = await connection.getAccountInfo(feedAccount);
+      const live = feedInfo ? parsePythPrice(feedInfo.data, feedIdHex) : null;
       if (live && live.publishTime >= closeTs) return true;
       if (i < PYTH_WAIT_POLLS - 1) await sleep(PYTH_WAIT_MS);
     }
@@ -349,11 +368,18 @@ export default async function handler(req: any, res: any): Promise<void> {
     const balance = await connection.getBalance(keeper.publicKey);
     log({ keeper: keeper.publicKey.toBase58(), balanceLamports: balance, balanceSol: balance / 1e9, now });
 
+    // Live price per asset, fetched once per pass. SOL failing
+    // aborts the pass, as before. ETH failing only skips the ETH
+    // series, so a stale ETH feed never stops SOL markets.
     const feedInfo = await connection.getAccountInfo(PYTH_FEED_ACCOUNT);
-    const live = feedInfo ? parsePythPrice(feedInfo.data) : null;
+    const live = feedInfo ? parsePythPrice(feedInfo.data, PYTH_FEED_ID_HEX) : null;
     if (!live) throw new Error('live SOL price unavailable, aborting this pass');
-    const thresholdUsd = Math.max(0.01, Math.round(live.priceUsd * 100) / 100);
-    log({ livePriceUsd: live.priceUsd, thresholdUsd, publishTime: live.publishTime });
+    const ethFeedInfo = await connection.getAccountInfo(PYTH_ETH_FEED_ACCOUNT);
+    const ethLive = ethFeedInfo ? parsePythPrice(ethFeedInfo.data, PYTH_ETH_FEED_ID_HEX) : null;
+    if (!ethLive) log({ action: 'live ETH price unavailable, ETH series skipped this pass' });
+    const prices: Record<string, any> = { SOL: live, ETH: ethLive };
+    log({ livePriceUsd: live.priceUsd, thresholdUsd: Math.max(0.01, Math.round(live.priceUsd * 100) / 100), publishTime: live.publishTime });
+    if (ethLive) log({ asset: 'ETH', livePriceUsd: ethLive.priceUsd, thresholdUsd: Math.max(0.01, Math.round(ethLive.priceUsd * 100) / 100), publishTime: ethLive.publishTime });
 
     const activeSeries = HOUSE_ENABLED ? [...SERIES, ...HOUSE_SERIES] : SERIES;
     for (const series of activeSeries) {
@@ -361,10 +387,16 @@ export default async function handler(req: any, res: any): Promise<void> {
         skipped.push({ series: series.label, action: 'pass budget low, remaining series skipped' });
         break;
       }
+      const assetLive = prices[series.asset];
+      if (!assetLive) {
+        skipped.push({ series: series.label, asset: series.asset, id: series.baseId + Math.floor(now / series.seconds), action: 'skip, live price unavailable for this asset' });
+        continue;
+      }
+      const thresholdUsd = Math.max(0.01, Math.round(assetLive.priceUsd * 100) / 100);
       const epoch = Math.floor(now / series.seconds);
       const id = series.baseId + epoch;
       const closeTs = (epoch + 1) * series.seconds;
-      const question = `Will SOL close above $${thresholdUsd.toFixed(2)} in ${series.label}?`;
+      const question = `Will ${series.asset} close above $${thresholdUsd.toFixed(2)} in ${series.label}?`;
       const [market] = marketPda(keeper.publicKey, id);
       const info = await connection.getAccountInfo(market);
       if (info) {
@@ -380,10 +412,10 @@ export default async function handler(req: any, res: any): Promise<void> {
         try {
           const sig = await sendAndConfirmHttps(connection, tx, [keeper], 'CreateMarket');
           log({ series: series.label, id, action: 'created', question, closeTs, signature: sig });
-          created.push({ series: series.label, id, mode: series.mode, signature: sig });
+          created.push({ series: series.label, asset: series.asset, id, mode: series.mode, signature: sig });
         } catch (e: any) {
           if (String(e.message).includes('not confirmed in time')) {
-            created.push({ series: series.label, id, mode: series.mode, pending: true });
+            created.push({ series: series.label, asset: series.asset, id, mode: series.mode, pending: true });
           } else {
             errors.push(`CreateMarket ${series.label} ${id}: ${e.message}`);
             log({ series: series.label, id, action: 'create failed', error: String(e.message) });
@@ -413,17 +445,17 @@ export default async function handler(req: any, res: any): Promise<void> {
         skipped.push({ series: series.label, id: prevId, action: 'resolve skipped, pass budget low, next pass retries' });
         continue;
       }
-      const fresh = await waitForFreshPythPrice(connection, Number(prev.closeTs));
+      const fresh = await waitForFreshPythPrice(connection, Number(prev.closeTs), series.feedAccount, series.feedIdHex);
       if (!fresh) {
         log({ series: series.label, id: prevId, action: 'resolve skipped, closing price not ready yet, next pass retries' });
         skipped.push({ series: series.label, id: prevId, action: 'resolve skipped, closing price not ready yet' });
         continue;
       }
       try {
-        const tx = new Transaction().add(resolveIx(keeper.publicKey, prevMarket));
+        const tx = new Transaction().add(resolveIx(keeper.publicKey, prevMarket, series.feedAccount));
         const sig = await sendAndConfirmHttps(connection, tx, [keeper], 'Resolve');
         log({ series: series.label, id: prevId, action: 'resolved', signature: sig });
-        resolved.push({ series: series.label, id: prevId, signature: sig });
+        resolved.push({ series: series.label, asset: series.asset, id: prevId, signature: sig });
         await refreshSupabaseBets(keeper, prevMarket);
         // Multi slips with a leg on this market settle in
         // Supabase now, not only when the owner opens /profile.
@@ -436,7 +468,7 @@ export default async function handler(req: any, res: any): Promise<void> {
         }
       } catch (e: any) {
         if (String(e.message).includes('not confirmed in time')) {
-          resolved.push({ series: series.label, id: prevId, pending: true });
+          resolved.push({ series: series.label, asset: series.asset, id: prevId, pending: true });
         } else {
           errors.push(`Resolve ${series.label} ${prevId}: ${e.message}`);
           log({ series: series.label, id: prevId, action: 'resolve failed', error: String(e.message) });

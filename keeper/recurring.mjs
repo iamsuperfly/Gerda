@@ -50,24 +50,41 @@ const PROGRAM_ID = new PublicKey('13NXgDuZUdnjrRcmbDhQUhcoa6fGBcjr8dKh7HfvCpjv')
 const USDC_MINT = new PublicKey('4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU');
 const PYTH_FEED_ACCOUNT = new PublicKey('7UVimffxr9ow1uXYxsr4LHAcV58mLzhmwaeKvJ1pjLiE');
 const PYTH_FEED_ID_HEX = 'ef0d8b6fda2ceba41da15d4095d1da392a0d2f8ed0c6c7bc0f4cfac8c280b56d';
+// ETH/USD sponsored push-feed account, shard 0, verified live on
+// devnet 5 Dec 2026, Step 0, see RUN_LOG.md.
+const PYTH_ETH_FEED_ACCOUNT = new PublicKey('42amVS4KgzR9rA28tkVYqVXjq9Qa8dcZQMbH5EYFX6XC');
+const PYTH_ETH_FEED_ID_HEX = 'ff61491a931112ddf1bd8147cd1b641375f79f5825126d665480874634fd0ace';
 const SETTLE_WINDOW_SECS = 600;
 const SITE_URL = process.env.GERDA_SITE_URL || 'https://gerda-gold.vercel.app';
 
+// ETH series, 5 Dec 2026, step 6, ETH first. ETH parimutuel
+// bases 11000000 to 14000000, ETH house bases 15000000 to
+// 18000000, same ranges as the program, feed_id_for_market_id
+// in state.rs. One shared pool for both assets. Rounding is 2
+// decimals for ETH, same as SOL.
 const SERIES = [
-  { label: '30m', seconds: 1800, baseId: 1000000, mode: 0 },
-  { label: '1h', seconds: 3600, baseId: 2000000, mode: 0 },
-  { label: '4h', seconds: 14400, baseId: 3000000, mode: 0 },
-  { label: '1d', seconds: 86400, baseId: 4000000, mode: 0 },
+  { label: '30m', seconds: 1800, baseId: 1000000, mode: 0, asset: 'SOL', feedAccount: PYTH_FEED_ACCOUNT, feedIdHex: PYTH_FEED_ID_HEX },
+  { label: '1h', seconds: 3600, baseId: 2000000, mode: 0, asset: 'SOL', feedAccount: PYTH_FEED_ACCOUNT, feedIdHex: PYTH_FEED_ID_HEX },
+  { label: '4h', seconds: 14400, baseId: 3000000, mode: 0, asset: 'SOL', feedAccount: PYTH_FEED_ACCOUNT, feedIdHex: PYTH_FEED_ID_HEX },
+  { label: '1d', seconds: 86400, baseId: 4000000, mode: 0, asset: 'SOL', feedAccount: PYTH_FEED_ACCOUNT, feedIdHex: PYTH_FEED_ID_HEX },
+  { label: '30m', seconds: 1800, baseId: 11000000, mode: 0, asset: 'ETH', feedAccount: PYTH_ETH_FEED_ACCOUNT, feedIdHex: PYTH_ETH_FEED_ID_HEX },
+  { label: '1h', seconds: 3600, baseId: 12000000, mode: 0, asset: 'ETH', feedAccount: PYTH_ETH_FEED_ACCOUNT, feedIdHex: PYTH_ETH_FEED_ID_HEX },
+  { label: '4h', seconds: 14400, baseId: 13000000, mode: 0, asset: 'ETH', feedAccount: PYTH_ETH_FEED_ACCOUNT, feedIdHex: PYTH_ETH_FEED_ID_HEX },
+  { label: '1d', seconds: 86400, baseId: 14000000, mode: 0, asset: 'ETH', feedAccount: PYTH_ETH_FEED_ACCOUNT, feedIdHex: PYTH_ETH_FEED_ID_HEX },
 ];
 
 // House mode series, mode 1. Same durations, separate base ids so a
 // market is never mixed mode mid flight, and old parimutuel markets
 // settle parimutuel.
 const HOUSE_SERIES = [
-  { label: '30m', seconds: 1800, baseId: 5000000, mode: 1 },
-  { label: '1h', seconds: 3600, baseId: 6000000, mode: 1 },
-  { label: '4h', seconds: 14400, baseId: 7000000, mode: 1 },
-  { label: '1d', seconds: 86400, baseId: 8000000, mode: 1 },
+  { label: '30m', seconds: 1800, baseId: 5000000, mode: 1, asset: 'SOL', feedAccount: PYTH_FEED_ACCOUNT, feedIdHex: PYTH_FEED_ID_HEX },
+  { label: '1h', seconds: 3600, baseId: 6000000, mode: 1, asset: 'SOL', feedAccount: PYTH_FEED_ACCOUNT, feedIdHex: PYTH_FEED_ID_HEX },
+  { label: '4h', seconds: 14400, baseId: 7000000, mode: 1, asset: 'SOL', feedAccount: PYTH_FEED_ACCOUNT, feedIdHex: PYTH_FEED_ID_HEX },
+  { label: '1d', seconds: 86400, baseId: 8000000, mode: 1, asset: 'SOL', feedAccount: PYTH_FEED_ACCOUNT, feedIdHex: PYTH_FEED_ID_HEX },
+  { label: '30m', seconds: 1800, baseId: 15000000, mode: 1, asset: 'ETH', feedAccount: PYTH_ETH_FEED_ACCOUNT, feedIdHex: PYTH_ETH_FEED_ID_HEX },
+  { label: '1h', seconds: 3600, baseId: 16000000, mode: 1, asset: 'ETH', feedAccount: PYTH_ETH_FEED_ACCOUNT, feedIdHex: PYTH_ETH_FEED_ID_HEX },
+  { label: '4h', seconds: 14400, baseId: 17000000, mode: 1, asset: 'ETH', feedAccount: PYTH_ETH_FEED_ACCOUNT, feedIdHex: PYTH_ETH_FEED_ID_HEX },
+  { label: '1d', seconds: 86400, baseId: 18000000, mode: 1, asset: 'ETH', feedAccount: PYTH_ETH_FEED_ACCOUNT, feedIdHex: PYTH_ETH_FEED_ID_HEX },
 ];
 
 // Do not create house markets before the program redeploy. The old
@@ -156,13 +173,13 @@ function createMarketIx(creator, id, question, thresholdMicroUsd, closeTs, mode 
   });
 }
 
-function resolveIx(resolver, market) {
+function resolveIx(resolver, market, feedAccount = PYTH_FEED_ACCOUNT) {
   return new TransactionInstruction({
     programId: PROGRAM_ID,
     keys: [
       { pubkey: resolver, isSigner: true, isWritable: true },
       { pubkey: market, isSigner: false, isWritable: true },
-      { pubkey: PYTH_FEED_ACCOUNT, isSigner: false, isWritable: false },
+      { pubkey: feedAccount, isSigner: false, isWritable: false },
     ],
     data: instructionData(2),
   });
@@ -178,13 +195,13 @@ function decodeMarket(data) {
   };
 }
 
-function parsePythPrice(data) {
+function parsePythPrice(data, feedIdHex = PYTH_FEED_ID_HEX) {
   const buf = Buffer.from(data);
   if (buf.length < 134) return null;
   if (buf.subarray(0, 8).toString('hex') !== '22f123639d7ef4cd') return null;
   if (buf[40] !== 1) return null;
   const off = 41;
-  if (buf.subarray(off, off + 32).toString('hex') !== PYTH_FEED_ID_HEX) return null;
+  if (buf.subarray(off, off + 32).toString('hex') !== feedIdHex) return null;
   const price = buf.readBigInt64LE(off + 32);
   const exponent = buf.readInt32LE(off + 48);
   const publishTime = Number(buf.readBigInt64LE(off + 52));
@@ -210,15 +227,15 @@ async function sendAndConfirmHttps(connection, tx, signers, label) {
   throw new Error(`${label} confirmation timed out`);
 }
 
-async function waitForFreshPythPrice(connection, closeTs) {
+async function waitForFreshPythPrice(connection, closeTs, feedAccount = PYTH_FEED_ACCOUNT, feedIdHex = PYTH_FEED_ID_HEX) {
   // The program only accepts a Pyth price published inside
   // [close, close + 600s]. The push feed updates about every 30s, so
   // the price right after close is usually still from before close
   // and Resolve fails with OraclePriceTooOld. Wait for a fresh price
   // before sending, retry for up to 10 minutes.
   for (let i = 0; i < 120; i++) {
-    const feedInfo = await connection.getAccountInfo(PYTH_FEED_ACCOUNT);
-    const live = feedInfo ? parsePythPrice(feedInfo.data) : null;
+    const feedInfo = await connection.getAccountInfo(feedAccount);
+    const live = feedInfo ? parsePythPrice(feedInfo.data, feedIdHex) : null;
     if (live && live.publishTime >= closeTs) return true;
     await new Promise((r) => setTimeout(r, 5000));
   }
@@ -302,24 +319,37 @@ async function main() {
   const balance = await connection.getBalance(keeper.publicKey);
   log({ keeper: keeper.publicKey.toBase58(), balanceLamports: balance, balanceSol: balance / 1e9, dryRun, now });
 
+  // Live price per asset, fetched once per pass. SOL failing
+  // aborts the pass, as before. ETH failing only skips the ETH
+  // series, so a stale ETH feed never stops SOL markets.
   const feedInfo = await connection.getAccountInfo(PYTH_FEED_ACCOUNT);
-  const live = feedInfo ? parsePythPrice(feedInfo.data) : null;
+  const live = feedInfo ? parsePythPrice(feedInfo.data, PYTH_FEED_ID_HEX) : null;
   if (!live) {
     log({ error: 'live SOL price unavailable, aborting this pass' });
     process.exit(1);
   }
-  const thresholdUsd = Math.max(0.01, Math.round(live.priceUsd * 100) / 100);
-  log({ livePriceUsd: live.priceUsd, thresholdUsd, publishTime: live.publishTime });
+  const ethFeedInfo = await connection.getAccountInfo(PYTH_ETH_FEED_ACCOUNT);
+  const ethLive = ethFeedInfo ? parsePythPrice(ethFeedInfo.data, PYTH_ETH_FEED_ID_HEX) : null;
+  if (!ethLive) log({ action: 'live ETH price unavailable, ETH series skipped this pass' });
+  const prices = { SOL: live, ETH: ethLive };
+  log({ livePriceUsd: live.priceUsd, thresholdUsd: Math.max(0.01, Math.round(live.priceUsd * 100) / 100), publishTime: live.publishTime });
+  if (ethLive) log({ asset: 'ETH', livePriceUsd: ethLive.priceUsd, thresholdUsd: Math.max(0.01, Math.round(ethLive.priceUsd * 100) / 100), publishTime: ethLive.publishTime });
   // House markets stay off until HOUSE_ENABLED flips after the v2
   // program redeploy. Until then only the parimutuel series run.
   const activeSeries = HOUSE_ENABLED ? [...SERIES, ...HOUSE_SERIES] : SERIES;
-  log({ houseEnabled: HOUSE_ENABLED, series: activeSeries.map((s) => `${s.label}:${s.baseId}:mode${s.mode}`) });
+  log({ houseEnabled: HOUSE_ENABLED, series: activeSeries.map((s) => `${s.label}:${s.baseId}:mode${s.mode}:${s.asset}`) });
 
   for (const series of activeSeries) {
+    const assetLive = prices[series.asset];
+    if (!assetLive) {
+      log({ series: series.label, asset: series.asset, action: 'skip, live price unavailable for this asset' });
+      continue;
+    }
+    const thresholdUsd = Math.max(0.01, Math.round(assetLive.priceUsd * 100) / 100);
     const epoch = Math.floor(now / series.seconds);
     const id = series.baseId + epoch;
     const closeTs = (epoch + 1) * series.seconds;
-    const question = `Will SOL close above $${thresholdUsd.toFixed(2)} in ${series.label}?`;
+    const question = `Will ${series.asset} close above $${thresholdUsd.toFixed(2)} in ${series.label}?`;
     const [market] = marketPda(keeper.publicKey, id);
     const info = await connection.getAccountInfo(market);
     if (info) {
@@ -359,13 +389,13 @@ async function main() {
       log({ series: series.label, id: prevId, action: 'would resolve' });
       continue;
     }
-    const fresh = await waitForFreshPythPrice(connection, Number(prev.closeTs));
+    const fresh = await waitForFreshPythPrice(connection, Number(prev.closeTs), series.feedAccount, series.feedIdHex);
     if (!fresh) {
       log({ series: series.label, id: prevId, action: 'resolve skipped, closing price not ready yet' });
       continue;
     }
     try {
-      const tx = new Transaction().add(resolveIx(keeper.publicKey, prevMarket));
+      const tx = new Transaction().add(resolveIx(keeper.publicKey, prevMarket, series.feedAccount));
       const sig = await sendAndConfirmHttps(connection, tx, [keeper], 'Resolve');
       log({ series: series.label, id: prevId, action: 'resolved', signature: sig });
       await refreshSupabaseBets(keeper, prevMarket);

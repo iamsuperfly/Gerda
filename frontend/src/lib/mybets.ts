@@ -17,6 +17,9 @@ export interface BetRow {
   wallet_address: string;
   market_address: string;
   market_id: number;
+  // Asset of the bet, 'SOL' or 'ETH'. Null on rows saved before
+  // the asset column existed, which are all SOL.
+  asset?: string | null;
   series: string;
   mode: number;
   side: number;
@@ -108,6 +111,7 @@ export async function fetchMyBets(auth: ServerAuth): Promise<BetRow[] | null> {
 export interface BetInput {
   market_address: string;
   market_id: number;
+  asset?: string;
   series: string;
   mode: number;
   side: number;
@@ -181,6 +185,9 @@ export async function recordCashOut(
 export interface MultiLegRow {
   market_address: string;
   market_id: number;
+  // Asset of the leg, 'SOL' or 'ETH'. Null on rows saved before
+  // the asset column existed, which are all SOL.
+  asset?: string | null;
   series: string;
   side: number;
   locked_odds_milli: number | null;
@@ -215,6 +222,7 @@ export interface MultiBetInput {
   legs: {
     market_address: string;
     market_id: number;
+    asset?: string;
     series: string;
     side: number;
     locked_odds_milli: number | null;

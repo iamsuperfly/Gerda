@@ -424,6 +424,7 @@ async function createShare(wallet: string, bet: any, txSignature: unknown, posit
     const legsWithOdds = legs.map((leg: any) => ({
       market_address: leg.market_address,
       market_id: Number(leg.market_id),
+      asset: typeof leg.asset === 'string' && leg.asset === 'ETH' ? 'ETH' : 'SOL',
       series: typeof leg.series === 'string' ? leg.series : '',
       side: Number(leg.side),
       locked_odds_milli: lockedByMarket[leg.market_address] ?? leg.locked_odds_milli ?? null,
@@ -447,6 +448,7 @@ async function createShare(wallet: string, bet: any, txSignature: unknown, posit
         wallet_address: wallet,
         market_address: first.market_address,
         market_id: first.market_id,
+        asset: first.asset ?? 'SOL',
         side: first.side,
         stake_usdc: stake,
         locked_odds_milli: first.locked_odds_milli,
@@ -460,7 +462,19 @@ async function createShare(wallet: string, bet: any, txSignature: unknown, posit
         capped_payout_usdc: cappedPayoutUsdc,
         legs: legsWithOdds,
       };
-      const saved = await sb('share_codes', 'POST', row);
+      // The asset column needs the migration. Before it runs,
+      // retry without it, so sharing never breaks between the
+      // push and the migration run. The legs JSONB already
+      // carries each leg asset either way.
+      let saved;
+      try {
+        saved = await sb('share_codes', 'POST', row);
+      } catch (e) {
+        const msg = e instanceof Error ? e.message : '';
+        if (!msg.includes('asset')) throw e;
+        const { asset: _asset, ...withoutAsset } = row;
+        saved = await sb('share_codes', 'POST', withoutAsset);
+      }
       const savedRow = Array.isArray(saved) ? saved[0] ?? row : row;
       return publicShare(savedRow);
     }

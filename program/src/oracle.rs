@@ -22,7 +22,7 @@
 //! A Full update is 134 bytes, a Partial update 135 bytes.
 
 use crate::errors::PredictionMarketError;
-use crate::state::{sol_usd_feed_id, MAX_CONF_BPS, MAX_ORACLE_AGE_SECS};
+use crate::state::{sigma_hourly_bps_for_feed, MAX_CONF_BPS, MAX_ORACLE_AGE_SECS};
 use solana_program::pubkey::Pubkey;
 
 pub const PRICE_UPDATE_V2_DISCRIMINATOR: [u8; 8] = [0x22, 0xf1, 0x23, 0x63, 0x9d, 0x7e, 0xf4, 0xcd];
@@ -41,7 +41,11 @@ pub struct OraclePrice {
 
 /// Parse a PriceUpdateV2 account's raw bytes. Does not check the owner;
 /// callers must pass the account owner separately (see `validate_price_update`).
-pub fn parse_price_update(data: &[u8]) -> Result<OraclePrice, PredictionMarketError> {
+/// The feed id must match the expected feed id, which the caller reads
+/// from the market being priced or settled, never a fixed SOL value.
+/// Before ETH, this check was hardcoded to SOL, so an ETH price would
+/// fail it even when the ETH price was correct and fresh.
+pub fn parse_price_update(data: &[u8], expected_feed_id: &[u8; 32]) -> Result<OraclePrice, PredictionMarketError> {
     if data.len() < PRICE_UPDATE_V2_LEN_FULL {
         return Err(PredictionMarketError::OracleFeedMismatch);
     }
@@ -56,7 +60,7 @@ pub fn parse_price_update(data: &[u8]) -> Result<OraclePrice, PredictionMarketEr
     let off = 41usize;
     let mut feed_id = [0u8; 32];
     feed_id.copy_from_slice(&data[off..off + 32]);
-    if feed_id != sol_usd_feed_id() {
+    if feed_id != *expected_feed_id {
         return Err(PredictionMarketError::OracleFeedMismatch);
     }
     let price = i64::from_le_bytes(data[off + 32..off + 40].try_into().unwrap());
@@ -114,11 +118,12 @@ pub fn validate_price_update(
     owner: &Pubkey,
     data: &[u8],
     clock_unix: i64,
+    expected_feed_id: &[u8; 32],
 ) -> Result<OraclePrice, PredictionMarketError> {
     if *owner != crate::state::pyth_receiver_program_id() {
         return Err(PredictionMarketError::OracleOwnerMismatch);
     }
-    let price = parse_price_update(data)?;
+    let price = parse_price_update(data, expected_feed_id)?;
     if price.publish_time > clock_unix + 60 {
         return Err(PredictionMarketError::OraclePriceTooOld);
     }
@@ -148,6 +153,10 @@ pub fn norm_cdf(z: f64) -> f64 {
 /// Same formula as HOUSE_ODDS_DESIGN.md section 2 and houseOdds.ts:
 /// lognormal base probability from price distance and time left,
 /// money flow adjustment, 5 percent overround, clamped 1.01 to 50.00.
+/// Sigma comes from the market feed id: SOL 0.030 per hour, ETH
+/// 0.010 per hour, so the same relative price move prices
+/// differently per asset, as it should. The caller passes the
+/// market feed id, never a hardcoded sigma.
 pub fn house_odds_milli(
     price_micro_usd: i64,
     threshold_micro_usd: u64,
@@ -155,18 +164,22 @@ pub fn house_odds_milli(
     total_yes: u64,
     total_no: u64,
     side: u8,
+    feed_id: &[u8; 32],
 ) -> Result<u32, PredictionMarketError> {
     if price_micro_usd <= 0 || threshold_micro_usd == 0 {
         return Err(PredictionMarketError::OraclePriceNonPositive);
     }
     let tau = (time_left_secs.max(30) as f64).max(30.0);
-    // Cash out v2, 5 Dec 2026: sigma 0.030, flow weight 0.05.
+    // Cash out v2, 5 Dec 2026: SOL sigma 0.030, flow weight 0.05.
     // The old 0.015 sigma made odds jump on a 0.5 percent price
     // move, so cash out swung by half a stake on noise. Doubling
     // sigma halves that sensitivity. The old 0.15 flow weight let
     // one bettor move the odds a lot in a thin market, so it is
     // cut to 0.05. See HOUSE_ODDS_DESIGN.md section 2.
-    let sigma = 0.030 * (tau / 3600.0).sqrt();
+    // ETH sigma 0.010, step 6, 5 Dec 2026: ETH moves less per
+    // hour than SOL, so its range is narrower.
+    let sigma_hourly = sigma_hourly_bps_for_feed(feed_id) as f64 / 10000.0;
+    let sigma = sigma_hourly * (tau / 3600.0).sqrt();
     let z = ((price_micro_usd as f64) / (threshold_micro_usd as f64)).ln() / sigma;
     let mut p_yes = norm_cdf(z);
     let pot = total_yes.saturating_add(total_no);
@@ -391,11 +404,15 @@ mod tests {
 
     /// Build a synthetic Full PriceUpdateV2 account for SOL/USD.
     fn make_update(price: i64, conf: u64, exponent: i32, publish_time: i64) -> Vec<u8> {
+        make_update_for_feed(price, conf, exponent, publish_time, &crate::state::sol_usd_feed_id())
+    }
+
+    fn make_update_for_feed(price: i64, conf: u64, exponent: i32, publish_time: i64, feed_id: &[u8; 32]) -> Vec<u8> {
         let mut data = vec![0u8; PRICE_UPDATE_V2_LEN_FULL];
         data[0..8].copy_from_slice(&PRICE_UPDATE_V2_DISCRIMINATOR);
         data[40] = 1; // Full
         let off = 41;
-        data[off..off + 32].copy_from_slice(&sol_usd_feed_id());
+        data[off..off + 32].copy_from_slice(feed_id);
         data[off + 32..off + 40].copy_from_slice(&price.to_le_bytes());
         data[off + 40..off + 48].copy_from_slice(&conf.to_le_bytes());
         data[off + 48..off + 52].copy_from_slice(&exponent.to_le_bytes());
@@ -408,7 +425,7 @@ mod tests {
         // Live devnet values, 4 Dec 2026 08:07:54 UTC: price 6675567025,
         // exponent -8, conf 3162249. That is $66.75567025.
         let data = make_update(6_675_567_025, 3_162_249, -8, 1_796_371_674);
-        let p = parse_price_update(&data).unwrap();
+        let p = parse_price_update(&data, &crate::state::sol_usd_feed_id()).unwrap();
         assert_eq!(p.price_micro_usd, 66_755_670);
         assert_eq!(p.publish_time, 1_796_371_674);
         assert!(p.conf_bps < 100, "live conf is 0.047%, under the 1% limit");
@@ -419,7 +436,21 @@ mod tests {
         let mut data = make_update(6_675_567_025, 3_162_249, -8, 1_796_371_674);
         data[41] ^= 0xff;
         assert_eq!(
-            parse_price_update(&data),
+            parse_price_update(&data, &crate::state::sol_usd_feed_id()),
+            Err(PredictionMarketError::OracleFeedMismatch)
+        );
+    }
+
+    #[test]
+    fn parses_eth_feed_when_expected_and_rejects_it_for_sol() {
+        // ETH price $1407.16, exponent -8, same layout as SOL.
+        let data = make_update_for_feed(140_716_000_000, 140_716_000, -8, 1_796_459_422, &crate::state::eth_usd_feed_id());
+        let p = parse_price_update(&data, &crate::state::eth_usd_feed_id()).unwrap();
+        assert_eq!(p.price_micro_usd, 1_407_160_000);
+        // The same account fails when SOL is expected: the feed
+        // check follows the market, it is not a fixed SOL value.
+        assert_eq!(
+            parse_price_update(&data, &crate::state::sol_usd_feed_id()),
             Err(PredictionMarketError::OracleFeedMismatch)
         );
     }
@@ -429,7 +460,7 @@ mod tests {
         let mut data = make_update(6_675_567_025, 3_162_249, -8, 1_796_371_674);
         data[40] = 0;
         assert_eq!(
-            parse_price_update(&data),
+            parse_price_update(&data, &crate::state::sol_usd_feed_id()),
             Err(PredictionMarketError::OracleNotFullyVerified)
         );
     }
@@ -439,7 +470,7 @@ mod tests {
         // conf 2% of price.
         let data = make_update(6_675_567_025, 133_511_340, -8, 1_796_371_674);
         assert_eq!(
-            parse_price_update(&data),
+            parse_price_update(&data, &crate::state::sol_usd_feed_id()),
             Err(PredictionMarketError::OracleConfidenceTooHigh)
         );
     }
@@ -448,12 +479,12 @@ mod tests {
     fn rejects_non_positive_price_and_bad_exponent() {
         let data = make_update(0, 1, -8, 1_796_371_674);
         assert_eq!(
-            parse_price_update(&data),
+            parse_price_update(&data, &crate::state::sol_usd_feed_id()),
             Err(PredictionMarketError::OraclePriceNonPositive)
         );
         let data = make_update(100, 1, 2, 1_796_371_674);
         assert_eq!(
-            parse_price_update(&data),
+            parse_price_update(&data, &crate::state::sol_usd_feed_id()),
             Err(PredictionMarketError::OracleExponentOutOfRange)
         );
     }
@@ -505,10 +536,10 @@ mod tests {
         // Smoothing halves the old sensitivity: the 64.68 case
         // was 50.00x Yes at sigma 0.015, now 13.60x.
         let yes = |p: i64, t: u64, tau: i64, y: u64, n: u64| {
-            house_odds_milli(p, t, tau, y, n, crate::state::SIDE_YES).unwrap() as f64 / 1000.0
+            house_odds_milli(p, t, tau, y, n, crate::state::SIDE_YES, &crate::state::sol_usd_feed_id()).unwrap() as f64 / 1000.0
         };
         let no = |p: i64, t: u64, tau: i64, y: u64, n: u64| {
-            house_odds_milli(p, t, tau, y, n, crate::state::SIDE_NO).unwrap() as f64 / 1000.0
+            house_odds_milli(p, t, tau, y, n, crate::state::SIDE_NO, &crate::state::sol_usd_feed_id()).unwrap() as f64 / 1000.0
         };
         assert!((yes(65_710_000, 66_000_000, 1800, 0, 0) - 2.28).abs() < 0.02);
         assert!((no(65_710_000, 66_000_000, 1800, 0, 0) - 1.64).abs() < 0.02);
@@ -519,6 +550,21 @@ mod tests {
         assert!((yes(66_000_000, 66_000_000, 1800, 0, 0) - 1.90).abs() < 0.02);
         assert!((yes(65_710_000, 66_000_000, 1800, 80_000_000, 20_000_000) - 2.13).abs() < 0.02);
         assert!((no(65_710_000, 66_000_000, 1800, 80_000_000, 20_000_000) - 1.73).abs() < 0.02);
+    }
+
+    #[test]
+    fn eth_odds_use_eth_sigma() {
+        // ETH sigma 0.010 per hour, SOL 0.030. Same relative move,
+        // same time left, ETH odds are far more extreme because
+        // its range is narrower. Price 1 percent below threshold,
+        // 30m left, empty pot: ETH Yes about 12.11x, SOL Yes
+        // about 2.99x. At the threshold both are 1.90x.
+        let eth_yes = house_odds_milli(1_393_000_000, 1_407_000_000, 1800, 0, 0, crate::state::SIDE_YES, &crate::state::eth_usd_feed_id()).unwrap() as f64 / 1000.0;
+        let sol_yes = house_odds_milli(1_393_000_000, 1_407_000_000, 1800, 0, 0, crate::state::SIDE_YES, &crate::state::sol_usd_feed_id()).unwrap() as f64 / 1000.0;
+        assert!((eth_yes - 12.11).abs() < 0.05, "ETH Yes odds {}, expected about 12.11", eth_yes);
+        assert!((sol_yes - 2.99).abs() < 0.05, "SOL Yes odds {}, expected about 2.99", sol_yes);
+        let eth_at = house_odds_milli(1_407_000_000, 1_407_000_000, 1800, 0, 0, crate::state::SIDE_YES, &crate::state::eth_usd_feed_id()).unwrap() as f64 / 1000.0;
+        assert!((eth_at - 1.90).abs() < 0.02);
     }
 
     #[test]

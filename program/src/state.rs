@@ -55,12 +55,60 @@ pub const SOL_USD_FEED_ID_HEX: &str =
     "ef0d8b6fda2ceba41da15d4095d1da392a0d2f8ed0c6c7bc0f4cfac8c280b56d";
 
 pub fn sol_usd_feed_id() -> [u8; 32] {
+    feed_id_from_hex(SOL_USD_FEED_ID_HEX)
+}
+
+/// Pyth ETH/USD price feed id (32 bytes, hex).
+/// Verified 5 Dec 2026 through the Pyth price feed ids list
+/// (Hermes and the Pyth docs both list it) and live on devnet,
+/// see the Step 0 check in RUN_LOG.md.
+pub const ETH_USD_FEED_ID_HEX: &str =
+    "ff61491a931112ddf1bd8147cd1b641375f79f5825126d665480874634fd0ace";
+
+pub fn eth_usd_feed_id() -> [u8; 32] {
+    feed_id_from_hex(ETH_USD_FEED_ID_HEX)
+}
+
+fn feed_id_from_hex(hex: &str) -> [u8; 32] {
     let mut out = [0u8; 32];
-    for (i, chunk) in SOL_USD_FEED_ID_HEX.as_bytes().chunks(2).enumerate() {
+    for (i, chunk) in hex.as_bytes().chunks(2).enumerate() {
         let s = std::str::from_utf8(chunk).expect("feed id is ascii hex");
         out[i] = u8::from_str_radix(s, 16).expect("feed id is hex");
     }
     out
+}
+
+/// The feed id a market id belongs to. Market ids are base +
+/// epoch, and the base is the asset identity: SOL series use
+/// bases 1000000 to 8000000, ETH series use bases 11000000 to
+/// 18000000, BTC later uses 21000000 to 28000000. The feed id
+/// is stored on the market at creation, and every price check
+/// after that reads it from the market, never from a fixed
+/// value, so this mapping only runs once, at creation. Unknown
+/// ids default to SOL, which is the old behaviour, so old
+/// markets and tests keep working.
+pub fn feed_id_for_market_id(id: u64) -> [u8; 32] {
+    if (11_000_000..=18_999_999).contains(&id) {
+        eth_usd_feed_id()
+    } else {
+        sol_usd_feed_id()
+    }
+}
+
+/// House odds volatility, per hour, in basis points x10000.
+/// SOL 0.030, cash out v2, 5 Dec 2026. ETH 0.010, proposed in
+/// the step 6 design and approved with ETH first, 5 Dec 2026:
+/// ETH usually moves less per hour than SOL, so it gets a
+/// narrower range and fairer, shorter odds near the middle.
+/// The program picks the sigma from the market feed id, so
+/// a SOL market and an ETH market price the same relative
+/// move differently, as they should.
+pub fn sigma_hourly_bps_for_feed(feed_id: &[u8; 32]) -> u64 {
+    if *feed_id == eth_usd_feed_id() {
+        100
+    } else {
+        HOUSE_SIGMA_HOURLY_BPS
+    }
 }
 
 /// Sponsored Pyth push-feed account for SOL/USD on Solana devnet.
@@ -70,6 +118,18 @@ pub fn sol_usd_feed_id() -> [u8; 32] {
 /// confidence itself. This constant is the convenient default for clients.
 pub const SOL_USD_PUSH_FEED_ACCOUNT_DEVNET: &str =
     "7UVimffxr9ow1uXYxsr4LHAcV58mLzhmwaeKvJ1pjLiE";
+
+/// Sponsored Pyth push-feed account for ETH/USD on Solana devnet,
+/// shard 0. Derived with Pyth's own SDK rule, seeds [shard u16 LE,
+/// feed id], program pythWSnswVUd12oZpeFP8e9CVaEqJg25g1Vtc2biRsT,
+/// and verified live on devnet 5 Dec 2026, Step 0: the same
+/// derivation reproduces the known SOL account exactly, and the
+/// ETH account is owned by the receiver, holds the ETH feed id,
+/// is Fully verified, and priced ETH at $1407.16, 151 seconds old
+/// at the check, confidence 0.10 percent. Same rule as SOL, same
+/// program, same owner, only the feed id differs.
+pub const ETH_USD_PUSH_FEED_ACCOUNT_DEVNET: &str =
+    "42amVS4KgzR9rA28tkVYqVXjq9Qa8dcZQMbH5EYFX6XC";
 
 /// Settlement window after close during which resolve must use a price
 /// published in that window: 10 minutes.
@@ -186,6 +246,7 @@ impl Market {
         close_ts: i64,
         market_bump: u8,
         vault_bump: u8,
+        feed_id: [u8; 32],
     ) -> Self {
         let mut q = [0u8; MAX_QUESTION_LEN];
         q[..question.len()].copy_from_slice(question.as_bytes());
@@ -194,7 +255,7 @@ impl Market {
             creator,
             question: q,
             threshold_micro_usd,
-            feed_id: sol_usd_feed_id(),
+            feed_id,
             close_ts,
             settle_deadline: close_ts + SETTLEMENT_WINDOW_SECS,
             grace_deadline: close_ts + GRACE_PERIOD_SECS,
@@ -444,6 +505,7 @@ mod tests {
             1_796_371_200,
             255,
             254,
+            sol_usd_feed_id(),
         );
         let bytes = borsh::to_vec(&m).unwrap();
         assert_eq!(bytes.len(), MARKET_LEN, "Market must be 343 bytes");
@@ -492,5 +554,24 @@ mod tests {
     fn feed_id_parses() {
         assert_eq!(sol_usd_feed_id()[0], 0xef);
         assert_eq!(sol_usd_feed_id()[31], 0x6d);
+        assert_eq!(eth_usd_feed_id()[0], 0xff);
+        assert_eq!(eth_usd_feed_id()[31], 0xce);
+    }
+
+    #[test]
+    fn feed_id_for_market_id_picks_eth_series() {
+        // SOL series, old and house, stay SOL.
+        assert_eq!(feed_id_for_market_id(1998031), sol_usd_feed_id());
+        assert_eq!(feed_id_for_market_id(5998031), sol_usd_feed_id());
+        assert_eq!(feed_id_for_market_id(8020792), sol_usd_feed_id());
+        // ETH series, parimutuel 11 to 14M, house 15 to 18M.
+        assert_eq!(feed_id_for_market_id(11999999), eth_usd_feed_id());
+        assert_eq!(feed_id_for_market_id(15999999), eth_usd_feed_id());
+        assert_eq!(feed_id_for_market_id(18000000), eth_usd_feed_id());
+        // Unknown ids default to SOL, the old behaviour.
+        assert_eq!(feed_id_for_market_id(999), sol_usd_feed_id());
+        // Sigma follows the feed: ETH 0.010, SOL 0.030.
+        assert_eq!(sigma_hourly_bps_for_feed(&eth_usd_feed_id()), 100);
+        assert_eq!(sigma_hourly_bps_for_feed(&sol_usd_feed_id()), 300);
     }
 }

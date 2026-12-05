@@ -43,6 +43,9 @@ export interface ShareRow {
   legs?: {
     market_address: string;
     market_id: number;
+    // Asset of the leg, 'SOL' or 'ETH'. Null on codes shared
+    // before the asset column existed, which are all SOL.
+    asset?: string | null;
     series: string;
     side: number;
     locked_odds_milli: number | null;

@@ -7,7 +7,19 @@
 // sigma made odds jump on a 0.5 percent price move, so cash out
 // swung by half a stake on noise. Doubling sigma halves that
 // sensitivity. Odds still move, just slower and smoother.
+/** Volatility per hour, SOL. ETH is 0.010, see HOUSE_SIGMA_ETH_HOURLY. */
 export const HOUSE_SIGMA_HOURLY = 0.030;
+
+/** Volatility per hour, ETH. ETH usually moves less per hour
+ * than SOL, so it gets a narrower range and fairer, shorter
+ * odds near the middle. The program uses the same value, picked
+ * from the market feed id, sigma_hourly_bps_for_feed. */
+export const HOUSE_SIGMA_ETH_HOURLY = 0.010;
+
+/** Volatility per hour for an asset, 'SOL' or 'ETH'. */
+export function sigmaForAsset(asset: string): number {
+  return asset === 'ETH' ? HOUSE_SIGMA_ETH_HOURLY : HOUSE_SIGMA_HOURLY;
+}
 export const HOUSE_OVERROUND = 1.05;
 // Cash out v2, 5 Dec 2026: flow weight 0.05, down from 0.15.
 // One bettor in a thin market moved the odds a lot, and their
@@ -37,6 +49,11 @@ export interface HouseOddsInput {
   // Greed at market open, in points, -100 to +100. Default 0, no
   // shift, so existing callers and vectors are unchanged.
   sentimentDelta?: number;
+  // Volatility per hour for this asset, SOL 0.030, ETH 0.010.
+  // Defaults to SOL. The program picks sigma from the market
+  // feed id, so this must match it, or the preview and the
+  // locked odds will disagree.
+  sigmaUsd?: number;
 }
 
 export interface HouseOdds {
@@ -70,7 +87,8 @@ function clamp(v: number, lo: number, hi: number): number {
 
 export function houseOdds(input: HouseOddsInput): HouseOdds {
   const tau = Math.max(input.timeLeftSecs, HOUSE_TAU_FLOOR_SECS);
-  const sigma = HOUSE_SIGMA_HOURLY * Math.sqrt(tau / 3600);
+  const sigmaUsd = input.sigmaUsd ?? HOUSE_SIGMA_HOURLY;
+  const sigma = sigmaUsd * Math.sqrt(tau / 3600);
   const z = Math.log(input.livePriceUsd / input.thresholdUsd) / sigma;
   let yesProb = normCdf(z);
   const pot = input.totalYesUsdc + input.totalNoUsdc;

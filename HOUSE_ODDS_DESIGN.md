@@ -33,20 +33,24 @@ Inputs at bet time, all of which the program can verify on chain:
 
 ### 2.1 Base probability, from price distance and time left
 
-SOL close price is modelled as lognormal around the live price. The
-volatility used is sigma_hour = 0.030, that is 3.0 percent per hour,
-revised 5 Dec 2026 in cash out v2, up from 0.015. That is a design
-constant, not a market fact. SOL hourly moves are
-typically about 1 to 2 percent. It must be calibrated from recent
-realised volatility before mainnet, and it is the single most important
-tuning knob in the whole model. If sigma is too small, odds get extreme
-too fast and the house gives away juicy odds it should not. If sigma
+The close price is modelled as lognormal around the live price.
+The volatility used is per asset: SOL sigma_hour = 0.030, that
+is 3.0 percent per hour, revised 5 Dec 2026 in cash out v2, up
+from 0.015. ETH sigma_hour = 0.010, 1.0 percent per hour, added
+5 Dec 2026 with ETH markets, step 6, ETH first. ETH usually
+moves less per hour than SOL, so it gets a narrower range and
+fairer, shorter odds near the middle. That is a design constant,
+not a market fact. SOL hourly moves are typically about 1 to 2
+percent. It must be calibrated from recent realised volatility
+before mainnet, and it is the single most important tuning knob
+in the whole model. If sigma is too small, odds get extreme too
+fast and the house gives away juicy odds it should not. If sigma
 is too big, odds stay near even and the house never offers a price
 anyone wants. The old 0.015 made cash out swing by half a stake on a
 0.5 percent price move, which is noise, so sigma was doubled.
 
 ```
-sigma_tau = 0.030 * sqrt(max(tau, 30) / 3600)
+sigma_tau = sigma_hour * sqrt(max(tau, 30) / 3600)
 z = ln(P / T) / sigma_tau
 p_yes = Phi(z)
 p_no = 1 - p_yes
@@ -55,6 +59,13 @@ p_no = 1 - p_yes
 Phi is the standard normal CDF. tau is floored at 30 seconds so the
 last half minute does not divide by zero. z is the distance to the
 threshold measured in standard deviations of price movement left.
+The program picks sigma from the market feed id,
+sigma_hourly_bps_for_feed in state.rs, and the frontend passes the
+same value as sigmaUsd in houseOdds, so the preview and the locked
+odds agree. A SOL market and an ETH market price the same relative
+move differently, as they should: price 1 percent below threshold,
+30m left, empty pot, ETH Yes is about 12.11x, SOL Yes is about
+2.99x. At the threshold both are 1.90x.
 
 Worked examples, pot empty, no money flow yet, cash out v2 numbers:
 
@@ -539,6 +550,31 @@ combined 4.00x, capped payout 20 USDC, one leg won, the other
 open at current 2.00x: current combined is 2.00x, cash out is
 5 x 4.00 / 2.00 x 0.95 = 9.50 USDC.
 
+### 5.7b ETH markets, 5 Dec 2026, step 6, ETH first
+
+ETH is a second asset on the same program, same pool, same
+instructions, no new instruction, no market size change. The
+feed id is stored on the market at creation, offset 208, 32
+bytes, picked from the market id: ETH series bases 11000000
+to 18000000 get the ETH feed, everything else gets SOL.
+Every price check after creation reads the feed id from the
+market, never a fixed SOL value. Resolve, PlaceBet house odds
+and CashOut pass the market's own price account. PlaceMultiBet
+and CashOutMulti take one price account per leg, in leg order,
+then one market account per leg, so a slip can mix SOL and ETH
+legs, each priced against its own asset price, checked against
+that leg market's stored feed id. ClaimMulti takes no price
+account, it reads resolved markets only, so it is unchanged.
+ETH sigma 0.010 per hour, SOL stays 0.030, picked from the
+feed id in both the program and the frontend preview. ETH
+thresholds round to 2 decimals, same as SOL. Keeper creates
+ETH series 11M to 14M parimutuel and 15M to 18M house, same
+timing rule, create only if 10 minutes or more are left, and
+resolves with the ETH price account. If the ETH price is
+unavailable, the keeper skips the ETH series only, SOL markets
+keep running. Linked picks stay OFF: same asset same direction
+overlapping legs are not blocked.
+
 ### 5.8 Keeper
 
 No new instruction is needed to create a house market, CreateMarket
@@ -729,8 +765,9 @@ bettors will see one odd and be charged another.
 2. Limits in section 4, max bet 5 USDC, max liability 20 USDC per
    market, max stakes 100 USDC per market, last minute max bet
    1 USDC. Revised 4 Dec 2026 at Superfly's say so.
-3. Volatility constant, sigma_hour 0.030, and flow weight 0.05,
+3. Volatility constant, sigma_hour 0.030 for SOL, and flow weight 0.05,
    revised 5 Dec 2026 in cash out v2, from 0.015 and 0.15.
+   ETH sigma_hour 0.010, added 5 Dec 2026 with ETH markets, step 6.
    These are tuning knobs, approve the starting values, expect
    them to change after the first real markets.
 4. Redeploy, same program ID

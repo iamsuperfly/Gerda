@@ -24,17 +24,36 @@ export interface Series {
   label: string;
   seconds: number;
   baseId: number;
+  asset: 'SOL' | 'ETH';
 }
 
 export const SERIES: Series[] = [
-  // House mode 1 series. The keeper creates these markets, base ids
-  // 5000000 to 8000000, with HOUSE_ENABLED true. Parimutuel series
-  // 1000000 to 4000000 still exist on chain but are not shown here.
-  { label: '30m', seconds: 1800, baseId: 5000000 },
-  { label: '1h', seconds: 3600, baseId: 6000000 },
-  { label: '4h', seconds: 14400, baseId: 7000000 },
-  { label: '1d', seconds: 86400, baseId: 8000000 },
+  // House mode series. The keeper creates these markets, base ids
+  // 5000000 to 8000000 for SOL and 15000000 to 18000000 for ETH,
+  // with HOUSE_ENABLED true. Parimutuel series 1000000 to 4000000
+  // for SOL and 11000000 to 14000000 for ETH still exist on chain
+  // but are not shown here. The bases are the asset identity too:
+  // the program picks the Pyth feed id from the market id, same
+  // ranges, feed_id_for_market_id in state.rs.
+  { label: '30m', seconds: 1800, baseId: 5000000, asset: 'SOL' },
+  { label: '1h', seconds: 3600, baseId: 6000000, asset: 'SOL' },
+  { label: '4h', seconds: 14400, baseId: 7000000, asset: 'SOL' },
+  { label: '1d', seconds: 86400, baseId: 8000000, asset: 'SOL' },
+  { label: '30m', seconds: 1800, baseId: 15000000, asset: 'ETH' },
+  { label: '1h', seconds: 3600, baseId: 16000000, asset: 'ETH' },
+  { label: '4h', seconds: 14400, baseId: 17000000, asset: 'ETH' },
+  { label: '1d', seconds: 86400, baseId: 18000000, asset: 'ETH' },
 ];
+
+/** Series for one asset, in the same order as SERIES. */
+export function seriesForAsset(asset: string): Series[] {
+  return SERIES.filter((s) => s.asset === asset);
+}
+
+/** Asset for a market id, same rule as the program. */
+export function assetForMarketId(marketId: number): 'SOL' | 'ETH' {
+  return marketId >= 11_000_000 && marketId <= 18_999_999 ? 'ETH' : 'SOL';
+}
 
 export function epochFor(series: Series, nowSecs: number): number {
   return Math.floor(nowSecs / series.seconds);
@@ -49,7 +68,7 @@ export function closeTsFor(series: Series, nowSecs: number): number {
 }
 
 export function questionFor(series: Series, thresholdUsd: number): string {
-  return `Will SOL close above $${thresholdUsd.toFixed(2)} in ${series.label}?`;
+  return `Will ${series.asset} close above $${thresholdUsd.toFixed(2)} in ${series.label}?`;
 }
 
 export function roundThresholdUsd(priceUsd: number): number {

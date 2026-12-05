@@ -1,4 +1,4 @@
-// Live SOL/USD price. Binance is the first source: its public
+// Live SOL and ETH prices. Binance is the first source: its public
 // ticker endpoint is free, needs no key, and works in a browser.
 // Binance.com is geo blocked from here, Binance.us works, so try
 // .us first, then .com, then CoinGecko, then Pyth on chain last.
@@ -10,6 +10,8 @@
 // not a price, so it needs the RPC fallback in solana.ts instead.
 import { Connection, PublicKey } from '@solana/web3.js';
 import {
+  ETH_USD_FEED_ID_HEX,
+  ETH_USD_PUSH_FEED_ACCOUNT,
   SOL_USD_FEED_ID_HEX,
   SOL_USD_PUSH_FEED_ACCOUNT,
 } from './solana';
@@ -24,13 +26,13 @@ export interface LivePrice {
 
 const DISCRIMINATOR_HEX = '22f123639d7ef4cd';
 
-export function parsePriceUpdateV2(data: Buffer): LivePrice | null {
+export function parsePriceUpdateV2(data: Buffer, feedIdHex: string = SOL_USD_FEED_ID_HEX): LivePrice | null {
   if (data.length < 134) return null;
   if (data.subarray(0, 8).toString('hex') !== DISCRIMINATOR_HEX) return null;
   if (data[40] !== 1) return null; // not Fully verified
   const off = 41;
   const feedId = data.subarray(off, off + 32).toString('hex');
-  if (feedId !== SOL_USD_FEED_ID_HEX) return null;
+  if (feedId !== feedIdHex) return null;
   const price = data.readBigInt64LE(off + 32);
   const conf = data.readBigUInt64LE(off + 40);
   const exponent = data.readInt32LE(off + 48);
@@ -59,11 +61,12 @@ async function fetchJson(url: string, timeoutMs = 8000): Promise<unknown> {
   }
 }
 
-async function fetchCoinGecko(): Promise<LivePrice | null> {
+async function fetchCoinGecko(asset: 'SOL' | 'ETH' = 'SOL'): Promise<LivePrice | null> {
+  const id = asset === 'ETH' ? 'ethereum' : 'solana';
   const data = await fetchJson(
-    'https://api.coingecko.com/api/v3/simple/price?ids=solana&vs_currencies=usd',
-  ) as { solana?: { usd?: number } } | null;
-  const price = data?.solana?.usd;
+    `https://api.coingecko.com/api/v3/simple/price?ids=${id}&vs_currencies=usd`,
+  ) as { solana?: { usd?: number }; ethereum?: { usd?: number } } | null;
+  const price = asset === 'ETH' ? data?.ethereum?.usd : data?.solana?.usd;
   if (typeof price !== 'number' || price <= 0) return null;
   return {
     priceUsd: price,
@@ -87,11 +90,15 @@ async function fetchBinance(url: string): Promise<LivePrice | null> {
   };
 }
 
-async function fetchPyth(connection: Connection): Promise<LivePrice | null> {
+async function fetchPyth(
+  connection: Connection,
+  account: PublicKey,
+  feedIdHex: string,
+): Promise<LivePrice | null> {
   try {
-    const info = await connection.getAccountInfo(SOL_USD_PUSH_FEED_ACCOUNT);
+    const info = await connection.getAccountInfo(account);
     if (info?.data) {
-      const parsed = parsePriceUpdateV2(Buffer.from(info.data));
+      const parsed = parsePriceUpdateV2(Buffer.from(info.data), feedIdHex);
       if (parsed && parsed.ageSeconds < 120) return parsed;
     }
   } catch {
@@ -108,7 +115,32 @@ export async function fetchLiveSolPrice(
   return (
     (await fetchBinance('https://api.binance.us/api/v3/ticker/price?symbol=SOLUSDT')) ??
     (await fetchBinance('https://api.binance.com/api/v3/ticker/price?symbol=SOLUSDT')) ??
-    (await fetchCoinGecko()) ??
-    (await fetchPyth(connection))
+    (await fetchCoinGecko('SOL')) ??
+    (await fetchPyth(connection, SOL_USD_PUSH_FEED_ACCOUNT, SOL_USD_FEED_ID_HEX))
   );
+}
+
+// Live ETH/USD price, same sources and same order as SOL: Binance
+// .us, Binance .com, CoinGecko, then the Pyth push feed on chain
+// last. The ETH feed account is 42amVS4KgzR9rA28tkVYqVXjq9Qa8dcZQMbH5EYFX6XC,
+// verified live on devnet 5 Dec 2026, Step 0.
+export async function fetchLiveEthPrice(
+  connection: Connection,
+  account: PublicKey = ETH_USD_PUSH_FEED_ACCOUNT,
+): Promise<LivePrice | null> {
+  void account;
+  return (
+    (await fetchBinance('https://api.binance.us/api/v3/ticker/price?symbol=ETHUSDT')) ??
+    (await fetchBinance('https://api.binance.com/api/v3/ticker/price?symbol=ETHUSDT')) ??
+    (await fetchCoinGecko('ETH')) ??
+    (await fetchPyth(connection, ETH_USD_PUSH_FEED_ACCOUNT, ETH_USD_FEED_ID_HEX))
+  );
+}
+
+/** Live price for an asset, 'SOL' or 'ETH'. */
+export async function fetchLivePrice(
+  asset: string,
+  connection: Connection,
+): Promise<LivePrice | null> {
+  return asset === 'ETH' ? fetchLiveEthPrice(connection) : fetchLiveSolPrice(connection);
 }

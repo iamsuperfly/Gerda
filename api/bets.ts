@@ -257,6 +257,29 @@ async function sb(path: string, method: string, body?: unknown, prefer?: string)
   return JSON.parse(text);
 }
 
+// Asset of a bet, 'SOL' or 'ETH'. Old callers send none, which
+// means SOL, the old behaviour.
+function assetOf(bet: any): string {
+  return typeof bet?.asset === 'string' && bet.asset === 'ETH' ? 'ETH' : 'SOL';
+}
+
+// Insert a row that carries the asset column, falling back to
+// the row without it when the migration has not run yet, so SOL
+// recording never breaks between the push and the migration run.
+// PostgREST reports an unknown column as PGRST204, "Could not
+// find the 'asset' column". Any other failure is rethrown, and
+// the retry without asset surfaces the real error then.
+async function sbInsertWithAsset(path: string, row: Record<string, unknown>, prefer?: string): Promise<any> {
+  try {
+    return await sb(path, 'POST', row, prefer);
+  } catch (e) {
+    const msg = e instanceof Error ? e.message : '';
+    if (!msg.includes('asset')) throw e;
+    const { asset: _asset, ...withoutAsset } = row;
+    return await sb(path, 'POST', withoutAsset, prefer);
+  }
+}
+
 // Helius devnet RPC, server side, with the key from the env var.
 // Used only to check chain truth: a transaction landed, a market
 // account, a position account. The key never leaves the server.
@@ -426,6 +449,7 @@ async function recordBet(wallet: string, bet: any, txSignature: unknown, positio
     wallet_address: wallet,
     market_address: marketAddress,
     market_id: marketId,
+    asset: assetOf(bet),
     series: typeof bet.series === 'string' ? bet.series : '',
     mode,
     side,
@@ -437,7 +461,7 @@ async function recordBet(wallet: string, bet: any, txSignature: unknown, positio
     payout_usdc: null,
     claimed: false,
   };
-  const saved = await sb('bets?on_conflict=wallet_address,market_address', 'POST', row, 'return=representation, resolution=merge-duplicates');
+  const saved = await sbInsertWithAsset('bets?on_conflict=wallet_address,market_address', row, 'return=representation, resolution=merge-duplicates');
   const savedBet = Array.isArray(saved) ? saved[0] ?? row : row;
   // A bet placed by a registered user updates their totals.
   // Counted fresh from the bets table, so it cannot double count.
@@ -610,6 +634,7 @@ async function cashOutBet(
     wallet_address: wallet,
     market_address: marketAddress,
     market_id: marketId,
+    asset: assetOf(bet),
     series: typeof bet.series === 'string' ? bet.series : '',
     mode,
     side,
@@ -622,7 +647,7 @@ async function cashOutBet(
     cashout_usdc: amount,
     claimed: true,
   };
-  const saved = await sb('bets?on_conflict=wallet_address,market_address', 'POST', row, 'return=representation, resolution=merge-duplicates');
+  const saved = await sbInsertWithAsset('bets?on_conflict=wallet_address,market_address', row, 'return=representation, resolution=merge-duplicates');
   const savedBet = Array.isArray(saved) ? saved[0] ?? row : row;
   try {
     await syncUserTotals(wallet);

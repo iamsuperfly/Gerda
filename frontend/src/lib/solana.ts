@@ -5,6 +5,10 @@
 // - SOL/USD feed id: ef0d8b6fda2ceba41da15d4095d1da392a0d2f8ed0c6c7bc0f4cfac8c280b56d
 // - SOL/USD sponsored push-feed account (devnet):
 //   7UVimffxr9ow1uXYxsr4LHAcV58mLzhmwaeKvJ1pjLiE
+// - ETH/USD feed id: ff61491a931112ddf1bd8147cd1b641375f79f5825126d665480874634fd0ace
+// - ETH/USD sponsored push-feed account (devnet), shard 0, derived
+//   with Pyth's own SDK rule and verified live on devnet 5 Dec 2026,
+//   Step 0, see RUN_LOG.md: 42amVS4KgzR9rA28tkVYqVXjq9Qa8dcZQMbH5EYFX6XC
 import {
   Connection,
   PublicKey,
@@ -59,6 +63,34 @@ export const SOL_USD_PUSH_FEED_ACCOUNT = new PublicKey(
 );
 export const SOL_USD_FEED_ID_HEX =
   'ef0d8b6fda2ceba41da15d4095d1da392a0d2f8ed0c6c7bc0f4cfac8c280b56d';
+export const ETH_USD_PUSH_FEED_ACCOUNT = new PublicKey(
+  '42amVS4KgzR9rA28tkVYqVXjq9Qa8dcZQMbH5EYFX6XC',
+);
+export const ETH_USD_FEED_ID_HEX =
+  'ff61491a931112ddf1bd8147cd1b641375f79f5825126d665480874634fd0ace';
+
+/** Push feed account for an asset, 'SOL' or 'ETH'. */
+export function pushFeedAccountForAsset(asset: string): PublicKey {
+  return asset === 'ETH' ? ETH_USD_PUSH_FEED_ACCOUNT : SOL_USD_PUSH_FEED_ACCOUNT;
+}
+
+/** Feed id hex for an asset, 'SOL' or 'ETH'. */
+export function feedIdHexForAsset(asset: string): string {
+  return asset === 'ETH' ? ETH_USD_FEED_ID_HEX : SOL_USD_FEED_ID_HEX;
+}
+
+/** Asset for a market feed id hex. Unknown ids are SOL, the old
+ * behaviour, so markets created before ETH keep working. */
+export function assetForFeedIdHex(feedIdHex: string): 'SOL' | 'ETH' {
+  return feedIdHex.toLowerCase() === ETH_USD_FEED_ID_HEX ? 'ETH' : 'SOL';
+}
+
+/** Asset for a market id. ETH series use bases 11000000 to
+ * 18000000, SOL series use 1000000 to 8000000, same rule as
+ * the program, feed_id_for_market_id in state.rs. */
+export function assetForMarketId(marketId: number): 'SOL' | 'ETH' {
+  return marketId >= 11_000_000 && marketId <= 18_999_999 ? 'ETH' : 'SOL';
+}
 
 export const SIDE_YES = 1;
 export const SIDE_NO = 2;
@@ -238,12 +270,14 @@ export async function waitForFreshPythPrice(
   conn: Connection,
   closeTs: number,
   onWait?: (attempt: number) => void,
+  feedAccount: PublicKey = SOL_USD_PUSH_FEED_ACCOUNT,
+  feedIdHex: string = SOL_USD_FEED_ID_HEX,
 ): Promise<boolean> {
   for (let i = 0; i < 120; i++) {
     try {
-      const info = await fetchAccountInfoWithRetry(conn, SOL_USD_PUSH_FEED_ACCOUNT, 1);
+      const info = await fetchAccountInfoWithRetry(conn, feedAccount, 1);
       if (info?.data) {
-        const parsed = parsePythPublishTime(info.data);
+        const parsed = parsePythPublishTime(info.data, feedIdHex);
         if (parsed !== null && parsed >= closeTs) return true;
       }
     } catch {
@@ -256,14 +290,14 @@ export async function waitForFreshPythPrice(
 }
 
 // Publish time of a Pyth PriceUpdateV2 account, in seconds, or null
-// if the account is not a Fully verified SOL/USD update.
-export function parsePythPublishTime(data: Uint8Array): number | null {
+// if the account is not a Fully verified update for the given feed.
+export function parsePythPublishTime(data: Uint8Array, feedIdHex: string = SOL_USD_FEED_ID_HEX): number | null {
   if (data.length < 134) return null;
   const buf = Buffer.from(data);
   if (buf.subarray(0, 8).toString('hex') !== '22f123639d7ef4cd') return null;
   if (buf[40] !== 1) return null;
   const off = 41;
-  if (buf.subarray(off, off + 32).toString('hex') !== SOL_USD_FEED_ID_HEX) return null;
+  if (buf.subarray(off, off + 32).toString('hex') !== feedIdHex) return null;
   return Number(buf.readBigInt64LE(off + 52));
 }
 
@@ -317,6 +351,11 @@ export interface MarketState {
   creator: PublicKey;
   question: string;
   thresholdMicroUsd: bigint;
+  /** Pyth feed id stored on the market, offset 208, 32 bytes.
+   * This is the authority for which price settles the market:
+   * SOL feed for SOL markets, ETH feed for ETH markets. The
+   * asset is read from here, never guessed from the market id. */
+  feedIdHex: string;
   closeTs: bigint;
   settleDeadline: bigint;
   graceDeadline: bigint;
@@ -357,6 +396,7 @@ export function decodeMarket(address: PublicKey, data: Uint8Array): MarketState 
     creator: readPubkey(data, 8),
     question: readString(data, 40, 160),
     thresholdMicroUsd: readU64(d, 200),
+    feedIdHex: Buffer.from(data.slice(208, 240)).toString('hex'),
     closeTs: readI64(d, 240),
     settleDeadline: readI64(d, 248),
     graceDeadline: readI64(d, 256),
@@ -470,6 +510,7 @@ export async function placeBetIx(
   side: number,
   amountUsdcBaseUnits: bigint,
   mode: number = MODE_PARIMUTUEL,
+  feedAccount: PublicKey = SOL_USD_PUSH_FEED_ACCOUNT,
 ): Promise<TransactionInstruction> {
   const [position] = positionPda(market, bettor);
   const [vault] = vaultPda(market);
@@ -487,9 +528,11 @@ export async function placeBetIx(
   if (mode === MODE_HOUSE) {
     // House mode needs the live price to lock the odds, and the pool
     // to take the stake, as two trailing accounts after rent.
+    // The price account is the market's own asset price, SOL or
+    // ETH, never a fixed SOL account.
     const [pool] = housePoolPda();
     keys.push(
-      { pubkey: SOL_USD_PUSH_FEED_ACCOUNT, isSigner: false, isWritable: false },
+      { pubkey: feedAccount, isSigner: false, isWritable: false },
       { pubkey: pool, isSigner: false, isWritable: true },
     );
   }
@@ -503,6 +546,7 @@ export async function placeBetIx(
 export function resolveIx(
   resolver: PublicKey,
   market: PublicKey,
+  feedAccount: PublicKey = SOL_USD_PUSH_FEED_ACCOUNT,
 ): TransactionInstruction {
   return new TransactionInstruction({
     programId: PROGRAM_ID,
@@ -510,7 +554,7 @@ export function resolveIx(
       { pubkey: resolver, isSigner: true, isWritable: true },
       { pubkey: market, isSigner: false, isWritable: true },
       {
-        pubkey: SOL_USD_PUSH_FEED_ACCOUNT,
+        pubkey: feedAccount,
         isSigner: false,
         isWritable: false,
       },
@@ -568,6 +612,7 @@ export async function claimIx(
 export async function cashOutIx(
   bettor: PublicKey,
   market: PublicKey,
+  feedAccount: PublicKey = SOL_USD_PUSH_FEED_ACCOUNT,
 ): Promise<TransactionInstruction> {
   const [position] = positionPda(market, bettor);
   const [pool] = housePoolPda();
@@ -581,7 +626,7 @@ export async function cashOutIx(
       { pubkey: pool, isSigner: false, isWritable: true },
       { pubkey: bettorAta, isSigner: false, isWritable: true },
       { pubkey: TOKEN_PROGRAM_ID, isSigner: false, isWritable: false },
-      { pubkey: SOL_USD_PUSH_FEED_ACCOUNT, isSigner: false, isWritable: false },
+      { pubkey: feedAccount, isSigner: false, isWritable: false },
     ],
     data: instructionData(5),
   });
@@ -674,6 +719,11 @@ export function decodeMultiBet(address: PublicKey, data: Uint8Array): MultiBetSt
 export interface MultiLegArg {
   market: PublicKey;
   side: number;
+  /** Pyth push feed account for this leg's asset. Defaults to
+   * SOL when not given, the old behaviour. A mixed slip passes
+   * the SOL account for SOL legs and the ETH account for ETH
+   * legs, one price account per leg, in leg order. */
+  feedAccount?: PublicKey;
 }
 
 // Place a multi bet: one slip, one stake, combined odds multiply,
@@ -706,7 +756,14 @@ export async function placeMultiBetIx(
       { pubkey: TOKEN_PROGRAM_ID, isSigner: false, isWritable: false },
       { pubkey: SystemProgram.programId, isSigner: false, isWritable: false },
       { pubkey: SYSVAR_RENT_PUBKEY, isSigner: false, isWritable: false },
-      { pubkey: SOL_USD_PUSH_FEED_ACCOUNT, isSigner: false, isWritable: false },
+      // One price account per leg, in leg order, then one market
+      // account per leg. Each leg is priced against its own asset
+      // price, so a slip can mix SOL and ETH legs.
+      ...legs.map((leg) => ({
+        pubkey: leg.feedAccount ?? SOL_USD_PUSH_FEED_ACCOUNT,
+        isSigner: false,
+        isWritable: false,
+      })),
       ...legs.map((leg) => ({
         pubkey: leg.market,
         isSigner: false,
@@ -755,6 +812,7 @@ export async function cashOutMultiIx(
   bettor: PublicKey,
   multi: PublicKey,
   legMarkets: PublicKey[],
+  priceAccounts?: PublicKey[],
 ): Promise<TransactionInstruction> {
   const [pool] = housePoolPda();
   const bettorAta = await getAssociatedTokenAddress(USDC_MINT_DEVNET, bettor);
@@ -766,7 +824,15 @@ export async function cashOutMultiIx(
       { pubkey: pool, isSigner: false, isWritable: true },
       { pubkey: bettorAta, isSigner: false, isWritable: true },
       { pubkey: TOKEN_PROGRAM_ID, isSigner: false, isWritable: false },
-      { pubkey: SOL_USD_PUSH_FEED_ACCOUNT, isSigner: false, isWritable: false },
+      // One price account per leg, in leg order, then one market
+      // account per leg. Defaults to one SOL account per leg,
+      // the old behaviour. A mixed slip passes each leg's own
+      // asset price account here.
+      ...(priceAccounts ?? legMarkets.map(() => SOL_USD_PUSH_FEED_ACCOUNT)).map((a) => ({
+        pubkey: a,
+        isSigner: false,
+        isWritable: false,
+      })),
       ...legMarkets.map((m) => ({
         pubkey: m,
         isSigner: false,

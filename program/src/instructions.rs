@@ -39,6 +39,7 @@ use crate::state::{
     MULTI_BET_LEN, MULTI_LEG_LOST, MULTI_LEG_VOID, MULTI_LEG_WON,
     MULTI_MAX_LEGS, MULTI_MAX_STAKE_BASE, MULTI_MIN_LEGS,
     MULTI_MIN_STAKE_BASE, MULTI_SEED, MULTI_STATUS_CASHED_OUT, MULTI_STATUS_CLAIMED,
+    feed_id_for_market_id,
     MULTI_STATUS_LOST, MULTI_STATUS_OPEN, MULTI_STATUS_REFUNDED, POSITION_LEN,
     POSITION_LEN_V1, POSITION_SEED, SETTLEMENT_WINDOW_SECS, SIDE_NO, SIDE_YES,
     STATUS_CANCELLED, STATUS_OPEN, STATUS_RESOLVED, VAULT_SEED,
@@ -59,7 +60,7 @@ pub enum PredictionMarketInstruction {
     /// House mode takes two extra trailing accounts after rent: the Pyth
     /// price update account, then the HousePool token account.
     PlaceBet { side: u8, amount: u64 },
-    /// Resolve with the Pyth SOL/USD price. No args.
+    /// Resolve with the Pyth price of the market asset. No args.
     Resolve,
     /// Cancel after the 7-day grace period. No args.
     CancelStale,
@@ -81,8 +82,12 @@ pub enum PredictionMarketInstruction {
     /// One slip, one stake, combined odds multiply, max payout
     /// 100 USDC. House mode only, all legs must be on open house
     /// markets. Accounts: bettor, multi PDA, bettor token account,
-    /// HousePool, token program, SystemProgram, rent, Pyth price
-    /// update, then one market account per leg, in leg order.
+    /// HousePool, token program, SystemProgram, rent, then one
+    /// Pyth price update account per leg, in leg order, then one
+    /// market account per leg, in leg order. One price account
+    /// per leg is what lets a slip mix SOL and ETH legs: each
+    /// leg is priced against its own asset price, checked
+    /// against that leg market's stored feed id.
     PlaceMultiBet {
         id: u64,
         stake: u64,
@@ -99,8 +104,9 @@ pub enum PredictionMarketInstruction {
     /// leg market is still open. The house buys the whole slip
     /// back at the current combined odds, minus a 5 percent cut.
     /// Accounts: bettor, multi PDA, HousePool, bettor token
-    /// account, token program, Pyth price update, then one market
-    /// account per leg. No args.
+    /// account, token program, then one Pyth price update
+    /// account per leg, in leg order, then one market account
+    /// per leg. No args.
     CashOutMulti,
     /// Withdraw USDC from the HousePool to a destination token
     /// account. Only the program upgrade authority can call it,
@@ -400,6 +406,12 @@ fn create_market(
         ],
     )?;
 
+    // The feed id follows the market id: ETH series bases
+    // 11000000 to 18000000 get the ETH feed, everything else
+    // gets SOL, the old behaviour. The feed id is stored on
+    // the market, offset 208, 32 bytes, and every price check
+    // after creation reads it from there, never a fixed value.
+    // No instruction change, no market size change.
     let mut market = Market::new(
         *creator.key,
         question,
@@ -407,6 +419,7 @@ fn create_market(
         close_ts,
         market_bump,
         vault_bump,
+        feed_id_for_market_id(id),
     );
     market.set_id(id);
     market.set_mode(mode);
@@ -483,7 +496,7 @@ fn place_bet(
         }
         check_token_mint(pool, &crate::state::usdc_mint_devnet())?;
         let price_data = price_account.try_borrow_data()?;
-        let price = validate_price_update(price_account.owner, &price_data, clock.unix_timestamp)?;
+        let price = validate_price_update(price_account.owner, &price_data, clock.unix_timestamp, &market.feed_id)?;
         let odds = house_odds_milli(
             price.price_micro_usd,
             market.threshold_micro_usd,
@@ -491,6 +504,7 @@ fn place_bet(
             market.total_yes,
             market.total_no,
             side,
+            &market.feed_id,
         )?;
         locked_odds_milli = odds;
         // Pool solvency, on the capped payout only: after this stake
@@ -682,7 +696,7 @@ fn resolve(_program_id: &Pubkey, accounts: &[AccountInfo]) -> ProgramResult {
         return Err(PredictionMarketError::TooEarlyToResolve.into());
     }
     let price_data = price_update.try_borrow_data()?;
-    let price = validate_price_update(price_update.owner, &price_data, clock.unix_timestamp)?;
+    let price = validate_price_update(price_update.owner, &price_data, clock.unix_timestamp, &market.feed_id)?;
     // The price used must have been published inside the 10-minute
     // settlement window after close. A later price cannot settle this
     // market; if nobody resolves inside the window, the market stays
@@ -901,7 +915,7 @@ fn cash_out(program_id: &Pubkey, accounts: &[AccountInfo]) -> ProgramResult {
     // equals current when nothing moved, and immediate cash out
     // is 0.95 x stake, never more.
     let price_data = price_update.try_borrow_data()?;
-    let price = validate_price_update(price_update.owner, &price_data, clock.unix_timestamp)?;
+    let price = validate_price_update(price_update.owner, &price_data, clock.unix_timestamp, &market.feed_id)?;
     let time_left = market.close_ts - clock.unix_timestamp;
     let total_yes_ex = if position.side == SIDE_YES {
         market.total_yes.saturating_sub(position.stake())
@@ -920,6 +934,7 @@ fn cash_out(program_id: &Pubkey, accounts: &[AccountInfo]) -> ProgramResult {
         total_yes_ex,
         total_no_ex,
         position.side,
+        &market.feed_id,
     )?;
     let payout = cashout_payout(position.stake(), position.locked_odds_milli, current_odds)?;
     if payout > token_balance(pool_account)? {
@@ -1144,9 +1159,19 @@ fn place_multi_bet(
     let _token_program = next_account_info(iter)?;
     let system_program = next_account_info(iter)?;
     let _rent_account = next_account_info(iter)?;
-    let price_update = next_account_info(iter)?;
-    // One market account per leg, in leg order, after the price update.
-    let market_accounts: &[AccountInfo] = iter.as_slice();
+    // One Pyth price update account per leg, in leg order, then
+    // one market account per leg, in leg order. Each leg is
+    // priced against its own asset price, checked against that
+    // leg market's stored feed id, so a slip can mix SOL and
+    // ETH legs. Two legs on the same asset pass the same price
+    // account twice, which is fine, it is read only.
+    let rest: &[AccountInfo] = iter.as_slice();
+    let price_accounts: &[AccountInfo] = &rest[..legs.len().min(rest.len())];
+    let market_accounts: &[AccountInfo] = if rest.len() > legs.len() {
+        &rest[legs.len()..]
+    } else {
+        &[]
+    };
 
     if !bettor.is_signer {
         return Err(PredictionMarketError::Unauthorized.into());
@@ -1157,7 +1182,7 @@ fn place_multi_bet(
     if stake < MULTI_MIN_STAKE_BASE || stake > MULTI_MAX_STAKE_BASE {
         return Err(PredictionMarketError::MultiStakeExceeded.into());
     }
-    if market_accounts.len() != legs.len() {
+    if price_accounts.len() != legs.len() || market_accounts.len() != legs.len() {
         return Err(PredictionMarketError::InvalidLegCount.into());
     }
     for leg in &legs {
@@ -1192,13 +1217,14 @@ fn place_multi_bet(
     check_token_mint(pool_account, &crate::state::usdc_mint_devnet())?;
 
     let clock = Clock::get()?;
-    let price_data = price_update.try_borrow_data()?;
-    let price = validate_price_update(price_update.owner, &price_data, clock.unix_timestamp)?;
 
     // Pass 1: load every leg market and lock its odds on chain.
     // All legs must be on open house markets. The odds come from
-    // the live Pyth price, each market's own threshold, time left
-    // and money flow, exactly like a single house bet.
+    // the live price of each leg's own asset, each market's own
+    // threshold, time left and money flow, exactly like a single
+    // house bet. The price is validated against the leg market's
+    // stored feed id before any funds move, so an ETH leg can
+    // never be priced with a SOL price, or the other way round.
     let mut markets: Vec<Market> = Vec::with_capacity(legs.len());
     let mut leg_odds: Vec<u32> = Vec::with_capacity(legs.len());
     for (i, leg) in legs.iter().enumerate() {
@@ -1212,6 +1238,9 @@ fn place_multi_bet(
         if market.status != STATUS_OPEN || clock.unix_timestamp >= market.close_ts {
             return Err(PredictionMarketError::MarketNotOpen.into());
         }
+        let price_account = &price_accounts[i];
+        let price_data = price_account.try_borrow_data()?;
+        let price = validate_price_update(price_account.owner, &price_data, clock.unix_timestamp, &market.feed_id)?;
         let time_left = market.close_ts - clock.unix_timestamp;
         let odds = house_odds_milli(
             price.price_micro_usd,
@@ -1220,6 +1249,7 @@ fn place_multi_bet(
             market.total_yes,
             market.total_no,
             leg.side,
+            &market.feed_id,
         )?;
         leg_odds.push(odds);
         markets.push(market);
@@ -1476,8 +1506,15 @@ fn cash_out_multi(program_id: &Pubkey, accounts: &[AccountInfo]) -> ProgramResul
     let pool_account = next_account_info(iter)?;
     let bettor_token_account = next_account_info(iter)?;
     let _token_program = next_account_info(iter)?;
-    let price_update = next_account_info(iter)?;
-    let market_accounts: &[AccountInfo] = iter.as_slice();
+    // One Pyth price update account per leg, in leg order, then
+    // one market account per leg. The split needs the leg count,
+    // which is read from the multi account below, before the
+    // count check. Each open leg is priced against its own asset
+    // price, checked against that leg market's stored feed id,
+    // so a mixed SOL and ETH slip cashes out correctly. Two legs
+    // on the same asset pass the same price account twice, which
+    // is fine, it is read only.
+    let rest: &[AccountInfo] = iter.as_slice();
 
     if !bettor.is_signer {
         return Err(PredictionMarketError::Unauthorized.into());
@@ -1489,7 +1526,14 @@ fn cash_out_multi(program_id: &Pubkey, accounts: &[AccountInfo]) -> ProgramResul
     if multi.status != MULTI_STATUS_OPEN {
         return Err(PredictionMarketError::MultiAlreadySettled.into());
     }
-    if market_accounts.len() != multi.leg_count as usize {
+    let leg_count = multi.leg_count as usize;
+    let price_accounts: &[AccountInfo] = &rest[..leg_count.min(rest.len())];
+    let market_accounts: &[AccountInfo] = if rest.len() > leg_count {
+        &rest[leg_count..]
+    } else {
+        &[]
+    };
+    if price_accounts.len() != leg_count || market_accounts.len() != leg_count {
         return Err(PredictionMarketError::InvalidLegCount.into());
     }
     let (house_pda_key, house_bump) = house_pda(program_id);
@@ -1500,8 +1544,6 @@ fn cash_out_multi(program_id: &Pubkey, accounts: &[AccountInfo]) -> ProgramResul
     check_token_mint(pool_account, &crate::state::usdc_mint_devnet())?;
 
     let clock = Clock::get()?;
-    let price_data = price_update.try_borrow_data()?;
-    let price = validate_price_update(price_update.owner, &price_data, clock.unix_timestamp)?;
 
     // Cash out v2, 5 Dec 2026: cash out is allowed after some legs
     // have won, not only while every leg market is still open.
@@ -1547,6 +1589,12 @@ fn cash_out_multi(program_id: &Pubkey, accounts: &[AccountInfo]) -> ProgramResul
                 if clock.unix_timestamp >= market.close_ts {
                     return Err(PredictionMarketError::MarketNotOpen.into());
                 }
+                // Each open leg is priced against its own asset:
+                // the price account at the same index, validated
+                // against this leg market's stored feed id.
+                let price_account = &price_accounts[i];
+                let price_data = price_account.try_borrow_data()?;
+                let price = validate_price_update(price_account.owner, &price_data, clock.unix_timestamp, &market.feed_id)?;
                 let time_left = market.close_ts - clock.unix_timestamp;
                 let total_yes_ex = if leg_side == SIDE_YES {
                     market.total_yes.saturating_sub(multi.stake)
@@ -1565,6 +1613,7 @@ fn cash_out_multi(program_id: &Pubkey, accounts: &[AccountInfo]) -> ProgramResul
                     total_yes_ex,
                     total_no_ex,
                     leg_side,
+                    &market.feed_id,
                 )?;
                 current_odds.push(odds);
                 locked_cashout_odds.push(leg_locked_odds_milli);

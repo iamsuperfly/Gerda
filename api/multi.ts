@@ -232,6 +232,28 @@ async function sb(path: string, method: string, body?: unknown, prefer?: string)
   return JSON.parse(text);
 }
 
+// Asset of a leg, 'SOL' or 'ETH'. Old callers send none, which
+// means SOL, the old behaviour.
+function assetOf(leg: any): string {
+  return typeof leg?.asset === 'string' && leg.asset === 'ETH' ? 'ETH' : 'SOL';
+}
+
+// Send a leg row that carries the asset column, falling back to
+// the row without it when the migration has not run yet, so SOL
+// recording never breaks between the push and the migration run.
+// PostgREST reports an unknown column as PGRST204. Any other
+// failure is rethrown.
+async function sbLegWrite(path: string, method: string, row: Record<string, unknown>, prefer?: string): Promise<any> {
+  try {
+    return await sb(path, method, row, prefer);
+  } catch (e) {
+    const msg = e instanceof Error ? e.message : '';
+    if (!msg.includes('asset')) throw e;
+    const { asset: _asset, ...withoutAsset } = row;
+    return await sb(path, method, withoutAsset, prefer);
+  }
+}
+
 // Helius devnet RPC, server side, with the key from the env var.
 // Used only to check chain truth: a transaction landed, a market
 // account, a multi account. The key never leaves the server.
@@ -370,7 +392,7 @@ async function insertMultiLegs(
   }
   for (let i = 0; i < legs.length; i += 1) {
     const leg = legs[i];
-    await sb(
+    await sbLegWrite(
       'multi_legs?on_conflict=multi_bet_id,leg_index',
       'POST',
       {
@@ -378,6 +400,7 @@ async function insertMultiLegs(
         leg_index: i,
         market_address: leg.market_address,
         market_id: Number(leg.market_id),
+        asset: assetOf(leg),
         series: typeof leg.series === 'string' ? leg.series : '',
         side: Number(leg.side),
         locked_odds_milli: leg.locked_odds_milli ?? null,
@@ -416,6 +439,7 @@ async function ensureLegDetails(
     const detail: Record<string, unknown> = {
       market_address: leg.market_address,
       market_id: Number(leg.market_id),
+      asset: assetOf(leg),
       series: typeof leg.series === 'string' ? leg.series : '',
       side: Number(leg.side),
       locked_odds_milli: leg.locked_odds_milli ?? null,
@@ -425,7 +449,7 @@ async function ensureLegDetails(
     if (results?.[i] !== undefined) detail.result = results[i];
     const row = existing[i];
     if (!row) {
-      await sb(
+      await sbLegWrite(
         'multi_legs?on_conflict=multi_bet_id,leg_index',
         'POST',
         { multi_bet_id: multiBetId, leg_index: i, ...detail, result: detail.result ?? 'pending' },
@@ -438,7 +462,7 @@ async function ensureLegDetails(
       if (row[key] !== value && Number(row[key]) !== Number(value)) patch[key] = value;
     }
     if (Object.keys(patch).length > 0) {
-      await sb(`multi_legs?id=eq.${row.id}`, 'PATCH', patch);
+      await sbLegWrite(`multi_legs?id=eq.${row.id}`, 'PATCH', patch);
     }
   }
 }
@@ -451,12 +475,18 @@ async function ensureLegDetails(
 // the chain, where the series was never stored on chain.
 function seriesForMarketId(marketId: number): string {
   const base = Math.floor(marketId / 1000000) * 1000000;
-  const idx = base >= 5000000 ? (base - 5000000) / 1000000 : (base - 1000000) / 1000000;
-  if (idx === 0) return '30m';
-  if (idx === 1) return '1h';
-  if (idx === 2) return '4h';
-  if (idx === 3) return '1d';
-  return '';
+  const labels: Record<number, string> = {
+    1000000: '30m', 2000000: '1h', 3000000: '4h', 4000000: '1d',
+    5000000: '30m', 6000000: '1h', 7000000: '4h', 8000000: '1d',
+    11000000: '30m', 12000000: '1h', 13000000: '4h', 14000000: '1d',
+    15000000: '30m', 16000000: '1h', 17000000: '4h', 18000000: '1d',
+  };
+  return labels[base] ?? '';
+}
+
+/** Asset for a market id, same rule as the program. */
+function assetForMarketId(marketId: number): string {
+  return marketId >= 11_000_000 && marketId <= 18_999_999 ? 'ETH' : 'SOL';
 }
 
 // Payout for a multi bet, from the leg odds on chain: stake x
@@ -701,6 +731,7 @@ async function refreshMulti(wallet: string, multiAddress: string): Promise<any> 
     legMeta.push({
       market_address: marketAddress,
       market_id: Number(market.marketId),
+      asset: assetForMarketId(Number(market.marketId)),
       series: seriesForMarketId(Number(market.marketId)),
       side: leg.side,
       locked_odds_milli: leg.lockedOddsMilli > 0 ? leg.lockedOddsMilli : null,
