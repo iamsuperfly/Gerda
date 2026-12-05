@@ -174,6 +174,12 @@ export function isPayoutCapped(stakeUsdc: number, odds: number): boolean {
 // Cash out v2, 5 Dec 2026: with the own stake excluded, locked
 // equals current when nothing moved, so immediate cash out is
 // 0.95 x stake, never more than the stake.
+// Cash out v3, 5 Dec 2026: a single bet has no won legs, so its
+// cash out is capped at 0.95 x stake, always. A single can never
+// profit from a cash out, the win comes from the claim at
+// resolve. Live proof: a 1 USDC multi paid 1.644018 USDC with
+// no leg won, a stress test multi paid 1.593953 USDC on 1 USDC
+// with no leg won. Under v3 both pay at most 0.95 USDC.
 export function cashOutFor(
   stakeUsdc: number,
   lockedOdds: number,
@@ -183,5 +189,5 @@ export function cashOutFor(
   const gross = Math.min(stakeUsdc * lockedOdds, HOUSE_MAX_PAYOUT_USDC);
   const value =
     ((stakeUsdc * lockedOdds) / currentOdds) * HOUSE_CASHOUT_MULTIPLIER;
-  return Math.max(0, Math.min(gross, value));
+  return Math.max(0, Math.min(gross, value, stakeUsdc * HOUSE_CASHOUT_MULTIPLIER));
 }

@@ -611,6 +611,106 @@ only, SOL and ETH markets keep running. Linked picks stay OFF.
 No new Supabase migration: the asset column already exists,
 BTC is just a third value in it.
 
+### 5.7d Cash out v3, 5 Dec 2026, approved by Superfly
+
+Three problems, all proved live the same day, all fixed in
+the program and in the frontend preview, so the two agree.
+
+1. Freshness gate, 120 seconds, per asset. The cash out
+preview priced a stale Pyth price, the program priced the
+fresh price at tx time, and the two disagreed by 68 percent
+on a stress test multi: preview 0.9483 USDC, paid 1.593953
+USDC on a 1 USDC stake. Cause: the ETH push feed went 246
+seconds between publishes, 1796470274 to 1796470520, then
+jumped $1401.26 to $1405.51, collapsing the current odds on
+both ETH legs. A single had the same cause, smaller: preview
+0.798763 USDC on a stale SOL $57.07, paid 0.948779 USDC
+after SOL rose to $57.22, up 18.8 percent. The program price
+age limit was 600 seconds, far too lax for a live price
+trade. Now a cash out price must be at most 120 seconds old,
+per asset, not global, because feeds go stale per asset: ETH
+went 246 seconds while SOL and BTC kept updating. The limit
+is 120 because live ages seen the same day were SOL 18 to
+43 seconds, BTC 47 seconds, ETH 103 seconds, all inside it,
+and the frontend already treats a Pyth age of 120 seconds
+or more as stale in pyth.ts, same limit. The program rejects
+a stale cash out price with CashoutPriceStale, error 30, so
+a direct program call cannot bypass the frontend gate. The
+frontend reads the Pyth push feed age from the chain for
+each leg asset, because the display live price is Binance
+and CoinGecko, whose age is always 0, so they cannot tell a
+fresh Pyth price from a stale one. When the price is stale
+or unreadable, the cash out shows no figure at all, only
+"Cash out is paused while the price updates, try again in
+a moment." A stale figure is worse than no figure. Resolve
+and place keep the 600 second limit, only cash out is
+stricter. A fresh price can still move between preview and
+tx, the 12:12 live multi previewed 1.526122 USDC and paid
+1.644018 USDC after a fresh SOL price arrived 9 seconds
+before the tx, up 7.7 percent, so the freshness gate alone
+does not fix the preview, the no-win cap below bounds it.
+
+2. No-win cap, 0.95 x stake x the won legs. A cash out paid
+more than the stake minutes after placing, with no leg won:
+a 1 USDC multi previewed 1.5402 USDC and paid 1.644018
+USDC, a stress test multi paid 1.593953 USDC on 1 USDC,
+both with no leg won. Root cause: the locked combined was
+in the hundreds, the current combined fell a little, and
+the 0.95 discount does nothing against that ratio. Now,
+while no leg has won, a cash out pays at most 0.95 x stake,
+single and multi, in the program and in the frontend. A
+single bet has no won legs, so a single cash out is capped
+at 0.95 x stake, always: a single can never profit from a
+cash out, it can only cut a loss, and the win comes from
+the claim at resolve. Once a leg has won, the won leg's
+locked odds are banked, and the cash out may rise above
+stake in proportion to the won legs: cap is 0.95 x stake x
+the product of the locked odds of the won legs. A void leg
+adds nothing, it is out of both products. A lost leg ends
+the slip, no cash out. The cap sits under the full locked
+payout and the 100 USDC payout cap. Worked examples, slip
+5 USDC, legs locked 2.00x and 2.00x, one leg won: open leg
+at 2.00x, v2 pays 9.50 USDC, cap is 0.95 x 5 x 2.00 =
+9.50 USDC, so it still pays 9.50 USDC. Open leg moved your
+way to 1.50x, v2 would pay 12.67 USDC, cap binds at 9.50
+USDC. Both legs won, current 1.00x, cap is 0.95 x 5 x 4.00
+= 19.00 USDC, it pays 19.00 USDC, claiming would pay the
+full 20 USDC. Live cases under v3: the 12:12 multi pays at
+most 0.95 USDC instead of 1.644018 USDC, stress test J
+pays at most 0.95 USDC instead of 1.593953 USDC, and it is
+also rejected outright for the stale ETH price, stress test
+K pays 0.949 USDC as before, under the cap, stress test G
+pays 0.948779 USDC as before, under the cap.
+
+3. Placement gate uses live odds. The frontend slipTooBig
+gate used preview odds captured when legs were added, the
+program locks real odds at placement from live Pyth, they
+diverged, and a 2961x slip placed at 11:56 WAT after the
+cap fix was live, max stake 100 divided by 2961 = 0.03
+USDC, below the 1 USDC minimum, it should have been
+blocked with "These picks pay too much to place as one
+slip. Remove a pick to lower the total odds." Now, at
+confirm time, the slip is re-priced with fresh Pyth prices,
+one per leg, and the live market totals for each leg, and
+the confirm panel opens on the re-priced odds, or stays
+closed with the same too big message, or with "Price is
+updating, try again in a moment." when a leg price is stale.
+The program also rejects a slip whose uncapped combined
+odds are over 100x, MultiCombinedOddsTooHigh, error 31,
+on the locked odds, so it cannot be bypassed from the
+frontend. A combined of exactly 100x still fits a 1 USDC
+stake. This also means a 700x slip like stress test K can
+no longer be placed at all, that is the cap fix working as
+intended, not a regression: a slip that can only ever pay
+100 USDC on a 1 USDC stake at 700x is a lottery ticket,
+and the app must not offer it as a normal slip.
+
+Unchanged: overround 1.05, odds clamp 1.01 to 50.00, sigma
+SOL 0.030, ETH 0.010, BTC 0.008, flow weight 0.05, own
+stake excluded from current odds, 100 USDC payout cap,
+1 USDC minimum stake, 50 USDC maximum, no new
+instructions, no market size change.
+
 ### 5.8 Keeper
 
 No new instruction is needed to create a house market, CreateMarket

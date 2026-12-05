@@ -109,6 +109,40 @@ async function fetchPyth(
   return null;
 }
 
+// Cash out v3, 5 Dec 2026: the raw Pyth push feed price for an
+// asset, with its real publish age, no age cutoff. The display
+// prices above are Binance and CoinGecko, their age is always 0,
+// so they cannot tell a fresh Pyth price from a stale one. Only
+// this read can drive the cash out freshness gate: a cash out
+// must not be priced on a Pyth price older than 120 seconds.
+// Returns null when the account cannot be read or parsed.
+export async function fetchPythFeedPrice(
+  asset: 'SOL' | 'ETH' | 'BTC',
+  connection: Connection,
+): Promise<LivePrice | null> {
+  const account = asset === 'BTC' ? BTC_USD_PUSH_FEED_ACCOUNT : asset === 'ETH' ? ETH_USD_PUSH_FEED_ACCOUNT : SOL_USD_PUSH_FEED_ACCOUNT;
+  const feedIdHex = asset === 'BTC' ? BTC_USD_FEED_ID_HEX : asset === 'ETH' ? ETH_USD_FEED_ID_HEX : SOL_USD_FEED_ID_HEX;
+  try {
+    const info = await connection.getAccountInfo(account);
+    if (!info?.data) return null;
+    return parsePriceUpdateV2(Buffer.from(info.data), feedIdHex);
+  } catch {
+    return null;
+  }
+}
+
+// Cash out v3, 5 Dec 2026: the age in seconds of the Pyth push
+// feed price for an asset, or null when it cannot be read. Null
+// is treated as stale by the caller, cash out pauses, it never
+// prices on an unknown age.
+export async function fetchPythFeedAge(
+  asset: 'SOL' | 'ETH' | 'BTC',
+  connection: Connection,
+): Promise<number | null> {
+  const price = await fetchPythFeedPrice(asset, connection);
+  return price ? price.ageSeconds : null;
+}
+
 export async function fetchLiveSolPrice(
   connection: Connection,
   account: PublicKey = SOL_USD_PUSH_FEED_ACCOUNT,

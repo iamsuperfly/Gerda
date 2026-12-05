@@ -87,15 +87,22 @@ export function maxStakeForCap(legOdds: number[]): number {
 // in both, it is removed from the payout maths, exactly as on
 // claim. The caller builds those products, see App.tsx, and the
 // program prices them the same way in cash_out_multi.
+// Cash out v3, 5 Dec 2026: wonCombined is the product of the
+// locked odds of the legs that already won, 1 when none have
+// won. The cash out is also capped at 0.95 x stake x the won
+// legs, so with no leg won it pays at most 0.95 x stake, and
+// the open legs cannot lift it past the won legs until they
+// win too.
 export function multiCashOutFor(
   stakeUsdc: number,
   lockedCombined: number,
   currentCombined: number,
   cappedPayout: number,
+  wonCombined: number = 1,
 ): number {
   if (stakeUsdc <= 0 || lockedCombined <= 0 || currentCombined <= 0) return 0;
   const value = ((stakeUsdc * lockedCombined) / currentCombined) * MULTI_CASHOUT_MULTIPLIER;
-  return Math.max(0, Math.min(cappedPayout, value));
+  return Math.max(0, Math.min(cappedPayout, value, stakeUsdc * MULTI_CASHOUT_MULTIPLIER * wonCombined));
 }
 
 export type LegResult = 'pending' | 'won' | 'lost' | 'void';

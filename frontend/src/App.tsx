@@ -46,10 +46,11 @@ import {
   roundThresholdUsd,
   seriesForAsset,
 } from './lib/recurring';
-import { fetchLiveBtcPrice, fetchLiveEthPrice, fetchLivePrice, type LivePrice } from './lib/pyth';
+import { fetchLiveBtcPrice, fetchLiveEthPrice, fetchLivePrice, fetchPythFeedAge, fetchPythFeedPrice, type LivePrice } from './lib/pyth';
 import { cappedPayoutFor, cashOutFor, formatOdds, houseOdds, payoutFor, sigmaForAsset } from './lib/houseOdds';
 import {
   MULTI_MAX_LEGS,
+  MULTI_MAX_PAYOUT_USDC,
   MULTI_MIN_LEGS,
   MULTI_MIN_STAKE_USDC,
   cappedPayoutUsdc,
@@ -105,6 +106,14 @@ import {
   type Session,
   type SignedIn,
 } from './lib/auth';
+
+// Cash out v3, 5 Dec 2026: a cash out is priced on a live Pyth
+// price, so its price must be at most 120 seconds old, per asset.
+// The ETH push feed went 246 seconds between publishes on 5 Dec
+// 2026 while SOL and BTC kept updating, and that stale price
+// plus the jump after it made a multi cash out preview wrong by
+// 68 percent. Same limit as the program, MAX_CASHOUT_PRICE_AGE_SECS.
+const CASHOUT_MAX_PRICE_AGE_SECS = 120;
 
 // All twenty four series the keeper creates, house and parimutuel,
 // 30m, 1h, 4h, 1d, SOL, ETH and BTC. The picker only shows the four
@@ -317,9 +326,15 @@ export default function App() {
   // My bets filter: All bets, Single bets or Multi bets.
   // Default All, so single bets and multi slips show together.
   const [betsFilter, setBetsFilter] = useState<'all' | 'single' | 'multi'>('all');
-  // The filter menu is custom, not a native <select>, so it
-  // matches the Gerda theme instead of the phone system menu.
+  // My bets status filter: All, Active, Won, Lost or Cashed out.
+  // Default All, so every status shows. It filters the rows
+  // already loaded, no new read, and combines with the type
+  // filter above: type AND status.
+  const [statusFilter, setStatusFilter] = useState<'all' | 'active' | 'won' | 'lost' | 'cashed_out'>('all');
+  // The filter menus are custom, not native <select>s, so they
+  // match the Gerda theme instead of the phone system menu.
   const [betsFilterOpen, setBetsFilterOpen] = useState(false);
+  const [statusFilterOpen, setStatusFilterOpen] = useState(false);
   // True while My bets or My multi bets are loading, so the
   // section can say Loading instead of "No bets yet" while the
   // first load is still running.
@@ -380,6 +395,20 @@ export default function App() {
   const [slipLegs, setSlipLegs] = useState<SlipLeg[]>([]);
   const [multiStake, setMultiStake] = useState('5');
   const [multiConfirm, setMultiConfirm] = useState(false);
+  // Cash out v3, 5 Dec 2026: the age in seconds of the Pyth push
+  // feed price per asset, read from the chain, not from Binance.
+  // The display live prices have age 0 always, so they cannot
+  // tell a fresh Pyth price from a stale one. Null or missing
+  // means unknown, treated as stale, cash out pauses.
+  const [pythAge, setPythAge] = useState<Record<string, number | null>>({});
+  // Cash out v3, 5 Dec 2026: the slip re-priced at confirm time
+  // with fresh Pyth prices, one per leg, read from the chain.
+  // The preview odds from when legs were added go stale, and the
+  // program locks live odds at placement, so a slip that looked
+  // placeable at add time can be over 100x at confirm time.
+  // Null means no reprice has run yet for this slip.
+  const [slipReprice, setSlipReprice] = useState<{ combined: number; maxStake: number; tooBig: boolean; stale: boolean } | null>(null);
+  const [slipRepriceBusy, setSlipRepriceBusy] = useState(false);
   // The slip id of the multi bet just placed, so the save after
   // the transaction lands reads back the same slip account.
   const placedMultiId = useRef<bigint | null>(null);
@@ -521,6 +550,45 @@ export default function App() {
       clearInterval(t);
     };
   }, [connection]);
+
+  // Cash out v3, 5 Dec 2026: poll the Pyth push feed age for the
+  // assets that have an open cash out, every 10 seconds, same
+  // cadence as the live price tick. Only assets with an open
+  // single position or an open multi leg are read, so the page
+  // does not spend RPC reads when nothing can be cashed out.
+  // An age over 120 seconds, or an unreadable feed, pauses the
+  // cash out, it never shows a stale figure.
+  useEffect(() => {
+    let stop = false;
+    const tick = async () => {
+      const assets = new Set<string>();
+      if (position && market && market.status === 0 && !position.claimed && position.lockedOddsMilli > 0) {
+        assets.add(assetForFeedIdHex(market.feedIdHex));
+      }
+      for (const m of myMultis) {
+        if (m.row.status !== 'open') continue;
+        for (const l of m.row.legs) assets.add(l.asset ?? 'SOL');
+      }
+      if (assets.size === 0) {
+        if (!stop) setPythAge({});
+        return;
+      }
+      const entries = await Promise.all(
+        [...assets].map(async (a) => {
+          const age = await fetchPythFeedAge(a as 'SOL' | 'ETH' | 'BTC', connection);
+          return [a, age] as const;
+        }),
+      );
+      if (stop) return;
+      setPythAge(Object.fromEntries(entries));
+    };
+    tick();
+    const t = setInterval(tick, 10_000);
+    return () => {
+      stop = true;
+      clearInterval(t);
+    };
+  }, [connection, position, market, myMultis]);
 
   useEffect(() => {
     livePriceRef.current = livePrice;
@@ -1318,11 +1386,74 @@ export default function App() {
       return [...prev, leg];
     });
     setMultiConfirm(false);
+    setSlipReprice(null);
   }
 
   function removeSlipLeg(marketAddress: string): void {
     setSlipLegs((prev) => prev.filter((l) => l.marketAddress !== marketAddress));
     setMultiConfirm(false);
+    setSlipReprice(null);
+  }
+
+  // Cash out v3, 5 Dec 2026: re-price the whole slip at confirm
+  // time with fresh Pyth prices, one per leg, read from the
+  // chain, and the live market totals for each leg. The preview
+  // odds from when legs were added go stale, and the program
+  // locks live odds at placement from live Pyth, so the two can
+  // diverge, a 2961x slip placed on 5 Dec 2026 after the cap
+  // fix was live. If any leg price is older than 120 seconds
+  // or cannot be read, the slip is stale and does not confirm.
+  // If the re-priced combined is over 100x, the useful max
+  // stake falls below the 1 USDC minimum, the slip is too big
+  // and does not confirm. Otherwise the confirm panel opens
+  // on the re-priced odds, and the program re-checks the same
+  // 100x limit on the locked odds as a backstop.
+  async function repriceSlipAndConfirm(): Promise<void> {
+    if (!publicKey || liveSlipLegs.length < MULTI_MIN_LEGS || slipRepriceBusy) return;
+    setSlipRepriceBusy(true);
+    setSlipReprice(null);
+    try {
+      const conn = makeConnection();
+      const now = Math.floor(Date.now() / 1000);
+      const odds: number[] = [];
+      let stale = false;
+      for (const leg of liveSlipLegs) {
+        const legAsset = (leg.asset ?? 'SOL') as 'SOL' | 'ETH' | 'BTC';
+        const [pythPrice, info] = await Promise.all([
+          fetchPythFeedPrice(legAsset, conn),
+          fetchAccountInfoWithRetry(conn, new PublicKey(leg.marketAddress), 1),
+        ]);
+        if (!pythPrice || pythPrice.ageSeconds > CASHOUT_MAX_PRICE_AGE_SECS || !info) {
+          stale = true;
+          break;
+        }
+        const legMarket = decodeMarket(new PublicKey(leg.marketAddress), info.data);
+        const timeLeftLeg = Number(legMarket.closeTs) - now;
+        if (timeLeftLeg <= 0) {
+          stale = true;
+          break;
+        }
+        const o = houseOdds({
+          livePriceUsd: pythPrice.priceUsd,
+          thresholdUsd: Number(legMarket.thresholdMicroUsd) / 1000000,
+          timeLeftSecs: timeLeftLeg,
+          totalYesUsdc: Number(legMarket.totalYes) / 1000000,
+          totalNoUsdc: Number(legMarket.totalNo) / 1000000,
+          sigmaUsd: sigmaForAsset(legAsset),
+        });
+        odds.push(leg.side === SIDE_YES ? o.yesOdds : o.noOdds);
+      }
+      if (stale) {
+        setSlipReprice({ combined: 0, maxStake: 0, tooBig: false, stale: true });
+        return;
+      }
+      const combined = combinedOdds(odds);
+      const maxStake = maxStakeForCap(odds);
+      setSlipReprice({ combined, maxStake, tooBig: maxStake < MULTI_MIN_STAKE_USDC, stale: false });
+      if (maxStake >= MULTI_MIN_STAKE_USDC) setMultiConfirm(true);
+    } finally {
+      setSlipRepriceBusy(false);
+    }
   }
 
   async function copyLink(link: string): Promise<void> {
@@ -1735,7 +1866,18 @@ export default function App() {
         ? houseCashOut.yesOdds
         : houseCashOut.noOdds
       : null;
+  // Cash out v3, 5 Dec 2026: the Pyth price for this market's
+  // asset must be at most 120 seconds old. The display live
+  // price is Binance, its age is always 0, so only the chain
+  // read in pythAge can drive this gate. Unknown age is stale,
+  // cash out pauses and shows no figure at all.
+  const cashOutPriceStale =
+    market === null ||
+    pythAge[marketAsset] === undefined ||
+    pythAge[marketAsset] === null ||
+    (pythAge[marketAsset] as number) > CASHOUT_MAX_PRICE_AGE_SECS;
   const cashOutValue =
+    !cashOutPriceStale &&
     lockedOdds !== null && positionCurrentOdds !== null
       ? cashOutFor(positionStakeUsdc, lockedOdds, positionCurrentOdds)
       : null;
@@ -1748,6 +1890,19 @@ export default function App() {
     !position.claimed &&
     cashOutValue !== null &&
     cashOutValue > 0;
+  // Cash out is paused, not priced, when the Pyth price is stale.
+  // The figure is hidden on purpose, a stale figure is worse
+  // than no figure: on 5 Dec 2026 a stale ETH price made a
+  // multi preview wrong by 68 percent.
+  const cashOutPaused =
+    isHouse &&
+    market !== null &&
+    market.status === 0 &&
+    timeLeft > 0 &&
+    position !== null &&
+    !position.claimed &&
+    lockedOdds !== null &&
+    cashOutPriceStale;
   const houseMaxBet =
     timeLeft < HOUSE_LAST_MIN_SECS
       ? HOUSE_MAX_BET_LAST_MIN_USDC
@@ -1788,7 +1943,13 @@ export default function App() {
   // When the combined odds are over 100x, the useful max stake
   // falls below the 1 USDC minimum stake, so no legal stake
   // exists. The program would take 1 USDC and pay 100, but the
-  // app must not offer a slip that can never be placed.
+  // app must not offer a slip that can never be placed. Cash
+  // out v3, 5 Dec 2026: this preview gate is not the binding
+  // one any more. At confirm time the slip is re-priced with
+  // fresh Pyth prices, and the program rejects a slip whose
+  // locked combined is over 100x, because the preview odds
+  // from when legs were added go stale and a 2961x slip placed
+  // after the cap fix was live.
   const slipTooBig = slipMaxStake < MULTI_MIN_STAKE_USDC;
   // Cap the stake in the app at the useful max: 100 divided by
   // the combined odds, never above the 50 USDC slip limit.
@@ -1813,6 +1974,25 @@ export default function App() {
   // A multi slip with no picks is a broken save, never show
   // it in My bets, no Claim or Share for a 0-pick slip.
   const visibleMultis = myMultis.filter((m) => m.row.legs.length > 0);
+
+  // Status filter for My bets. Active is a saved row still
+  // open, Won is won or claimed, Lost is lost, Cashed out is
+  // cashed out. Refunded and cancelled rows fit none of those,
+  // so they only show under All, never hidden there.
+  const matchesStatusFilter = (status: string) =>
+    statusFilter === 'all' ? true
+    : statusFilter === 'active' ? status === 'open'
+    : statusFilter === 'won' ? status === 'won' || status === 'claimed'
+    : statusFilter === 'lost' ? status === 'lost'
+    : status === 'cashed_out';
+  const filteredBets = myBets.filter(({ row }) => matchesStatusFilter(row.status));
+  const filteredMultis = visibleMultis.filter((m) => matchesStatusFilter(m.row.status));
+  // Empty state text for a filtered section, so a filter with
+  // no matches says what was filtered, not that no bets exist.
+  const emptyBetsText = (kind: 'single' | 'multi') =>
+    statusFilter === 'all'
+      ? kind === 'single' ? 'No single bets yet.' : 'No multi bets yet.'
+      : `No ${statusFilter === 'cashed_out' ? 'cashed out' : statusFilter} ${kind} bets yet.`;
 
   // Your profile and My bets, kept together. They live only on
   // /profile, a whole different page, never on the home page.
@@ -1917,8 +2097,9 @@ export default function App() {
           {(myBetsLoading || myMultisLoading) && myBets.length === 0 && visibleMultis.length === 0 && (
             <p>Loading your bets...</p>
           )}
+          <div className="bets-filters">
           <div className="bets-filter">
-            <button type="button" className="bets-filter-btn" aria-haspopup="listbox" aria-expanded={betsFilterOpen} onClick={() => setBetsFilterOpen((o) => !o)}>
+            <button type="button" className="bets-filter-btn" aria-haspopup="listbox" aria-expanded={betsFilterOpen} onClick={() => { setStatusFilterOpen(false); setBetsFilterOpen((o) => !o); }}>
               Show: {betsFilter === 'all' ? 'All bets' : betsFilter === 'single' ? 'Single bets' : 'Multi bets'} <span aria-hidden="true">▾</span>
             </button>
             {betsFilterOpen && (
@@ -1934,10 +2115,28 @@ export default function App() {
               </>
             )}
           </div>
+          <div className="bets-filter">
+            <button type="button" className="bets-filter-btn" aria-haspopup="listbox" aria-expanded={statusFilterOpen} onClick={() => { setBetsFilterOpen(false); setStatusFilterOpen((o) => !o); }}>
+              Status: {statusFilter === 'all' ? 'All' : statusFilter === 'active' ? 'Active' : statusFilter === 'won' ? 'Won' : statusFilter === 'lost' ? 'Lost' : 'Cashed out'} <span aria-hidden="true">▾</span>
+            </button>
+            {statusFilterOpen && (
+              <>
+                <button type="button" className="bets-filter-backdrop" aria-label="Close status filter menu" onClick={() => setStatusFilterOpen(false)} />
+                <div className="bets-filter-menu" role="listbox" aria-label="Filter by status">
+                  {(['all', 'active', 'won', 'lost', 'cashed_out'] as const).map((f) => (
+                    <button key={f} type="button" role="option" aria-selected={statusFilter === f} className={`bets-filter-option${statusFilter === f ? ' selected' : ''}`} onClick={() => { setStatusFilter(f); setStatusFilterOpen(false); }}>
+                      {f === 'all' ? 'All' : f === 'active' ? 'Active' : f === 'won' ? 'Won' : f === 'lost' ? 'Lost' : 'Cashed out'}
+                    </button>
+                  ))}
+                </div>
+              </>
+            )}
+          </div>
+          </div>
           {betsFilter !== 'multi' && (
             <>
-              {myBets.length === 0 && !myBetsLoading && (<p>No single bets yet.</p>)}
-          {myBets.map(({ row, market: prev, position: prevPos }) => {
+              {filteredBets.length === 0 && !myBetsLoading && (<p>{emptyBetsText('single')}</p>)}
+          {filteredBets.map(({ row, market: prev, position: prevPos }) => {
             const prevStake = Number(prevPos.amountYes + prevPos.amountNo) / 1000000;
             const prevOdds = prevPos.lockedOddsMilli > 0 ? prevPos.lockedOddsMilli / 1000 : null;
             const prevWon = prev.status === 1 && prev.winningSide === prevPos.side;
@@ -1985,8 +2184,8 @@ export default function App() {
           {betsFilter !== 'single' && (
             <>
               <h3>Multi bets</h3>
-              {visibleMultis.length === 0 && !myMultisLoading && (<p>No multi bets yet.</p>)}
-          {visibleMultis.map(({ row, legs }) => {
+              {filteredMultis.length === 0 && !myMultisLoading && (<p>{emptyBetsText('multi')}</p>)}
+          {filteredMultis.map(({ row, legs }) => {
             const results = legs.map(({ leg, market: legMarket }) =>
               legMarket
                 ? legResult(legMarket.status, legMarket.winningSide, leg.side)
@@ -2015,6 +2214,27 @@ export default function App() {
               .map((l) => (l.locked_odds_milli ?? 0) / 1000);
             const multiLockedCashoutCombined = combinedOdds(multiLockedCashoutOdds);
             const multiCashoutCap = cappedPayoutUsdc(row.stake_usdc, multiLockedCashoutOdds);
+            // Cash out v3, 5 Dec 2026: the won product is the
+            // product of the locked odds of the legs that already
+            // won, 1 when none have won. The cash out is capped
+            // at 0.95 x stake x the won legs, so with no leg won
+            // it pays at most 0.95 x stake.
+            const multiWonCombined = combinedOdds(
+              row.legs
+                .filter((_, i) => results[i] === 'won')
+                .map((l) => (l.locked_odds_milli ?? 0) / 1000),
+            ) || 1;
+            // Cash out v3, 5 Dec 2026: every still open leg needs
+            // a Pyth price at most 120 seconds old, per leg asset.
+            // Won and void legs need no price. A stale or unknown
+            // price pauses the cash out, it never shows a stale
+            // figure: on 5 Dec 2026 a stale ETH price made a
+            // multi preview wrong by 68 percent.
+            const multiPriceStale = legs.some(({ leg }, i) => {
+              if (results[i] !== 'pending') return false;
+              const age = pythAge[leg.asset ?? 'SOL'];
+              return age === undefined || age === null || age > CASHOUT_MAX_PRICE_AGE_SECS;
+            });
             const multiCurrentOdds = legs.map(({ leg, market: legMarket }, i) => {
               if (results[i] === 'won' || results[i] === 'void') return 1;
               if (results[i] === 'lost') return null;
@@ -2038,12 +2258,12 @@ export default function App() {
               });
               return leg.side === SIDE_YES ? o.yesOdds : o.noOdds;
             });
-            const multiCurrentCombined = multiCurrentOdds.some((o) => o === null)
+            const multiCurrentCombined = multiPriceStale || multiCurrentOdds.some((o) => o === null)
               ? null
               : combinedOdds(multiCurrentOdds as number[]);
             const multiCashOutValue =
               multiCurrentCombined !== null && multiLockedCashoutCombined > 0
-                ? multiCashOutFor(row.stake_usdc, multiLockedCashoutCombined, multiCurrentCombined, multiCashoutCap)
+                ? multiCashOutFor(row.stake_usdc, multiLockedCashoutCombined, multiCurrentCombined, multiCashoutCap, multiWonCombined)
                 : null;
             const multiCanCashOut =
               row.status === 'open' &&
@@ -2078,6 +2298,9 @@ export default function App() {
                   <p>Result: {progressText(progress)}</p>
                 ) : (
                   <p>Result: {progressText(progress)}</p>
+                )}
+                {row.status === 'open' && !results.includes('lost') && multiPriceStale && multiCashOutValue === null && (
+                  <p>Cash out is paused while the price updates, try again in a moment.</p>
                 )}
                 {multiCanCashOut && multiCashOutValue !== null && (
                   <div>
@@ -2438,24 +2661,30 @@ export default function App() {
               <>
             <label>Stake (USDC)</label>
             <div className="stake-row">
-              <input value={multiStake} onChange={(e) => { setMultiStake(e.target.value); setMultiConfirm(false); }} />
-              <button className="btn max" type="button" disabled={!!busy} onClick={() => { setMultiStake(slipMaxStake.toFixed(2)); setMultiConfirm(false); }}>Max</button>
+              <input value={multiStake} onChange={(e) => { setMultiStake(e.target.value); setMultiConfirm(false); setSlipReprice(null); }} />
+              <button className="btn max" type="button" disabled={!!busy} onClick={() => { setMultiStake(slipMaxStake.toFixed(2)); setMultiConfirm(false); setSlipReprice(null); }}>Max</button>
             </div>
             <p>Max stake for these picks: {slipMaxStake.toFixed(2)} USDC.</p>
             {!slipStakeOk && (
               <p>Stake is {MULTI_MIN_STAKE_USDC} to {slipMaxStake.toFixed(2)} USDC for these picks.</p>
             )}
             <p>You could win {slipPayout.toFixed(2)} USDC if all picks win.</p>
+            {slipReprice?.stale && (
+              <p>Price is updating, try again in a moment.</p>
+            )}
+            {slipReprice?.tooBig && (
+              <p>These picks pay too much to place as one slip. Remove a pick to lower the total odds.</p>
+            )}
             {!multiConfirm ? (
-              <button className="btn green" disabled={!canPlaceMulti} onClick={() => setMultiConfirm(true)}>
-                Place multi bet
+              <button className="btn green" disabled={!canPlaceMulti || slipRepriceBusy} onClick={() => void repriceSlipAndConfirm()}>
+                {slipRepriceBusy ? 'Checking live odds...' : 'Place multi bet'}
               </button>
             ) : (
               <div>
-                <p>Place this slip? {displaySlipLegs.length} picks · Total odds {formatOdds(slipCombined)} · Stake {multiStakeNum.toFixed(2)} USDC · You could win {slipPayout.toFixed(2)} USDC if all picks win. All picks must win, one loss ends the slip.</p>
+                <p>Place this slip? {displaySlipLegs.length} picks · Total odds {formatOdds(slipReprice && !slipReprice.stale ? slipReprice.combined : slipCombined)} · Stake {multiStakeNum.toFixed(2)} USDC · You could win {Math.min(multiStakeNum * (slipReprice && !slipReprice.stale ? slipReprice.combined : slipCombined), MULTI_MAX_PAYOUT_USDC).toFixed(2)} USDC if all picks win. All picks must win, one loss ends the slip.</p>
                 <button
                   className="btn green"
-                  disabled={!canPlaceMulti}
+                  disabled={!canPlaceMulti || slipReprice?.tooBig || (slipReprice !== null && !slipReprice.stale && Math.round(multiStakeNum * 100) > Math.round(slipReprice.maxStake * 100))}
                   onClick={() => {
                     const id = BigInt(Date.now()) * 1000n + BigInt(Math.floor(Math.random() * 1000));
                     placedMultiId.current = id;
@@ -2481,6 +2710,13 @@ export default function App() {
           </div>
         )}
       </section>
+
+      {cashOutPaused && (
+        <section className="card" id="cashout">
+          <h2>Cash out</h2>
+          <p>Cash out is paused while the price updates, try again in a moment.</p>
+        </section>
+      )}
 
       {canCashOut && (
         <section className="card" id="cashout">
