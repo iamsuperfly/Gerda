@@ -3160,6 +3160,7 @@ export default function App() {
         <section className="card">
           <h2>Settle and claim</h2>
           <p>When the market closes, Gerda settles it, then winners can claim their winnings.</p>
+          <p>Settlement uses the first Pyth price published within 90 seconds after close. A price published before close is rejected, a price after close plus 90 seconds is rejected. If no price lands in that window, the market stays open until the grace deadline, then anyone can cancel it after 7 days and bettors claim a full refund of their stake.</p>
           {canResolve && (
             <button className="btn" disabled={!publicKey || !!busy} onClick={() => resolveMarket()}>Settle</button>
           )}{' '}
