@@ -27,22 +27,19 @@ use solana_program::{
 
 use crate::errors::PredictionMarketError;
 use crate::oracle::{
-    cashout_payout, combined_odds_milli, combined_odds_raw_milli,
+    aggregate_cap_exceeded, cashout_payout, combined_odds_milli, combined_odds_raw_milli,
     house_claim_payout, house_odds_milli_with_sigma, multi_capped_payout, multi_cashout_payout,
     multi_claim_outcome, validate_price_update, validate_price_update_with_max_age,
     validate_settlement_price, MultiClaimOutcome,
 };
 use crate::state::{
-    Market, MultiBet, MultiLeg, Position, HOUSE_LAST_MIN_SECS, HOUSE_MAX_BET_BASE,
-    HOUSE_MAX_BET_LAST_MIN_BASE, HOUSE_MAX_PAYOUT_BASE,
-    HOUSE_SEED, MARKET_LEN, MARKET_SEED, MAX_CASHOUT_PRICE_AGE_SECS,
-    MAX_QUESTION_LEN, MODE_HOUSE,
-    MULTI_BET_LEN, MULTI_LEG_LOST, MULTI_LEG_VOID, MULTI_LEG_WON,
-    MULTI_MAX_LEGS, MULTI_MAX_STAKE_BASE, MULTI_MIN_LEGS,
-    MULTI_MIN_STAKE_BASE, MULTI_SEED, MULTI_STATUS_CASHED_OUT, MULTI_STATUS_CLAIMED,
-    feed_id_for_market_id,
-    MULTI_STATUS_LOST, MULTI_STATUS_OPEN, MULTI_STATUS_REFUNDED, POSITION_LEN,
-    POSITION_SEED, SIDE_NO, SIDE_YES,
+    sibling_market_ids, Market, MultiBet, MultiLeg, Position, HOUSE_LAST_MIN_SECS,
+    HOUSE_MAX_BET_BASE, HOUSE_MAX_BET_LAST_MIN_BASE, HOUSE_MAX_PAYOUT_BASE, HOUSE_SEED,
+    MARKET_LEN, MARKET_SEED, MAX_CASHOUT_PRICE_AGE_SECS, MAX_QUESTION_LEN, MODE_HOUSE,
+    MULTI_BET_LEN, MULTI_LEG_LOST, MULTI_LEG_VOID, MULTI_LEG_WON, MULTI_MAX_LEGS,
+    MULTI_MAX_STAKE_BASE, MULTI_MIN_LEGS, MULTI_MIN_STAKE_BASE, MULTI_SEED,
+    MULTI_STATUS_CASHED_OUT, MULTI_STATUS_CLAIMED, feed_id_for_market_id, MULTI_STATUS_LOST,
+    MULTI_STATUS_OPEN, MULTI_STATUS_REFUNDED, POSITION_LEN, POSITION_SEED, SIDE_NO, SIDE_YES,
     STATUS_CANCELLED, STATUS_OPEN, STATUS_RESOLVED, VAULT_SEED,
 };
 
@@ -69,7 +66,14 @@ pub enum PredictionMarketInstruction {
     },
     /// Bet on a side. Args: side (1 Yes, 2 No), amount in USDC base units (6 decimals).
     /// House mode takes two extra trailing accounts after rent: the Pyth
-    /// price update account, then the HousePool token account.
+    /// price update account, then the HousePool token account, then
+    /// the three sibling market accounts for the aggregate
+    /// exposure cap, fix 3, 5 Dec 2026, in the order
+    /// sibling_market_ids returns them: the other three durations
+    /// of the same asset, same creator. The program derives their
+    /// PDAs and reads the aggregate book from them, so a loaded
+    /// sibling cannot be omitted. A market with no series
+    /// siblings takes no sibling accounts.
     PlaceBet { side: u8, amount: u64 },
     /// Resolve with the Pyth price of the market asset. No args.
     Resolve,
@@ -82,7 +86,11 @@ pub enum PredictionMarketInstruction {
     /// Cash out early, house mode only. Sell your position back to the
     /// house before close, at the current odds, minus a 5 percent cut.
     /// Accounts: bettor, market, position, house pool, bettor token
-    /// account, token program, Pyth price update account. No args.
+    /// account, token program, Pyth price update account, then the
+    /// three sibling market accounts for the aggregate book, fix 3,
+    /// 5 Dec 2026, same order as PlaceBet. The current odds read
+    /// the aggregate book with this position's own capped payout
+    /// excluded. No args.
     CashOut,
     /// Create the HousePool token account, owned by the house PDA.
     /// Accounts: funder, pool account, mint, token program,
@@ -98,7 +106,14 @@ pub enum PredictionMarketInstruction {
     /// market account per leg, in leg order. One price account
     /// per leg is what lets a slip mix SOL, ETH and BTC legs: each
     /// leg is priced against its own asset price, checked
-    /// against that leg market's stored feed id.
+    /// against that leg market's stored feed id. After the leg
+    /// markets come the sibling market accounts for the aggregate
+    /// exposure cap, fix 3, 5 Dec 2026, in the order
+    /// multi_expected_siblings returns them: the sibling markets
+    /// of the leg assets that are not themselves a leg market.
+    /// Each leg is priced from the aggregate book of its asset,
+    /// and the slip is refused when it would push any leg asset
+    /// past 150 USDC owed on one side.
     PlaceMultiBet {
         id: u64,
         stake: u64,
@@ -117,7 +132,11 @@ pub enum PredictionMarketInstruction {
     /// Accounts: bettor, multi PDA, HousePool, bettor token
     /// account, token program, then one Pyth price update
     /// account per leg, in leg order, then one market account
-    /// per leg. No args.
+    /// per leg, then the sibling market accounts for the
+    /// aggregate book, fix 3, 5 Dec 2026, in the order
+    /// multi_expected_siblings returns them. Each open leg is
+    /// priced from the aggregate book of its asset with the
+    /// slip's own capped payout excluded. No args.
     CashOutMulti,
     /// Withdraw USDC from the HousePool to a destination token
     /// account. Only the program upgrade authority can call it,
@@ -181,6 +200,104 @@ pub fn process_instruction(
             withdraw_pool(program_id, accounts, amount)
         }
     }
+}
+
+/// Market PDA for a creator and a market id, seeds
+/// ["market", creator, id_le]. Sibling markets are derived
+/// from the same creator as the market being bet on, so the
+/// program can check a passed sibling account really is the
+/// sibling market and not a different market, or an empty
+/// account a caller made up.
+fn market_pda_for(program_id: &Pubkey, creator: &Pubkey, id: u64) -> Pubkey {
+    Pubkey::find_program_address(
+        &[MARKET_SEED, creator.as_ref(), &id.to_le_bytes()],
+        program_id,
+    )
+    .0
+}
+
+/// Liabilities of one sibling market account, fix 3, 5 Dec
+/// 2026. The account key must be the PDA derived from the
+/// market creator and the sibling id, so a caller cannot
+/// substitute a different market or omit a loaded sibling by
+/// passing a different address. An account that does not exist
+/// yet, the keeper has not created that duration this epoch,
+/// counts 0. An existing account counts only when it is open
+/// and still before close: a resolved market pays from its own
+/// recorded outcome, a stuck past close market refunds on
+/// cancel, neither is new exposure for this asset.
+fn sibling_liabilities(
+    account: &AccountInfo,
+    expected_pda: &Pubkey,
+    clock_unix: i64,
+) -> Result<(u64, u64), ProgramError> {
+    if account.key != expected_pda {
+        return Err(PredictionMarketError::Unauthorized.into());
+    }
+    if account.lamports() == 0 {
+        return Ok((0, 0));
+    }
+    let market = load_market(account)?;
+    if market.status != STATUS_OPEN || clock_unix >= market.close_ts {
+        return Ok((0, 0));
+    }
+    Ok((market.yes_liability(), market.no_liability()))
+}
+
+/// Sum the liabilities of the sibling markets of one market,
+/// from the trailing sibling accounts, in the order
+/// sibling_market_ids returns them. A market with no series
+/// siblings takes no accounts and sums 0, so old markets keep
+/// pricing from their own book only. The count must match
+/// exactly, otherwise the caller passed the wrong accounts.
+fn sum_sibling_liabilities(
+    program_id: &Pubkey,
+    creator: &Pubkey,
+    market_id: u64,
+    clock_unix: i64,
+    siblings: &[AccountInfo],
+) -> Result<(u64, u64), ProgramError> {
+    let ids = sibling_market_ids(market_id, clock_unix);
+    if siblings.len() != ids.len() {
+        return Err(PredictionMarketError::Unauthorized.into());
+    }
+    let mut yes = 0u64;
+    let mut no = 0u64;
+    for (i, id) in ids.iter().enumerate() {
+        let expected = market_pda_for(program_id, creator, *id);
+        let (y, n) = sibling_liabilities(&siblings[i], &expected, clock_unix)?;
+        yes = yes.saturating_add(y);
+        no = no.saturating_add(n);
+    }
+    Ok((yes, no))
+}
+
+/// Expected sibling accounts for a multi bet, fix 3, 5 Dec
+/// 2026: for each leg market, the sibling ids of its asset
+/// that are not themselves a leg market, as PDAs under that
+/// leg market's creator, in leg order then duration order,
+/// deduped. The caller passes them after the leg markets, in
+/// this order. Each entry carries the feed id of the asset it
+/// belongs to, so the caller can sum the aggregate per asset.
+fn multi_expected_siblings(
+    program_id: &Pubkey,
+    markets: &[Market],
+    clock_unix: i64,
+) -> Vec<(Pubkey, [u8; 32])> {
+    let mut expected: Vec<(Pubkey, [u8; 32])> = Vec::new();
+    for market in markets {
+        for sid in sibling_market_ids(market.market_id(), clock_unix) {
+            if markets.iter().any(|m| m.market_id() == sid) {
+                continue;
+            }
+            let pda = market_pda_for(program_id, &market.creator, sid);
+            if expected.iter().any(|(p, _)| *p == pda) {
+                continue;
+            }
+            expected.push((pda, market.feed_id));
+        }
+    }
+    expected
 }
 
 fn load_market(account: &AccountInfo) -> Result<Market, ProgramError> {
@@ -487,11 +604,14 @@ fn place_bet(
     check_token_mint(bettor_token_account, &crate::state::usdc_mint_devnet())?;
     check_token_mint(vault_account, &crate::state::usdc_mint_devnet())?;
 
-    // Max bet, on chain odds, pool solvency. The only safety is
-    // the 100 USDC payout cap, decided 4 Dec 2026: there is no per
-    // market net liability cap and no per market total stakes cap.
-    // A bet is refused only if the pool cannot cover its capped
-    // payout after the stake lands in the pool.
+    // Max bet, on chain odds, pool solvency. The only per bet
+    // safety is the 100 USDC payout cap, decided 4 Dec 2026:
+    // there is no per market net liability cap and no per market
+    // total stakes cap. A bet is refused only if the pool cannot
+    // cover its capped payout after the stake lands in the pool.
+    // Fix 3, 5 Dec 2026, adds the aggregate exposure cap on top:
+    // 150 USDC per asset per direction across all four open
+    // markets of that asset, checked below after the odds lock.
     let time_left = market.close_ts - clock.unix_timestamp;
     let max_bet = if time_left < HOUSE_LAST_MIN_SECS {
         HOUSE_MAX_BET_LAST_MIN_BASE
@@ -508,14 +628,31 @@ fn place_bet(
         return Err(PredictionMarketError::Unauthorized.into());
     }
     check_token_mint(pool, &crate::state::usdc_mint_devnet())?;
+    // Aggregate exposure, fix 3, 5 Dec 2026: the three sibling
+    // markets of this asset, same creator, other three
+    // durations, are trailing accounts after the pool. The
+    // program derives their PDAs from the market creator and
+    // the sibling ids, so a caller cannot omit a loaded
+    // sibling. The odds skew reads the aggregate book for the
+    // asset, and the cap check below reads it too.
+    let sibling_accounts: &[AccountInfo] = iter.as_slice();
+    let (sib_yes, sib_no) = sum_sibling_liabilities(
+        program_id,
+        &market.creator,
+        market.market_id(),
+        clock.unix_timestamp,
+        sibling_accounts,
+    )?;
+    let agg_yes = market.yes_liability().saturating_add(sib_yes);
+    let agg_no = market.no_liability().saturating_add(sib_no);
     let price_data = price_account.try_borrow_data()?;
     let price = validate_price_update(price_account.owner, &price_data, clock.unix_timestamp, &market.feed_id)?;
     let locked_odds_milli = house_odds_milli_with_sigma(
         price.price_micro_usd,
         market.threshold_micro_usd,
         time_left,
-        market.yes_liability(),
-        market.no_liability(),
+        agg_yes,
+        agg_no,
         side,
         market.sigma_hourly_bps(),
     )?;
@@ -529,6 +666,15 @@ fn place_bet(
             .saturating_div(1000) as u64,
         HOUSE_MAX_PAYOUT_BASE,
     );
+    // Aggregate exposure cap, fix 3, 5 Dec 2026: this bet is
+    // refused when the aggregate liability already owed on its
+    // side of its asset plus the capped payout this bet would
+    // add goes past 150 USDC. The market stays open for bets
+    // on the other side. Exactly at the cap is allowed.
+    let agg_side = if side == SIDE_YES { agg_yes } else { agg_no };
+    if aggregate_cap_exceeded(agg_side, capped_payout) {
+        return Err(PredictionMarketError::AggregateExposureCapExceeded.into());
+    }
     let new_liability = match side {
         SIDE_YES => market.yes_liability(),
         SIDE_NO => market.no_liability(),
@@ -884,16 +1030,32 @@ fn cash_out(program_id: &Pubkey, accounts: &[AccountInfo]) -> ProgramResult {
     // in would pay the bettor for moving the market with their
     // own bet. Excluded, locked equals current when nothing
     // moved, and immediate cash out is 0.95 x stake, never more.
+    // Fix 3, 5 Dec 2026: the odds read the aggregate book for
+    // the asset, from the three sibling markets passed as
+    // trailing accounts after the price update, same as
+    // PlaceBet. The own capped payout is excluded once from
+    // the aggregate side, because the aggregate holds it once
+    // through this market.
     let gross = std::cmp::min(position.house_payout(), HOUSE_MAX_PAYOUT_BASE);
+    let sibling_accounts: &[AccountInfo] = iter.as_slice();
+    let (sib_yes, sib_no) = sum_sibling_liabilities(
+        program_id,
+        &market.creator,
+        market.market_id(),
+        clock.unix_timestamp,
+        sibling_accounts,
+    )?;
+    let agg_yes = market.yes_liability().saturating_add(sib_yes);
+    let agg_no = market.no_liability().saturating_add(sib_no);
     let yes_liability_ex = if position.side == SIDE_YES {
-        market.yes_liability().saturating_sub(gross)
+        agg_yes.saturating_sub(gross)
     } else {
-        market.yes_liability()
+        agg_yes
     };
     let no_liability_ex = if position.side == SIDE_NO {
-        market.no_liability().saturating_sub(gross)
+        agg_no.saturating_sub(gross)
     } else {
-        market.no_liability()
+        agg_no
     };
     let current_odds = house_odds_milli_with_sigma(
         price.price_micro_usd,
@@ -1140,7 +1302,18 @@ fn place_multi_bet(
     let rest: &[AccountInfo] = iter.as_slice();
     let price_accounts: &[AccountInfo] = &rest[..legs.len().min(rest.len())];
     let market_accounts: &[AccountInfo] = if rest.len() > legs.len() {
-        &rest[legs.len()..]
+        let end = (legs.len() * 2).min(rest.len());
+        &rest[legs.len()..end]
+    } else {
+        &[]
+    };
+    // Sibling markets for the aggregate cap, fix 3, 5 Dec
+    // 2026: trailing accounts after the leg markets, in the
+    // order multi_expected_siblings returns them. Their count
+    // is checked after the leg markets load, once the expected
+    // list is known.
+    let sibling_accounts: &[AccountInfo] = if rest.len() > legs.len() * 2 {
+        &rest[legs.len() * 2..]
     } else {
         &[]
     };
@@ -1190,15 +1363,12 @@ fn place_multi_bet(
 
     let clock = Clock::get()?;
 
-    // Pass 1: load every leg market and lock its odds on chain.
-    // All legs must be on open house markets. The odds come from
-    // the live price of each leg's own asset, each market's own
-    // threshold, time left and liability skew, exactly like a single
-    // house bet. The price is validated against the leg market's
-    // stored feed id before any funds move, so an ETH or BTC leg can
-    // never be priced with a SOL price, or the other way round.
+    // Pass 0: load every leg market. All legs must be on open
+    // house markets. The price is validated against the leg
+    // market's stored feed id before any funds move, so an ETH
+    // or BTC leg can never be priced with a SOL price, or the
+    // other way round.
     let mut markets: Vec<Market> = Vec::with_capacity(legs.len());
-    let mut leg_odds: Vec<u32> = Vec::with_capacity(legs.len());
     for (i, leg) in legs.iter().enumerate() {
         if *market_accounts[i].key != leg.market {
             return Err(PredictionMarketError::Unauthorized.into());
@@ -1207,21 +1377,66 @@ fn place_multi_bet(
         if market.status != STATUS_OPEN || clock.unix_timestamp >= market.close_ts {
             return Err(PredictionMarketError::MarketNotOpen.into());
         }
+        markets.push(market);
+    }
+
+    // Aggregate books, fix 3, 5 Dec 2026: for each leg asset,
+    // the aggregate liability is the sum over its leg markets
+    // plus its sibling markets, open and before close. The
+    // sibling accounts are verified against the expected PDAs
+    // in leg order, so a loaded sibling cannot be omitted.
+    let expected_siblings = multi_expected_siblings(program_id, &markets, clock.unix_timestamp);
+    if sibling_accounts.len() != expected_siblings.len() {
+        return Err(PredictionMarketError::Unauthorized.into());
+    }
+    let mut sibling_labs: Vec<([u8; 32], u64, u64)> = Vec::with_capacity(expected_siblings.len());
+    for (i, (pda, feed)) in expected_siblings.iter().enumerate() {
+        let (y, n) = sibling_liabilities(&sibling_accounts[i], pda, clock.unix_timestamp)?;
+        sibling_labs.push((*feed, y, n));
+    }
+    let aggregate_for_feed = |feed: &[u8; 32]| -> (u64, u64) {
+        let mut yes = 0u64;
+        let mut no = 0u64;
+        for market in markets.iter() {
+            if market.feed_id == *feed {
+                yes = yes.saturating_add(market.yes_liability());
+                no = no.saturating_add(market.no_liability());
+            }
+        }
+        for (f, y, n) in sibling_labs.iter() {
+            if f == feed {
+                yes = yes.saturating_add(*y);
+                no = no.saturating_add(*n);
+            }
+        }
+        (yes, no)
+    };
+
+    // Pass 1: lock every leg's odds on chain, priced from the
+    // aggregate book of its asset, not just its own market, so
+    // a pile on across durations shortens the odds on every
+    // duration of that asset. The odds come from the live price
+    // of each leg's own asset, each market's own threshold,
+    // time left and the aggregate liability skew, exactly like
+    // a single house bet.
+    let mut leg_odds: Vec<u32> = Vec::with_capacity(legs.len());
+    for (i, leg) in legs.iter().enumerate() {
+        let market = &markets[i];
         let price_account = &price_accounts[i];
         let price_data = price_account.try_borrow_data()?;
         let price = validate_price_update(price_account.owner, &price_data, clock.unix_timestamp, &market.feed_id)?;
         let time_left = market.close_ts - clock.unix_timestamp;
+        let (agg_yes, agg_no) = aggregate_for_feed(&market.feed_id);
         let odds = house_odds_milli_with_sigma(
             price.price_micro_usd,
             market.threshold_micro_usd,
             time_left,
-            market.yes_liability(),
-            market.no_liability(),
+            agg_yes,
+            agg_no,
             leg.side,
             market.sigma_hourly_bps(),
         )?;
         leg_odds.push(odds);
-        markets.push(market);
     }
 
     // Combined odds multiply, payout is capped at 100 USDC, the
@@ -1240,6 +1455,28 @@ fn place_multi_bet(
     // combined of exactly 100x still fits a 1 USDC stake.
     if combined_odds_raw_milli(&leg_odds) > 100_000 {
         return Err(PredictionMarketError::MultiCombinedOddsTooHigh.into());
+    }
+
+    // Aggregate exposure cap, fix 3, 5 Dec 2026: the slip is
+    // refused when it would push any leg asset past 150 USDC
+    // owed on one side. The slip adds its capped payout to
+    // every leg market it touches, so the aggregate for an
+    // asset grows by the capped payout times the number of
+    // legs on that asset and side. That is the same stored
+    // aggregate singles read, so a slip cannot push the book
+    // over the cap and leave singles blocked behind it.
+    for (i, leg) in legs.iter().enumerate() {
+        let feed = markets[i].feed_id;
+        let count = legs
+            .iter()
+            .enumerate()
+            .filter(|(j, l)| markets[*j].feed_id == feed && l.side == leg.side)
+            .count() as u64;
+        let (agg_yes, agg_no) = aggregate_for_feed(&feed);
+        let agg_side = if leg.side == SIDE_YES { agg_yes } else { agg_no };
+        if aggregate_cap_exceeded(agg_side, capped_payout.saturating_mul(count)) {
+            return Err(PredictionMarketError::AggregateExposureCapExceeded.into());
+        }
     }
 
     // The only house check left is pool solvency: the capped payout
@@ -1511,7 +1748,17 @@ fn cash_out_multi(program_id: &Pubkey, accounts: &[AccountInfo]) -> ProgramResul
     let leg_count = multi.leg_count as usize;
     let price_accounts: &[AccountInfo] = &rest[..leg_count.min(rest.len())];
     let market_accounts: &[AccountInfo] = if rest.len() > leg_count {
-        &rest[leg_count..]
+        let end = (leg_count * 2).min(rest.len());
+        &rest[leg_count..end]
+    } else {
+        &[]
+    };
+    // Sibling markets for the aggregate book, fix 3, 5 Dec
+    // 2026: trailing accounts after the leg markets, in the
+    // order multi_expected_siblings returns them. Their count
+    // is checked after the leg markets load.
+    let sibling_accounts: &[AccountInfo] = if rest.len() > leg_count * 2 {
+        &rest[leg_count * 2..]
     } else {
         &[]
     };
@@ -1527,6 +1774,44 @@ fn cash_out_multi(program_id: &Pubkey, accounts: &[AccountInfo]) -> ProgramResul
 
     let clock = Clock::get()?;
 
+    // Load every leg market first, so the aggregate book for
+    // each leg asset is known before any leg is priced. The
+    // sibling accounts are verified against the expected PDAs
+    // in leg order, same as PlaceMultiBet.
+    let mut markets: Vec<Market> = Vec::with_capacity(multi.leg_count as usize);
+    for i in 0..multi.leg_count as usize {
+        if *market_accounts[i].key != multi.legs[i].market {
+            return Err(PredictionMarketError::Unauthorized.into());
+        }
+        markets.push(load_market(&market_accounts[i])?);
+    }
+    let expected_siblings = multi_expected_siblings(program_id, &markets, clock.unix_timestamp);
+    if sibling_accounts.len() != expected_siblings.len() {
+        return Err(PredictionMarketError::Unauthorized.into());
+    }
+    let mut sibling_labs: Vec<([u8; 32], u64, u64)> = Vec::with_capacity(expected_siblings.len());
+    for (i, (pda, feed)) in expected_siblings.iter().enumerate() {
+        let (y, n) = sibling_liabilities(&sibling_accounts[i], pda, clock.unix_timestamp)?;
+        sibling_labs.push((*feed, y, n));
+    }
+    let aggregate_for_feed = |feed: &[u8; 32]| -> (u64, u64) {
+        let mut yes = 0u64;
+        let mut no = 0u64;
+        for market in markets.iter() {
+            if market.feed_id == *feed {
+                yes = yes.saturating_add(market.yes_liability());
+                no = no.saturating_add(market.no_liability());
+            }
+        }
+        for (f, y, n) in sibling_labs.iter() {
+            if f == feed {
+                yes = yes.saturating_add(*y);
+                no = no.saturating_add(*n);
+            }
+        }
+        (yes, no)
+    };
+
     // Cash out v2, 5 Dec 2026: cash out is allowed after some legs
     // have won, not only while every leg market is still open.
     // A leg whose market resolved and won counts 1.00x in current
@@ -1539,7 +1824,6 @@ fn cash_out_multi(program_id: &Pubkey, accounts: &[AccountInfo]) -> ProgramResul
     // capped payout excluded from that market's side liability, the
     // same skew exclusion as a single cash out. The program never
     // trusts odds the caller sends.
-    let mut markets: Vec<Market> = Vec::with_capacity(multi.leg_count as usize);
     let mut current_odds: Vec<u32> = Vec::with_capacity(multi.leg_count as usize);
     let mut locked_cashout_odds: Vec<u32> = Vec::with_capacity(multi.leg_count as usize);
     for i in 0..multi.leg_count as usize {
@@ -1552,7 +1836,7 @@ fn cash_out_multi(program_id: &Pubkey, accounts: &[AccountInfo]) -> ProgramResul
         if *market_accounts[i].key != leg_market {
             return Err(PredictionMarketError::Unauthorized.into());
         }
-        let market = load_market(&market_accounts[i])?;
+        let market = markets[i].clone();
         match market.status {
             STATUS_RESOLVED => {
                 if market.winning_side == leg_side {
@@ -1584,22 +1868,36 @@ fn cash_out_multi(program_id: &Pubkey, accounts: &[AccountInfo]) -> ProgramResul
                 let price_data = price_account.try_borrow_data()?;
                 let price = validate_price_update_with_max_age(price_account.owner, &price_data, clock.unix_timestamp, &market.feed_id, MAX_CASHOUT_PRICE_AGE_SECS)?;
                 let time_left = market.close_ts - clock.unix_timestamp;
-                // Inventory skew, fix 2, 5 Dec 2026: this leg is
-                // priced without the slip's own capped payout in
-                // its side liability, the same exclusion the old
-                // code did on the slip stake. The slip's capped
-                // payout is what release_multi_leg removes from
-                // each leg market on cash out, so it is the
-                // matching amount to exclude here.
+                // Inventory skew, fix 2, 5 Dec 2026, read from
+                // the aggregate book for the leg asset, fix 3:
+                // this leg is priced without the slip's own
+                // capped payout in its side aggregate. The slip
+                // added its capped payout to every leg market
+                // of this asset on its side, so the exclusion
+                // is the capped payout times the number of legs
+                // on this asset and side, not once. Excluded,
+                // locked equals current when nothing moved.
+                let (agg_yes, agg_no) = aggregate_for_feed(&market.feed_id);
+                let legs_on_asset_side = multi
+                    .legs()
+                    .iter()
+                    .enumerate()
+                    .filter(|(j, l)| {
+                        markets[*j].feed_id == market.feed_id && l.side == leg_side
+                    })
+                    .count() as u64;
+                let own_in_agg = multi
+                    .capped_payout
+                    .saturating_mul(legs_on_asset_side);
                 let yes_liability_ex = if leg_side == SIDE_YES {
-                    market.yes_liability().saturating_sub(multi.capped_payout)
+                    agg_yes.saturating_sub(own_in_agg)
                 } else {
-                    market.yes_liability()
+                    agg_yes
                 };
                 let no_liability_ex = if leg_side == SIDE_NO {
-                    market.no_liability().saturating_sub(multi.capped_payout)
+                    agg_no.saturating_sub(own_in_agg)
                 } else {
-                    market.no_liability()
+                    agg_no
                 };
                 let odds = house_odds_milli_with_sigma(
                     price.price_micro_usd,
@@ -1615,7 +1913,6 @@ fn cash_out_multi(program_id: &Pubkey, accounts: &[AccountInfo]) -> ProgramResul
             }
             _ => return Err(PredictionMarketError::MarketNotOpen.into()),
         }
-        markets.push(market);
     }
     let locked_combined = combined_odds_raw_milli(&locked_cashout_odds);
     let current_combined = combined_odds_raw_milli(&current_odds);

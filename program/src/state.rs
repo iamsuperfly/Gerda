@@ -149,16 +149,18 @@ pub const SOL_USD_PUSH_FEED_ACCOUNT_DEVNET: &str =
     "7UVimffxr9ow1uXYxsr4LHAcV58mLzhmwaeKvJ1pjLiE";
 
 /// Sponsored Pyth push-feed account for ETH/USD on Solana devnet,
-/// shard 0. Derived with Pyth's own SDK rule, seeds [shard u16 LE,
-/// feed id], program pythWSnswVUd12oZpeFP8e9CVaEqJg25g1Vtc2biRsT,
-/// and verified live on devnet 5 Dec 2026, Step 0: the same
-/// derivation reproduces the known SOL account exactly, and the
-/// ETH account is owned by the receiver, holds the ETH feed id,
-/// is Fully verified, and priced ETH at $1407.16, 151 seconds old
-/// at the check, confidence 0.10 percent. Same rule as SOL, same
-/// program, same owner, only the feed id differs.
+/// shard 1. Shard 0, 42amVS4KgzR9rA28tkVYqVXjq9Qa8dcZQMbH5EYFX6XC,
+/// stalled 5 Dec 2026, last publish 17:20:32 WAT, price
+/// $1289.58599899, about 4h45m stale, so ETH markets could not
+/// settle on it. Shard 1 holds the same ETH feed id, Fully
+/// verified, publishing live at the switch, see RUN_LOG.md.
+/// Shard 1 publishes slowly and irregularly, gaps over 300
+/// seconds seen live, so ETH closes still often miss the 90
+/// second pin window: this switch is a partial fix, not a full
+/// fix. Derived with Pyth's own SDK rule, seeds [shard u16 LE,
+/// feed id], program pythWSnswVUd12oZpeFP8e9CVaEqJg25g1Vtc2biRsT.
 pub const ETH_USD_PUSH_FEED_ACCOUNT_DEVNET: &str =
-    "42amVS4KgzR9rA28tkVYqVXjq9Qa8dcZQMbH5EYFX6XC";
+    "4Ruku1Seg5iaUQT9pQmbfR9RB1r4iYWmiZhrh9A2idwo";
 
 /// Sponsored Pyth push-feed account for BTC/USD on Solana devnet,
 /// shard 0. Same derivation rule as SOL and ETH, verified live
@@ -224,7 +226,12 @@ pub const MODE_HOUSE: u8 = 1;
 /// is no per market net liability cap and no per market total
 /// stakes cap any more: a 5 USDC bet at 50.00x pays 250 USDC gross,
 /// so it pays 100 USDC capped, not 250. The pool must still cover
-/// the capped payout, that is the only other check.
+/// the capped payout, that is the only other check. Fix 3, 5 Dec
+/// 2026, adds one more layer on top, not per market: the aggregate
+/// exposure cap, AGGREGATE_MAX_LIABILITY_BASE, 150 USDC per asset
+/// per direction across all four open markets of that asset.
+/// The 100 USDC cap is still the only per bet safety, the
+/// aggregate cap is the only per asset safety.
 pub const HOUSE_MAX_BET_BASE: u64 = 5_000_000; // 5 USDC
 pub const HOUSE_MAX_BET_LAST_MIN_BASE: u64 = 1_000_000; // 1 USDC, last 60s
 pub const HOUSE_LAST_MIN_SECS: i64 = 60;
@@ -236,6 +243,80 @@ pub const HOUSE_SIGMA_HOURLY_BPS: u64 = 300; // 3.0 percent per hour, x10000, ca
 pub const HOUSE_SKEW_WEIGHT_BPS: u64 = 3500; // 0.35, x10000, inventory skew fix 2, 5 Dec 2026: replaces the 0.05 stake flow weight
 pub const HOUSE_SKEW_SCALE_BASE: u64 = 50_000_000; // 50 USDC, inventory skew saturation: liability of 50 USDC reaches half the max shift
 pub const HOUSE_CASHOUT_FEE_BPS: u64 = 500; // 5 percent house cut on cash out
+
+/// Aggregate exposure cap, fix 3, 5 Dec 2026: total capped
+/// payout owed on one side of one asset, summed across all four
+/// open markets of that asset (30m, 1h, 4h, 1d), at most 150
+/// USDC. SOL 30m, 1h, 4h and 1d are one directional bet, same
+/// for ETH and BTC, so a pile on across durations must be
+/// capped as one book, not four separate ones. 150 USDC is
+/// about 11 percent of the house pool, 1357.84 USDC at 22:05
+/// WAT 5 Dec 2026, so the worst case, all three assets paying
+/// the cap on the winning side at once, is 450 USDC, a third
+/// of the pool, and the pool keeps about 908 USDC after it.
+/// The recorded pile on, 12 bettors on one market, owed 89.46
+/// USDC on that market and lost 29.46 USDC if Yes won, so the
+/// same pile on across four durations would owe 357.84 USDC
+/// and lose 117.84 USDC per asset: the cap binds well before
+/// that pile on completes. The live SOL book already owes 84
+/// USDC on Yes, so a 100 USDC cap would block normal betting
+/// at once, and a 200 USDC cap would let the worst case reach
+/// 600 USDC, 44 percent of the pool. 150 sits between them.
+/// When the cap binds, the bet is refused, the market stays
+/// open for bets on the other side. The cap is a fixed USDC
+/// number, not a fraction of the pool balance, so the program
+/// and the frontend agree on it exactly with no pool read race.
+/// The per bet 100 USDC payout cap still applies on top.
+pub const AGGREGATE_MAX_LIABILITY_BASE: u64 = 150_000_000; // 150 USDC
+
+/// The four duration series for one asset, as (base market id,
+/// duration seconds). House series only: SOL 5 to 8M, ETH 15
+/// to 18M, BTC 25 to 28M. Older series ids have no sibling
+/// markets created by the keeper, so they price from their own
+/// market only.
+pub fn series_for_market_id(id: u64) -> Option<[(u64, i64); 4]> {
+    let base = (id / 1_000_000) * 1_000_000;
+    match base {
+        5_000_000 | 6_000_000 | 7_000_000 | 8_000_000 => Some([
+            (5_000_000, 1800),
+            (6_000_000, 3600),
+            (7_000_000, 14400),
+            (8_000_000, 86400),
+        ]),
+        15_000_000 | 16_000_000 | 17_000_000 | 18_000_000 => Some([
+            (15_000_000, 1800),
+            (16_000_000, 3600),
+            (17_000_000, 14400),
+            (18_000_000, 86400),
+        ]),
+        25_000_000 | 26_000_000 | 27_000_000 | 28_000_000 => Some([
+            (25_000_000, 1800),
+            (26_000_000, 3600),
+            (27_000_000, 14400),
+            (28_000_000, 86400),
+        ]),
+        _ => None,
+    }
+}
+
+/// The market ids of the other three durations of the same
+/// asset, in duration order 30m, 1h, 4h, 1d, for the epoch the
+/// clock is in. The keeper creates markets with
+/// id = base + floor(now / duration), so the sibling of a
+/// market at clock time is base + floor(clock / duration) for
+/// each other duration. Empty for a market id outside the
+/// house series, which has no siblings.
+pub fn sibling_market_ids(id: u64, clock_unix: i64) -> Vec<u64> {
+    let Some(series) = series_for_market_id(id) else {
+        return Vec::new();
+    };
+    let base = (id / 1_000_000) * 1_000_000;
+    series
+        .iter()
+        .filter(|(b, _)| *b != base)
+        .map(|(b, dur)| b + (clock_unix / *dur) as u64)
+        .collect()
+}
 
 /// HousePool PDA seed.
 pub const HOUSE_SEED: &[u8] = b"house";
@@ -641,6 +722,27 @@ mod tests {
         let back = Market::try_from_slice(&bytes).unwrap();
         assert_eq!(back.sigma_bps(), 145);
         assert_eq!(back.sigma_hourly_bps(), 145);
+    }
+
+    #[test]
+    fn sibling_market_ids_follow_the_keeper_epochs() {
+        // Live clock 5 Dec 2026 22:32:43 WAT, unix 1796506363.
+        // SOL 30m market 5998059, its siblings are the current
+        // 1h, 4h and 1d markets, exactly the ids the live chain
+        // check read the same evening.
+        let sibs = sibling_market_ids(5_998_059, 1_796_506_363);
+        assert_eq!(sibs, vec![6_499_029, 7_124_757, 8_020_792]);
+        // ETH 1h market 16499029: siblings are ETH 30m, 4h, 1d.
+        let sibs = sibling_market_ids(16_499_029, 1_796_506_363);
+        assert_eq!(sibs, vec![15_998_059, 17_124_757, 18_020_792]);
+        // BTC 4h market 27124757: siblings are BTC 30m, 1h, 1d.
+        let sibs = sibling_market_ids(27_124_757, 1_796_506_363);
+        assert_eq!(sibs, vec![25_998_059, 26_499_029, 28_020_792]);
+        // A market id outside the house series has no siblings.
+        assert!(sibling_market_ids(1_997_989, 1_796_506_363).is_empty());
+        assert!(sibling_market_ids(999, 1_796_506_363).is_empty());
+        // The cap constant is 150 USDC in base units.
+        assert_eq!(AGGREGATE_MAX_LIABILITY_BASE, 150_000_000);
     }
 
     #[test]

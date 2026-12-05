@@ -197,8 +197,9 @@ export async function fetchLiveSolPrice(
 
 // Live ETH/USD price, same sources and same order as SOL: Binance
 // .us, Binance .com, Bitget, Bybit, CoinGecko, then the Pyth push
-// feed on chain last. The ETH feed account is 42amVS4KgzR9rA28tkVYqVXjq9Qa8dcZQMbH5EYFX6XC,
-// verified live on devnet 5 Dec 2026, Step 0.
+// feed on chain last. The ETH feed account is 4Ruku1Seg5iaUQT9pQmbfR9RB1r4iYWmiZhrh9A2idwo,
+// shard 1, verified live on devnet 5 Dec 2026. Shard 0 stalled
+// the same day, last publish 17:20:32 WAT, about 4h45m stale.
 export async function fetchLiveEthPrice(
   connection: Connection,
   account: PublicKey = ETH_USD_PUSH_FEED_ACCOUNT,

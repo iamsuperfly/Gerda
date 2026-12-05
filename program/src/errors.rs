@@ -92,6 +92,13 @@ pub enum PredictionMarketError {
     /// clamp range, 50 to 200 basis points per hour, and is
     /// not 0 (unset, fallback). Realised vol fix 1, 5 Dec 2026.
     InvalidSigma = 32,
+    /// Aggregate exposure cap, fix 3, 5 Dec 2026: a bet that
+    /// would push the total capped payout owed on its side of
+    /// its asset, summed across all four open markets of that
+    /// asset, past AGGREGATE_MAX_LIABILITY_BASE (150 USDC) is
+    /// refused. The four markets of one asset are one
+    /// directional bet, so the cap is per asset, not per market.
+    AggregateExposureCapExceeded = 34,
     /// Retained for compatibility with older clients, the
     /// program no longer returns it. Settlement pinning used
     /// to reject a price whose prev_publish_time was at or

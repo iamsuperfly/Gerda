@@ -167,12 +167,14 @@ got longer to pull money the other way. If the book reverses,
 the odds reverse. Balanced books, Yes liability equal to No
 liability, give no shift at all, whatever the size of the book.
 
-Per market only: each market is priced from its own two
-liability numbers, never from the other 11 markets. A pile on
-in the SOL 30m market does not move the SOL 1h market. The
-aggregate exposure cap across all 12 markets, what happens
-when every market is loaded the same way at once, is a
-separate fix, not this one.
+Fix 3, 5 Dec 2026, changes this: the skew now reads the
+aggregate book for the asset, summed across all four open
+markets of that asset, not just this market's two numbers.
+A pile on in the SOL 30m market now moves the SOL 1h, 4h
+and 1d markets too, because the four markets are one
+directional bet. When a market has no series siblings the
+aggregate is its own two numbers, so the old per market
+vectors are unchanged. See section 2.7.
 
 Trade off, decided with this fix: a multi slip adds its full
 capped payout to the liability of every leg market, although
@@ -320,6 +322,100 @@ one, and the doc must not claim otherwise.
 - Odds are computed at bet time and locked into the position. Later
   odds moves do not change a bet already placed. That is the whole
   point of fixed odds, and it is what the frontend preview must say.
+
+### 2.7 Aggregate exposure cap, fix 3, 5 Dec 2026
+
+The four markets of one asset are one directional bet. SOL
+30m, 1h, 4h and 1d all pay on the same SOL price move, same
+for ETH and BTC, so a pile on across durations must be
+capped as one book, not four separate ones. Fix 2 inventory
+skew is per market only, this is the separate aggregate
+layer on top of it.
+
+The cap: total capped payout owed on one side of one asset,
+summed across all four open markets of that asset, at most
+150 USDC. The sum counts only markets still open and before
+close. A resolved market pays from its own recorded outcome,
+a stuck past close market refunds on cancel, neither is new
+exposure. The cap is a fixed USDC number, not a fraction of
+the pool balance, so the program and the frontend agree on
+it exactly with no pool read race.
+
+Why 150: the house pool is 1357.84 USDC at 22:05 WAT
+5 Dec 2026, so 150 is about 11 percent of the pool per
+asset per direction, and the worst case, all three assets
+paying the cap on the winning side at once, is 450 USDC,
+a third of the pool, leaving about 908 USDC after it. The
+recorded pile on, 12 bettors on one market, owed 89.46 USDC
+on that market and lost 29.46 USDC if Yes won, so the same
+pile on across four durations would owe 357.84 USDC and lose
+117.84 USDC per asset: the cap binds well before that pile
+on completes. The live SOL book already owes 84 USDC on Yes,
+so a 100 USDC cap would block normal betting at once, and a
+200 USDC cap would let the worst case reach 600 USDC, 44
+percent of the pool. 150 sits between them. Trend stress,
+SOL plus 5 percent, loses 4.50 USDC per market, 18 USDC per
+asset, far under the cap.
+
+What happens when it binds: the bet is refused, with the
+program error AggregateExposureCapExceeded, and the page
+shows "House limit reached on Yes for SOL: 84.00 USDC
+already owed across the SOL markets, cap 150 USDC. Try the
+other side, or a smaller stake." The market stays open for
+bets on the other side, and a smaller stake on the same side
+still fits when its capped payout fits under the cap.
+Exactly at the cap is allowed, past it is refused. Odds also
+shorten before the cap binds, because the skew in section
+2.3 now reads the aggregate book: a loaded asset shortens
+that side on every duration of the asset. Live example,
+22:32 WAT 5 Dec 2026: aggregate SOL Yes 84 USDC, No 18 USDC,
+all of it on the 1d market. A 30m bet at the threshold with
+sigma 122 bps prices Yes 1.46x and No 2.74x from the
+aggregate, where its own empty book would price 1.90x both
+sides.
+
+How the program reads the other three markets: PlaceBet,
+CashOut, PlaceMultiBet and CashOutMulti all take the sibling
+market accounts as trailing accounts after their usual
+accounts, in the order sibling_market_ids returns them, 30m,
+1h, 4h, 1d, derived from the market creator and the sibling
+ids, id = base + floor(now / duration). The program checks
+each passed account key against the PDA it derives, so a
+loaded sibling cannot be omitted by passing a different
+address, and a sibling the keeper has not created yet counts
+0. No market size change, no new instruction, no new account
+type: the liabilities are already stored on each market at
+reserved[9..17] and reserved[17..25], and the program sums
+them. Old markets still read, their liabilities are stored
+the same way, and a market outside the house series has no
+siblings and prices from its own book only. The keeper and
+Supabase do not change: the keeper creates markets, it never
+places bets, and Supabase never prices odds.
+
+Multi bets: each leg is priced from the aggregate book of
+its asset, and the slip is refused when it would push any
+leg asset past the cap. The slip adds its capped payout to
+every leg market it touches, so the aggregate for an asset
+grows by the capped payout times the number of legs on that
+asset and side. Cash out prices the same way, with the
+bettor's own capped payout excluded once per leg on that
+asset and side, so locked equals current when nothing moved
+and an immediate cash out is still 0.95x stake.
+
+Unchanged in this fix: overround 5 percent, clamp 1.01 to
+50.00, locked at bet time, sigma blend 25 percent 60m plus
+75 percent 7d clamped 0.5 to 2.0 percent per hour, inventory
+skew weight 0.35 scale 50 USDC, sentiment 0.10 frontend
+only, 100 USDC payout cap per bet and per slip, max bet 5
+USDC, 1 USDC in the last 60 seconds, settlement pin 90
+seconds.
+
+Tests: cargo test 37 passed, 3 new, sibling ids from the
+live keeper epochs, the cap binding at exactly 150 USDC,
+and the aggregate skew on the live SOL book, Yes 1.46x and
+No 2.74x at the threshold. Frontend tsc clean, vite build
+clean, bundle index-zj_Z5aDs.js 800.28 kB. API tsc clean.
+Keeper node check clean.
 
 ## 3. The house pool, and the SOL problem
 
@@ -812,8 +908,8 @@ there, so preview and locked odds agree.
 Unchanged in this fix: overround 5 percent, clamp 1.01 to
 50.00, locked at bet time, flow weight 0.05, sentiment weight
 0.10 frontend only, 100 USDC payout cap, 1 to 50 USDC stake.
-Inventory skew and the aggregate exposure cap are fixes 2
-and 3, not built yet, one at a time at Superfly's say so.
+Inventory skew is fix 2, built 5 Dec 2026. The aggregate
+exposure cap is fix 3, built 5 Dec 2026, see section 5.7g.
 
 Tests: cargo test 28 passed, 2 new, realised vol odds and
 sigma storage and fallback. Binary 190,248 bytes, sha256
@@ -893,6 +989,71 @@ all 12 current markets exist, no creations, no transactions.
 Render, headless Chromium, local preview: closes line reads
 "market closes 03:00 PM UTC, in 23m 04s" at 360px and 1440px,
 no bare 18:32, no clipping at 360px.
+
+### 5.7g Aggregate exposure cap, fix 3, 5 Dec 2026, built locally, not yet pushed or redeployed
+
+See section 2.7 for the design. Cap 150 USDC per asset per
+direction across all four open markets of that asset, fixed,
+not a fraction of the pool. The skew now reads the aggregate
+book, same formula, same weight 0.35, same scale 50 USDC,
+and the cap binds as a hard refusal, error
+AggregateExposureCapExceeded, custom code 34, when the
+aggregate on the bet side plus the new capped payout goes
+past 150 USDC. Exactly at the cap is allowed.
+
+Program: state.rs adds AGGREGATE_MAX_LIABILITY_BASE and
+series_for_market_id plus sibling_market_ids, errors.rs adds
+AggregateExposureCapExceeded, oracle.rs adds
+aggregate_cap_exceeded and the skew comment now says the
+inputs are aggregate, instructions.rs adds market_pda_for,
+sibling_liabilities, sum_sibling_liabilities and
+multi_expected_siblings. PlaceBet and CashOut take the three
+sibling markets as trailing accounts, PlaceMultiBet and
+CashOutMulti take the siblings of the leg assets after the
+leg markets. No market size change, Market stays 343 bytes,
+no new instruction, no keeper or Supabase change. Old
+markets still read, a market outside the house series has
+no siblings.
+
+Frontend: houseOdds.ts adds AGGREGATE_MAX_LIABILITY_USDC,
+aggregateLiabilities, aggregateCapBlocks, and aggYes and
+aggNo inputs to houseOdds, which the skew reads when given.
+solana.ts adds ASSET_SERIES, siblingMarketIds,
+siblingMarketPdas and siblingMarketPdasForLegs, and the four
+instruction builders take sibling markets. App.tsx loads
+the sibling markets in loadMarket, shows the aggregate book
+in the single bet and cash out previews, blocks the Place
+bet button with the house limit message when the cap binds,
+re-prices slips from the aggregate book with the same cap
+gate, and loads sibling aggregates for multi cash out
+previews.
+
+ETH feed, same job: the ETH push feed switches from shard
+0, 42amVS4KgzR9rA28tkVYqVXjq9Qa8dcZQMbH5EYFX6XC, stalled
+since 17:20:32 WAT 5 Dec 2026, to shard 1,
+4Ruku1Seg5iaUQT9pQmbfR9RB1r4iYWmiZhrh9A2idwo, same feed id
+ff61491a931112ddf1bd8147cd1b641375f79f5825126d665480874634fd0ace,
+Fully verified, publishing live every 311 seconds at the
+switch, prices $1337.56, $1341.21, $1335.98 across three
+publishes. Shard 1 gaps over 300 seconds mean ETH closes
+still often miss the 90 second pin window, so the switch is
+a partial fix, not a full fix. Old ETH markets created
+before the redeploy still store shard 0 and cannot settle,
+only CancelStale after 7 days.
+
+Unchanged in this fix: overround 5 percent, clamp 1.01 to
+50.00, locked at bet time, sigma blend 25 percent 60m plus
+75 percent 7d clamped 0.5 to 2.0 percent per hour, inventory
+skew weight 0.35 scale 50 USDC, sentiment 0.10 frontend
+only, 100 USDC payout cap, max bet 5 USDC, 1 USDC in the
+last 60 seconds, settlement pin 90 seconds.
+
+Tests: cargo test 37 passed, 3 new, sibling ids from the
+live keeper epochs, the cap binding at exactly 150 USDC,
+and the aggregate skew on the live SOL book, Yes 1.46x and
+No 2.74x at the threshold. Frontend tsc clean, vite build
+clean, bundle index-zj_Z5aDs.js 800.28 kB. API tsc clean.
+Keeper node check clean.
 
 ### 5.8 Keeper
 

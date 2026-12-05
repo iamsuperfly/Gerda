@@ -61,10 +61,13 @@ const PROGRAM_ID = new PublicKey('13NXgDuZUdnjrRcmbDhQUhcoa6fGBcjr8dKh7HfvCpjv')
 const USDC_MINT = new PublicKey('4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU');
 const PYTH_FEED_ACCOUNT = new PublicKey('7UVimffxr9ow1uXYxsr4LHAcV58mLzhmwaeKvJ1pjLiE');
 const PYTH_FEED_ID_HEX = 'ef0d8b6fda2ceba41da15d4095d1da392a0d2f8ed0c6c7bc0f4cfac8c280b56d';
-// ETH/USD sponsored push-feed account, shard 0, derived with
-// Pyth's own SDK rule and verified live on devnet 5 Dec 2026,
-// Step 0, see RUN_LOG.md.
-const PYTH_ETH_FEED_ACCOUNT = new PublicKey('42amVS4KgzR9rA28tkVYqVXjq9Qa8dcZQMbH5EYFX6XC');
+// ETH/USD sponsored push-feed account, shard 1, derived with
+// Pyth's own SDK rule. Shard 0 stalled 5 Dec 2026, last publish
+// 17:20:32 WAT, about 4h45m stale. Shard 1 holds the same ETH
+// feed id, Fully verified, publishing live, but slowly, gaps
+// over 300 seconds seen live, so ETH closes still often miss
+// the 90 second pin window: a partial fix.
+const PYTH_ETH_FEED_ACCOUNT = new PublicKey('4Ruku1Seg5iaUQT9pQmbfR9RB1r4iYWmiZhrh9A2idwo');
 const PYTH_ETH_FEED_ID_HEX = 'ff61491a931112ddf1bd8147cd1b641375f79f5825126d665480874634fd0ace';
 // BTC/USD sponsored push-feed account, shard 0, derived with
 // Pyth's own SDK rule and verified live on devnet 5 Dec 2026,

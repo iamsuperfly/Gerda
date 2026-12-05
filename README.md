@@ -112,7 +112,8 @@ If the Pyth price is not Fully verified, or its confidence is above 1%, Resolve 
 
 The price is lognormal around the live Pyth price. p_yes = Phi(ln(price / threshold) / sigma_tau), where sigma_tau = sigma_hourly x sqrt(tau / 3600) and tau is the seconds left, floored at 30 seconds.
 Sigma is keeper computed realised vol, 25 percent 60 minute plus 75 percent 7 day, clamped 0.5 to 2.0 percent per hour, stored on the market at creation. The hardcoded fallback is SOL 3.0 percent, ETH 1.0 percent, BTC 0.8 percent per hour.
-Inventory skew moves the odds from the capped liability owed on each side, weight 0.35, scale 50 USDC, per market only. The side the house owes most on shortens.
+Inventory skew moves the odds from the capped liability owed on each side, weight 0.35, scale 50 USDC. The skew reads the aggregate book for the asset, summed across all four open markets of that asset, so a pile on across durations shortens the odds on every duration of that asset. The side the house owes most on shortens.
+Aggregate exposure cap, fix 3, 5 Dec 2026: total capped payout owed on one side of one asset, summed across all four open markets of that asset, at most 150 USDC. When the cap binds the bet is refused and the page says the house limit is reached, the market stays open for bets on the other side. 150 USDC is about 11 percent of the house pool, 1357.84 USDC at 22:05 WAT 5 Dec 2026, so the worst case across all three assets is 450 USDC, a third of the pool.
 Overround is 5 percent. Odds are clamped 1.01x to 50.00x and locked on chain at bet time.
 Payout is min(stake x locked odds, 100 USDC). The program recomputes the odds, PlaceBet takes only side and amount, no odds argument, so no caller can set their own odds.
 A single bet and a multi slip both cap the useful stake at 100 divided by the odds, so a stake above the cap is wasted. At 36.96x the max single stake is 2.71 USDC.

@@ -6,9 +6,15 @@
 // - SOL/USD sponsored push-feed account (devnet):
 //   7UVimffxr9ow1uXYxsr4LHAcV58mLzhmwaeKvJ1pjLiE
 // - ETH/USD feed id: ff61491a931112ddf1bd8147cd1b641375f79f5825126d665480874634fd0ace
-// - ETH/USD sponsored push-feed account (devnet), shard 0, derived
-//   with Pyth's own SDK rule and verified live on devnet 5 Dec 2026,
-//   Step 0, see RUN_LOG.md: 42amVS4KgzR9rA28tkVYqVXjq9Qa8dcZQMbH5EYFX6XC
+// - ETH/USD sponsored push-feed account (devnet), shard 1, derived
+//   with Pyth's own SDK rule and verified live on devnet 5 Dec 2026:
+//   4Ruku1Seg5iaUQT9pQmbfR9RB1r4iYWmiZhrh9A2idwo
+//   Shard 0, 42amVS4KgzR9rA28tkVYqVXjq9Qa8dcZQMbH5EYFX6XC, stalled
+//   5 Dec 2026, last publish 17:20:32 WAT, about 4h45m stale, so
+//   ETH markets could not settle on it. Shard 1 holds the same
+//   ETH feed id, Fully verified, publishing live, but slowly and
+//   irregularly, gaps over 300 seconds seen live, so ETH closes
+//   still often miss the 90 second pin window: a partial fix.
 // - BTC/USD feed id: e62df6c8b4a85fe1a67db44dc12de5db330f7ac66b72dc658afedf0f4a415b43
 // - BTC/USD sponsored push-feed account (devnet), shard 0, derived
 //   with Pyth's own SDK rule and verified live on devnet 5 Dec 2026,
@@ -68,7 +74,7 @@ export const SOL_USD_PUSH_FEED_ACCOUNT = new PublicKey(
 export const SOL_USD_FEED_ID_HEX =
   'ef0d8b6fda2ceba41da15d4095d1da392a0d2f8ed0c6c7bc0f4cfac8c280b56d';
 export const ETH_USD_PUSH_FEED_ACCOUNT = new PublicKey(
-  '42amVS4KgzR9rA28tkVYqVXjq9Qa8dcZQMbH5EYFX6XC',
+  '4Ruku1Seg5iaUQT9pQmbfR9RB1r4iYWmiZhrh9A2idwo',
 );
 export const ETH_USD_FEED_ID_HEX =
   'ff61491a931112ddf1bd8147cd1b641375f79f5825126d665480874634fd0ace';
@@ -105,6 +111,91 @@ export function assetForFeedIdHex(feedIdHex: string): 'SOL' | 'ETH' | 'BTC' {
 export function assetForMarketId(marketId: number): 'SOL' | 'ETH' | 'BTC' {
   if (marketId >= 21_000_000 && marketId <= 28_999_999) return 'BTC';
   return marketId >= 11_000_000 && marketId <= 18_999_999 ? 'ETH' : 'SOL';
+}
+
+// Duration series for one asset, as (base market id, duration
+// seconds), house series only, same as series_for_market_id in
+// program/src/state.rs. The keeper creates markets with
+// id = base + floor(now / duration), so the sibling of a market
+// at clock time is base + floor(now / duration) for each other
+// duration of the same asset.
+export const ASSET_SERIES: Record<string, { baseId: number; seconds: number }[]> = {
+  SOL: [
+    { baseId: 5000000, seconds: 1800 },
+    { baseId: 6000000, seconds: 3600 },
+    { baseId: 7000000, seconds: 14400 },
+    { baseId: 8000000, seconds: 86400 },
+  ],
+  ETH: [
+    { baseId: 15000000, seconds: 1800 },
+    { baseId: 16000000, seconds: 3600 },
+    { baseId: 17000000, seconds: 14400 },
+    { baseId: 18000000, seconds: 86400 },
+  ],
+  BTC: [
+    { baseId: 25000000, seconds: 1800 },
+    { baseId: 26000000, seconds: 3600 },
+    { baseId: 27000000, seconds: 14400 },
+    { baseId: 28000000, seconds: 86400 },
+  ],
+};
+
+/** The market ids of the other three durations of the same
+ * asset, in duration order 30m, 1h, 4h, 1d, for the epoch the
+ * clock is in. Empty for a market id outside the house series,
+ * which has no siblings. Same rule as sibling_market_ids in
+ * program/src/state.rs. */
+export function siblingMarketIds(marketId: number, nowSecs: number): number[] {
+  const asset = assetForMarketId(marketId);
+  const series = ASSET_SERIES[asset];
+  if (!series) return [];
+  const base = Math.floor(marketId / 1000000) * 1000000;
+  if (!series.some((s) => s.baseId === base)) return [];
+  return series
+    .filter((s) => s.baseId !== base)
+    .map((s) => s.baseId + Math.floor(nowSecs / s.seconds));
+}
+
+/** The sibling market PDAs for one market, in the order
+ * siblingMarketIds returns them. The PDAs are derived under
+ * the market creator, so a sibling that does not exist yet
+ * still has an address, and the program requires it to be
+ * passed, counting it as zero liability. */
+export function siblingMarketPdas(
+  creator: PublicKey,
+  marketId: number,
+  nowSecs: number,
+): PublicKey[] {
+  return siblingMarketIds(marketId, nowSecs).map(
+    (id) => marketPda(creator, BigInt(id))[0],
+  );
+}
+
+/** Sibling market PDAs for a multi bet slip, fix 3, 5 Dec
+ * 2026: for each leg, the sibling ids of its asset that are
+ * not themselves a leg market, as PDAs under that leg
+ * market's creator, in leg order then duration order,
+ * deduped. Same order as multi_expected_siblings in
+ * program/src/instructions.rs, so the program and the
+ * frontend pass the same accounts. */
+export function siblingMarketPdasForLegs(
+  legs: { marketId: number; creator: PublicKey }[],
+  nowSecs: number,
+): PublicKey[] {
+  const legIds = new Set(legs.map((l) => l.marketId));
+  const out: PublicKey[] = [];
+  const seen = new Set<string>();
+  for (const leg of legs) {
+    for (const id of siblingMarketIds(leg.marketId, nowSecs)) {
+      if (legIds.has(id)) continue;
+      const [pda] = marketPda(leg.creator, BigInt(id));
+      const key = pda.toBase58();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push(pda);
+    }
+  }
+  return out;
 }
 
 export const SIDE_YES = 1;
@@ -573,6 +664,12 @@ export async function placeBetIx(
   side: number,
   amountUsdcBaseUnits: bigint,
   feedAccount: PublicKey = SOL_USD_PUSH_FEED_ACCOUNT,
+  // Sibling markets for the aggregate exposure cap, fix 3,
+  // 5 Dec 2026, in the order siblingMarketIds returns them.
+  // The program derives their PDAs and refuses the bet when
+  // the aggregate liability on the bet side plus this bet's
+  // capped payout would pass 150 USDC for the asset.
+  siblingMarkets: PublicKey[] = [],
 ): Promise<TransactionInstruction> {
   const [position] = positionPda(market, bettor);
   const [vault] = vaultPda(market);
@@ -590,11 +687,18 @@ export async function placeBetIx(
   // Every bet needs the live price to lock the odds, and the pool
   // to take the stake, as two trailing accounts after rent.
   // The price account is the market's own asset price, SOL,
-  // ETH or BTC, never a fixed SOL account.
+  // ETH or BTC, never a fixed SOL account. After the pool come
+  // the sibling markets, so the program can read the aggregate
+  // book for the asset.
   const [pool] = housePoolPda();
   keys.push(
     { pubkey: feedAccount, isSigner: false, isWritable: false },
     { pubkey: pool, isSigner: false, isWritable: true },
+    ...siblingMarkets.map((m) => ({
+      pubkey: m,
+      isSigner: false,
+      isWritable: false,
+    })),
   );
   return new TransactionInstruction({
     programId: PROGRAM_ID,
@@ -665,11 +769,14 @@ export async function claimIx(
 
 // Cash out a position before the market closes. The house buys
 // the bet back at a discount, marks the position claimed, and
-// pays from the pool. No args, discriminant 5.
+// pays from the pool. No args, discriminant 5. The sibling
+// markets, fix 3, 5 Dec 2026, come after the price account, so
+// the program prices the cash out from the aggregate book.
 export async function cashOutIx(
   bettor: PublicKey,
   market: PublicKey,
   feedAccount: PublicKey = SOL_USD_PUSH_FEED_ACCOUNT,
+  siblingMarkets: PublicKey[] = [],
 ): Promise<TransactionInstruction> {
   const [position] = positionPda(market, bettor);
   const [pool] = housePoolPda();
@@ -684,6 +791,11 @@ export async function cashOutIx(
       { pubkey: bettorAta, isSigner: false, isWritable: true },
       { pubkey: TOKEN_PROGRAM_ID, isSigner: false, isWritable: false },
       { pubkey: feedAccount, isSigner: false, isWritable: false },
+      ...siblingMarkets.map((m) => ({
+        pubkey: m,
+        isSigner: false,
+        isWritable: false,
+      })),
     ],
     data: instructionData(5),
   });
@@ -794,6 +906,11 @@ export async function placeMultiBetIx(
   id: bigint,
   stakeUsdcBaseUnits: bigint,
   legs: MultiLegArg[],
+  // Sibling markets for the aggregate exposure cap, fix 3,
+  // 5 Dec 2026, in the order siblingMarketPdasForLegs returns
+  // them. The program refuses the slip when it would push any
+  // leg asset past 150 USDC owed on one side.
+  siblingMarkets: PublicKey[] = [],
 ): Promise<TransactionInstruction> {
   const [multi] = multiPda(bettor, id);
   const [pool] = housePoolPda();
@@ -816,7 +933,9 @@ export async function placeMultiBetIx(
       { pubkey: SYSVAR_RENT_PUBKEY, isSigner: false, isWritable: false },
       // One price account per leg, in leg order, then one market
       // account per leg. Each leg is priced against its own asset
-      // price, so a slip can mix SOL, ETH and BTC legs.
+      // price, so a slip can mix SOL, ETH and BTC legs. After
+      // the leg markets come the sibling markets for the
+      // aggregate exposure cap, fix 3, 5 Dec 2026.
       ...legs.map((leg) => ({
         pubkey: leg.feedAccount ?? SOL_USD_PUSH_FEED_ACCOUNT,
         isSigner: false,
@@ -826,6 +945,11 @@ export async function placeMultiBetIx(
         pubkey: leg.market,
         isSigner: false,
         isWritable: true,
+      })),
+      ...siblingMarkets.map((m) => ({
+        pubkey: m,
+        isSigner: false,
+        isWritable: false,
       })),
     ],
     data: instructionData(7, borshU64(id), borshU64(stakeUsdcBaseUnits), legBytes),
@@ -871,6 +995,10 @@ export async function cashOutMultiIx(
   multi: PublicKey,
   legMarkets: PublicKey[],
   priceAccounts?: PublicKey[],
+  // Sibling markets for the aggregate book, fix 3, 5 Dec 2026,
+  // in the order siblingMarketPdasForLegs returns them. Each
+  // open leg is priced from the aggregate book of its asset.
+  siblingMarkets: PublicKey[] = [],
 ): Promise<TransactionInstruction> {
   const [pool] = housePoolPda();
   const bettorAta = await getAssociatedTokenAddress(USDC_MINT_DEVNET, bettor);
@@ -885,7 +1013,8 @@ export async function cashOutMultiIx(
       // One price account per leg, in leg order, then one market
       // account per leg. Defaults to one SOL account per leg,
       // the old behaviour. A mixed slip passes each leg's own
-      // asset price account here.
+      // asset price account here. After the leg markets come
+      // the sibling markets for the aggregate book.
       ...(priceAccounts ?? legMarkets.map(() => SOL_USD_PUSH_FEED_ACCOUNT)).map((a) => ({
         pubkey: a,
         isSigner: false,
@@ -895,6 +1024,11 @@ export async function cashOutMultiIx(
         pubkey: m,
         isSigner: false,
         isWritable: true,
+      })),
+      ...siblingMarkets.map((m) => ({
+        pubkey: m,
+        isSigner: false,
+        isWritable: false,
       })),
     ],
     data: instructionData(9),

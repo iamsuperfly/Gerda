@@ -62,6 +62,53 @@ export const HOUSE_OVERROUND = 1.05;
 // program/src/oracle.rs, so the preview and the locked odds agree.
 export const HOUSE_SKEW_WEIGHT = 0.35;
 export const HOUSE_SKEW_SCALE_USDC = 50;
+// Aggregate exposure cap, fix 3, 5 Dec 2026: total capped
+// payout owed on one side of one asset, summed across all
+// four open markets of that asset, at most 150 USDC. 150 is
+// about 11 percent of the house pool, 1357.84 USDC at 22:05
+// WAT 5 Dec 2026, so the worst case, all three assets paying
+// the cap on the winning side at once, is 450 USDC, a third
+// of the pool. The recorded pile on, 12 bettors on one market,
+// owed 89.46 USDC on that market, so the same pile on across
+// four durations would owe 357.84 USDC per asset: the cap
+// binds well before that pile on completes. The live SOL book
+// already owes 84 USDC on Yes, so a 100 USDC cap would block
+// normal betting at once. Same number as
+// AGGREGATE_MAX_LIABILITY_BASE in program/src/state.rs, so
+// the preview and the locked odds agree on when it binds.
+export const AGGREGATE_MAX_LIABILITY_USDC = 150;
+
+/** Aggregate liability for one asset, in USDC: the capped
+ * payouts owed on each side, summed across the open markets
+ * of that asset. Only markets still open and before close
+ * count, a resolved market pays from its own recorded
+ * outcome and a stuck past close market refunds on cancel,
+ * neither is new exposure. Same rule as the program,
+ * sibling_liabilities in program/src/instructions.rs. */
+export function aggregateLiabilities(
+  markets: { yesLiabilityUsdc: number; noLiabilityUsdc: number; status: number; closeTs: number }[],
+  nowSecs: number,
+): { yes: number; no: number } {
+  let yes = 0;
+  let no = 0;
+  for (const m of markets) {
+    if (m.status !== 0 || m.closeTs <= nowSecs) continue;
+    yes += m.yesLiabilityUsdc;
+    no += m.noLiabilityUsdc;
+  }
+  return { yes, no };
+}
+
+/** True when a new capped payout on this side would push the
+ * aggregate past the 150 USDC cap. Exactly at the cap is
+ * allowed, past it is refused, same rule as
+ * aggregate_cap_exceeded in program/src/oracle.rs. */
+export function aggregateCapBlocks(
+  aggregateSideLiabilityUsdc: number,
+  newCappedPayoutUsdc: number,
+): boolean {
+  return aggregateSideLiabilityUsdc + newCappedPayoutUsdc > AGGREGATE_MAX_LIABILITY_USDC;
+}
 // Sentiment shift weight, section 2.6 of HOUSE_ODDS_DESIGN.md.
 // Fear and Greed now minus Fear and Greed at market open, in
 // points, -100 to +100. A 0.10 weight means a 10 point sentiment
@@ -87,6 +134,17 @@ export interface HouseOddsInput {
   // liability recorded, which prices as an empty book.
   yesLiabilityUsdc?: number;
   noLiabilityUsdc?: number;
+  // Aggregate liabilities for the asset, fix 3, 5 Dec 2026:
+  // the capped payouts owed on each side, summed across all
+  // four open markets of that asset. When given, the inventory
+  // skew reads the aggregate book, not just this market's two
+  // numbers, so a pile on across durations shortens the odds
+  // on every duration of that asset. Same formula, same weight
+  // 0.35, same scale 50 USDC, only the inputs are aggregate.
+  // Omit both only when the market has no series siblings,
+  // in which case the aggregate is this market's own book.
+  aggYesLiabilityUsdc?: number;
+  aggNoLiabilityUsdc?: number;
   // Optional sentiment shift, Fear and Greed now minus Fear and
   // Greed at market open, in points, -100 to +100. Default 0, no
   // shift, so existing callers and vectors are unchanged.
@@ -148,15 +206,20 @@ export function houseOdds(input: HouseOddsInput): HouseOdds {
   const sigma = sigmaUsd * Math.sqrt(tau / 3600);
   const z = Math.log(input.livePriceUsd / input.thresholdUsd) / sigma;
   let yesProb = normCdf(z);
-  // Inventory skew, fix 2, 5 Dec 2026: the side the house owes
-  // most on shortens, the other side lengthens, so later money
-  // is pulled the other way. Replaces the old 0.05 stake flow
-  // term, which is gone, stakes no longer price odds at all.
+  // Inventory skew, fix 2, 5 Dec 2026, read from the aggregate
+  // book, fix 3: the side the house owes most on across all
+  // four open markets of the asset shortens, the other side
+  // lengthens, so later money is pulled the other way. Replaces
+  // the old 0.05 stake flow term, which is gone, stakes no
+  // longer price odds at all. When aggregate liabilities are
+  // given they are the skew inputs, otherwise this market's
+  // own liabilities are, which is the same thing when the
+  // market has no series siblings.
   yesProb = clamp(
     yesProb +
       liabilitySkewShift(
-        input.yesLiabilityUsdc ?? 0,
-        input.noLiabilityUsdc ?? 0,
+        input.aggYesLiabilityUsdc ?? input.yesLiabilityUsdc ?? 0,
+        input.aggNoLiabilityUsdc ?? input.noLiabilityUsdc ?? 0,
       ),
     0.01,
     0.99,

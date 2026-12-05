@@ -289,10 +289,14 @@ pub fn house_odds_milli(
 /// the scale is 0.5. The weight 0.35 caps the shift well short
 /// of the 1.01 floor on its own: at p_yes 0.5 a fully one sided
 /// large book prices Yes 1.12x and No 6.35x, never 1.01x from
-/// skew alone. Per market only, never across durations: each
-/// market passes its own yes and no liability, see
-/// HOUSE_ODDS_DESIGN.md section 2.3. The aggregate exposure
-/// cap across the 12 markets is a separate fix, not this one.
+/// skew alone. Fix 3, 5 Dec 2026: callers pass the aggregate
+/// liabilities for the asset, summed across all four open
+/// markets of that asset, not just this market's two numbers.
+/// A pile on across durations moves the odds on every duration
+/// of that asset, because the four markets are one directional
+/// bet. When a market has no series siblings the aggregate is
+/// its own two numbers, so the old per market vectors are
+/// unchanged. See HOUSE_ODDS_DESIGN.md section 2.3.
 pub fn liability_skew_shift(yes_liability: u64, no_liability: u64) -> f64 {
     let total = (yes_liability as u128).saturating_add(no_liability as u128);
     if total == 0 {
@@ -303,6 +307,20 @@ pub fn liability_skew_shift(yes_liability: u64, no_liability: u64) -> f64 {
     let scale = total_f
         / (total_f + crate::state::HOUSE_SKEW_SCALE_BASE as f64);
     (crate::state::HOUSE_SKEW_WEIGHT_BPS as f64 / 10000.0) * net_share * scale
+}
+
+/// Aggregate exposure cap check, fix 3, 5 Dec 2026: a new bet
+/// is refused when the aggregate liability already owed on its
+/// side of its asset, summed across all four open markets of
+/// that asset, plus the capped payout this bet would add, goes
+/// past AGGREGATE_MAX_LIABILITY_BASE, 150 USDC. Exactly at the
+/// cap is allowed, past it is refused. The caller passes the
+/// aggregate before this bet, the program and the frontend both
+/// compute it the same way, from the same stored liabilities.
+pub fn aggregate_cap_exceeded(aggregate_side_liability: u64, new_capped_payout: u64) -> bool {
+    aggregate_side_liability
+        .saturating_add(new_capped_payout)
+        > crate::state::AGGREGATE_MAX_LIABILITY_BASE
 }
 
 /// House odds with an explicit sigma, in basis points x10000.
@@ -864,6 +882,51 @@ mod tests {
         // 50 liability caps No at 50x at 1800s too.
         assert!((no(1800, 50_000_000) - 50.0).abs() < 0.02, "No at 1800s, 50 liability");
         assert!((yes(1800, 50_000_000) - 1.01).abs() < 0.02);
+    }
+
+    #[test]
+    fn aggregate_cap_binds_at_150_usdc() {
+        // Fix 3, 5 Dec 2026: aggregate liability per asset per
+        // direction is capped at 150 USDC. Exactly at the cap
+        // is allowed, one base unit past it is refused.
+        assert!(!aggregate_cap_exceeded(140_000_000, 10_000_000));
+        assert!(!aggregate_cap_exceeded(150_000_000, 0));
+        assert!(aggregate_cap_exceeded(140_000_000, 10_000_001));
+        assert!(aggregate_cap_exceeded(150_000_000, 1));
+        // The live SOL book at 22:32 WAT 5 Dec 2026 owed 84
+        // USDC on Yes, so a 5 USDC bet at 50x, 100 USDC capped,
+        // would be refused, 84 + 100 is over 150, while a
+        // 1 USDC bet at about 2x, about 2 USDC, fits easily.
+        assert!(aggregate_cap_exceeded(84_000_000, 100_000_000));
+        assert!(!aggregate_cap_exceeded(84_000_000, 2_000_000));
+        // The recorded pile on, 89.46 USDC owed on one market,
+        // times four durations is 357.84 USDC per asset, far
+        // past the cap, so the cap binds well before that pile
+        // on completes on any asset.
+        assert!(aggregate_cap_exceeded(357_840_000, 0));
+    }
+
+    #[test]
+    fn aggregate_skew_moves_odds_across_durations() {
+        // Fix 3, 5 Dec 2026: the skew now reads the aggregate
+        // book for the asset. Live SOL at 22:32 WAT 5 Dec 2026:
+        // aggregate Yes 84 USDC, No 18 USDC, all of it on the
+        // 1d market, the 30m, 1h and 4h books empty. A 30m bet
+        // priced from its own empty book would see no skew,
+        // 1.90x both sides at the threshold. Priced from the
+        // aggregate it sees the shift below, Yes shortens.
+        let shift = liability_skew_shift(84_000_000, 18_000_000);
+        assert!((shift - 0.152).abs() < 0.005, "shift {}, expected about 0.152", shift);
+        // Price at threshold, 30m left, stored sigma 122 bps.
+        let yes_agg = house_odds_milli_with_sigma(57_050_000, 57_050_000, 1800, 84_000_000, 18_000_000, crate::state::SIDE_YES, 122).unwrap() as f64 / 1000.0;
+        let no_agg = house_odds_milli_with_sigma(57_050_000, 57_050_000, 1800, 84_000_000, 18_000_000, crate::state::SIDE_NO, 122).unwrap() as f64 / 1000.0;
+        assert!((yes_agg - 1.46).abs() < 0.02, "Yes {}, expected about 1.46", yes_agg);
+        assert!((no_agg - 2.74).abs() < 0.02, "No {}, expected about 2.74", no_agg);
+        // The same market priced from its own empty book is
+        // still 1.90x both sides, so the move comes only from
+        // the aggregate, not from a formula change.
+        let yes_own = house_odds_milli_with_sigma(57_050_000, 57_050_000, 1800, 0, 0, crate::state::SIDE_YES, 122).unwrap() as f64 / 1000.0;
+        assert!((yes_own - 1.90).abs() < 0.02);
     }
 
     #[test]
