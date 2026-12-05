@@ -682,6 +682,23 @@ async function refreshMarket(wallet: string, marketAddress: string, positionAddr
     } else if (result.status === 'refunded' && row.wallet_address === wallet && claimedForCaller === true) {
       patch.status = 'claimed';
       patch.claimed = true;
+    } else if (result.status === 'lost' && row.wallet_address === wallet && claimedForCaller === true) {
+      // A losing bet cannot be claimed, only cashed out, and a
+      // cash out marks the position claimed before the market
+      // closes. So a lost bet with a claimed position was cashed
+      // out, not lost. The user 5 USDC bet on 30m market 5998008
+      // is the case: Yes at 3.624x, market resolved No, position
+      // claimed, cash out tx 26TajKFoZ8Q2XWe72acjPCvNQxSSbgkPQWFxAwoAbL2GPDEQpyGrm46HWEzyrKJq6iy8SkVzbNnCtAEDUJBGkz2e
+      // paid 7.309553 USDC on 4 Dec 2026 21:10 WAT. Before this,
+      // a refresh wrote it as lost with payout 0, because the
+      // cash out check only ran while the market was still open.
+      // The cash out amount is not on chain, only the fact of
+      // it, so the payout stays null here, the status is what
+      // the profile counts, and a manual Supabase update can
+      // set the exact 7.309553 USDC amount on that row.
+      patch.status = 'cashed_out';
+      patch.payout_usdc = null;
+      patch.claimed = true;
     }
     // A claimed bet stays claimed, a refunded bet that was claimed
     // stays claimed, never move a finished bet back to open.

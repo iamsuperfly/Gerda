@@ -763,7 +763,66 @@ export default function App() {
         // Show the saved bets right away, before the slow
         // backfill scan below, so My bets loads on its own
         // in seconds instead of only once the scan finishes.
-        setMyBets(await enrichRows(rows));
+        const enriched = await enrichRows(rows);
+        setMyBets(enriched);
+        // Refresh saved rows that are still open. Before this,
+        // only a bet found missing by the backfill below was
+        // ever refreshed, so a bet recorded as open stayed open
+        // in Supabase forever, even after its market resolved
+        // and the bettor claimed it on chain. That is why the
+        // profile showed 8 bets, 1 won, 0 lost, 53 staked, 20
+        // won on 5 Dec 2026, when the chain truth was 4 won,
+        // 2 lost, 1 cashed out, 41.96 won: only the row that
+        // was filled in by hand as claimed was ever counted as
+        // a win. A row whose market is still open and whose
+        // position is unclaimed is skipped, it has no result
+        // yet. A row whose market is still open but whose
+        // position is claimed was cashed out, record that with
+        // no amount, the amount is not on chain. A row whose
+        // market resolved or cancelled is refreshed from the
+        // chain, which sets won, lost, claimed or refunded
+        // with the payout, and a lost bet with a claimed
+        // position is a cash out, not a loss, see api/bets.ts.
+        if (auth) {
+          let refreshedAny = false;
+          for (const item of enriched) {
+            if (item.row.status !== 'open') continue;
+            if (item.market.status === 0 && !item.position.claimed) continue;
+            const addr = item.market.address.toBase58();
+            const [posAddr] = positionPda(item.market.address, publicKey);
+            try {
+              if (item.market.status === 0) {
+                const done = await recordCashOut(
+                  auth,
+                  {
+                    market_address: addr,
+                    market_id: item.row.market_id,
+                    series: item.row.series,
+                    mode: item.row.mode,
+                    side: item.row.side,
+                    stake_usdc: item.row.stake_usdc,
+                    locked_odds_milli: item.row.locked_odds_milli,
+                    threshold_usd: item.row.threshold_usd,
+                    close_ts: item.row.close_ts,
+                  },
+                  null,
+                  undefined,
+                  posAddr.toBase58(),
+                );
+                if (done) refreshedAny = true;
+              } else {
+                await refreshMarketInSupabase(auth, addr, posAddr.toBase58());
+                refreshedAny = true;
+              }
+            } catch (e) {
+              console.error('[Gerda] saved bet refresh failed', addr, e instanceof Error ? e.message : 'unknown error');
+            }
+          }
+          if (refreshedAny) {
+            const fresh = await fetchMyBets(auth);
+            if (fresh) setMyBets(await enrichRows(fresh));
+          }
+        }
       }
       // Backfill, every load, not only when Supabase has zero rows.
       // Before this, the backfill only ran when rows.length was 0,
@@ -936,14 +995,25 @@ export default function App() {
     const conn = makeConnection();
     try {
       const auth = await getAuth();
-      const rows = auth ? await fetchMyMultiBets(auth) : null;
+      let rows = auth ? await fetchMyMultiBets(auth) : null;
       // A multi slip with no picks is a broken save, never show
       // it, no Claim or Share for a 0-pick slip.
-      const rowsWithLegs = rows ? rows.filter((r) => r.legs && r.legs.length > 0) : null;
+      let rowsWithLegs = rows ? rows.filter((r) => r.legs && r.legs.length > 0) : null;
       if (!rowsWithLegs) {
         setMyMultis([]);
         return;
       }
+      // Refresh saved slips that are still open. Before this,
+      // a multi slip was never refreshed on load at all, so a
+      // slip recorded as open stayed open in Supabase forever,
+      // even after every leg market resolved. That is part of
+      // why the profile showed 1 won on 5 Dec 2026 when the
+      // chain truth was 4 won and 2 lost: the user 5 USDC multi
+      // slip lost one leg and should have counted as a loss.
+      // Only slips with a settled leg are refreshed here, the
+      // leg markets are read for the list below anyway, so a
+      // slip whose legs are all still running costs no extra
+      // call and stays open, as it should.
       const enriched: { row: MultiBetRow; legs: { leg: MultiBetRow['legs'][number]; market: ReturnType<typeof decodeMarket> | null }[] }[] = [];
       for (const row of rowsWithLegs) {
         const legs: { leg: MultiBetRow['legs'][number]; market: ReturnType<typeof decodeMarket> | null }[] = [];
@@ -959,6 +1029,42 @@ export default function App() {
           legs.push({ leg, market: decoded });
         }
         enriched.push({ row, legs });
+      }
+      if (auth) {
+        let refreshedAny = false;
+        for (const item of enriched) {
+          if (item.row.status !== 'open') continue;
+          if (!item.legs.some((l) => l.market && l.market.status !== 0)) continue;
+          try {
+            await refreshMultiBet(auth, item.row.multi_address);
+            refreshedAny = true;
+          } catch (e) {
+            console.error('[Gerda] saved multi refresh failed', item.row.multi_address, e instanceof Error ? e.message : 'unknown error');
+          }
+        }
+        if (refreshedAny) {
+          const fresh = await fetchMyMultiBets(auth);
+          const freshWithLegs = fresh ? fresh.filter((r) => r.legs && r.legs.length > 0) : null;
+          if (freshWithLegs) {
+            rowsWithLegs = freshWithLegs;
+            enriched.length = 0;
+            for (const row of rowsWithLegs) {
+              const legs: { leg: MultiBetRow['legs'][number]; market: ReturnType<typeof decodeMarket> | null }[] = [];
+              for (const leg of row.legs) {
+                let decoded: ReturnType<typeof decodeMarket> | null = null;
+                try {
+                  const addr = new PublicKey(leg.market_address);
+                  const info = await fetchAccountInfoWithRetry(conn, addr, 1);
+                  if (info) decoded = decodeMarket(addr, info.data);
+                } catch {
+                  decoded = null;
+                }
+                legs.push({ leg, market: decoded });
+              }
+              enriched.push({ row, legs });
+            }
+          }
+        }
       }
       setMyMultis(enriched);
     } finally {
@@ -1701,7 +1807,6 @@ export default function App() {
             )}
             <button className="btn" type="button" onClick={refreshProfile}>Refresh</button>{' '}
             <button className="btn" type="button" onClick={signOutNow}>Sign out</button>
-            <p className="mono">Stats are counted from your saved bets in Gerda, not from the chain, so they load fast. USDC won is what your winning bets paid. Wallet balance is your USDC balance on Solana devnet.</p>
           </div>
         )}
       </section>
@@ -1935,7 +2040,7 @@ export default function App() {
   );
 
   // /profile is a profile-only page: header with the wallet connect
-  // button, a way back to betting, then Your profile and My bets.
+  // button, a Go home button, then Your profile and My bets.
   // Nothing else from the betting page is shown.
   if (isProfilePage) {
     return (
@@ -1944,7 +2049,7 @@ export default function App() {
           <div className="logo">GERDA<small>SOLANA PREDICTION MARKET</small></div>
           <div className="walletbtn"><WalletMultiButton /></div>
         </header>
-        <p style={{ marginTop: 16 }}><a href="/">Back to betting</a></p>
+        <p style={{ marginTop: 16 }}><button className="btn" type="button" onClick={() => window.location.assign('/')}>Go home</button></p>
         {profileGroup}
       </div>
     );
