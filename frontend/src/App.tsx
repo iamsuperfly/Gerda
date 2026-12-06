@@ -2905,7 +2905,6 @@ export default function App() {
             <p>Yes pays {house ? formatOdds(house.yesOdds) : '...'} ({house ? formatImpliedPct(house.yesProb) : '...'} implied) · No pays {house ? formatOdds(house.noOdds) : '...'} ({house ? formatImpliedPct(house.noProb) : '...'} implied). Your odds are locked when you bet. <button className="info-btn" type="button" aria-label="How odds and settlement work" aria-expanded={showInfo} onClick={() => setShowInfo(!showInfo)}>i</button></p>
             {showInfo && (
               <div className="info-panel">
-                <p>Odds: priced from the live Pyth price, sigma from realised vol, 5% overround. Your odds lock when you bet.</p>
                 <p>Settlement: the first Pyth price in the pin after close settles it, 90 seconds for SOL and BTC, 360 seconds for ETH. No price in the window, the market stays open until the grace deadline, then anyone can cancel after 7 days and bettors claim a full refund.</p>
                 <p>Payout: a win pays at most 100 USDC per bet or slip.</p>
               </div>
@@ -2924,7 +2923,6 @@ export default function App() {
             <p>Yes pays {house ? formatOdds(house.yesOdds) : '...'} ({house ? formatImpliedPct(house.yesProb) : '...'} implied) · No pays {house ? formatOdds(house.noOdds) : '...'} ({house ? formatImpliedPct(house.noProb) : '...'} implied). Your odds are locked when you bet. <button className="info-btn" type="button" aria-label="How odds and settlement work" aria-expanded={showInfo} onClick={() => setShowInfo(!showInfo)}>i</button></p>
             {showInfo && (
               <div className="info-panel">
-                <p>Odds: priced from the live Pyth price, sigma from realised vol, 5% overround. Your odds lock when you bet.</p>
                 <p>Settlement: the first Pyth price in the pin after close settles it, 90 seconds for SOL and BTC, 360 seconds for ETH. No price in the window, the market stays open until the grace deadline, then anyone can cancel after 7 days and bettors claim a full refund.</p>
                 <p>Payout: a win pays at most 100 USDC per bet or slip.</p>
               </div>
@@ -3135,7 +3133,6 @@ export default function App() {
           <p>Settlement uses the first Pyth price in the pin after close. <button className="info-btn" type="button" aria-label="How odds and settlement work" aria-expanded={showInfo} onClick={() => setShowInfo(!showInfo)}>i</button></p>
           {showInfo && (
             <div className="info-panel">
-              <p>Odds: priced from the live Pyth price, sigma from realised vol, 5% overround. Your odds lock when you bet.</p>
               <p>Settlement: the first Pyth price in the pin after close settles it, 90 seconds for SOL and BTC, 360 seconds for ETH. No price in the window, the market stays open until the grace deadline, then anyone can cancel after 7 days and bettors claim a full refund.</p>
               <p>Payout: a win pays at most 100 USDC per bet or slip.</p>
             </div>
