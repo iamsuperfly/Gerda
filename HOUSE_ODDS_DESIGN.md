@@ -631,7 +631,7 @@ on 5 Dec 2026. Do not mix modes in one series.
 
 ### 5.6 Resolve and CancelStale
 
-Resolve reads the Pyth price at close, sets the winning side, strictly greater wins Yes. Settlement pinning, time-bound rule, 5 Dec 2026, ETH widened 6 Dec 2026: only a price published within the pin after close settles the market, 90 seconds for SOL and BTC, 360 seconds for ETH, because the ETH feed publishes about every 311 seconds. The keeper sends the first price it observes promptly, and the first Resolve sent wins, a later Resolve fails AlreadyResolved. A price published more than the pin after close is rejected, even inside the 10 minute window, and if the first price is missed the market stays open until CancelStale. CancelStale still cancels after 7 days, refunds follow from HousePool in house mode.
+Resolve reads the Pyth price at close, sets the winning side, strictly greater wins Yes. Settlement, first update at or after close, pull route, 6 Dec 2026: only the update whose prev_publish_time is before close and whose publish_time is at or after close settles the market. The keeper fetches that update from Hermes and posts it on chain, then sends Resolve, and the first Resolve sent wins, a later Resolve fails AlreadyResolved. A later update is rejected with SettlementPriceNotFirst, so no one can pick a favourable price, and if the update cannot be fetched the market stays open until CancelStale. CancelStale still cancels after 7 days, refunds follow from HousePool in house mode.
 
 ### 5.7 Cash out, early withdraw, implemented
 
@@ -1057,8 +1057,8 @@ Unchanged in this fix: overround 5 percent, clamp 1.01 to
 skew weight 0.35 scale 50 USDC, sentiment shown on the page
 but no longer moving preview odds since 6 Dec 2026, 100 USDC
 payout cap, max bet 5 USDC, 1 USDC in the
-last 60 seconds, settlement pin 90 seconds for SOL and BTC,
-360 seconds for ETH since 6 Dec 2026.
+last 60 seconds, settlement is the first Pyth update at or
+
 
 Tests: cargo test 37 passed, 3 new, sibling ids from the
 live keeper epochs, the cap binding at exactly 150 USDC,

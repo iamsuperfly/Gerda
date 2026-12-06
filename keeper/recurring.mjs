@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { createRequire } from 'node:module';
 import {
   Connection,
   Keypair,
@@ -12,6 +13,14 @@ import {
 } from '@solana/web3.js';
 import { TOKEN_PROGRAM_ID } from '@solana/spl-token';
 import { ed25519 } from '@noble/curves/ed25519';
+// The Pyth receiver SDK's ESM build cannot load in plain Node,
+// its solana-utils ESM file imports a jito-ts path without a
+// .js extension, so load the CJS build through createRequire.
+// Its dependency tree also needs a targeted override, see
+// keeper/package.json: jito-ts pins an old web3.js that needs
+// rpc-websockets 7.5.0, while the top level web3.js needs 9.x.
+const require = createRequire(import.meta.url);
+const { PythSolanaReceiver } = require('@pythnetwork/pyth-solana-receiver');
 
 // Gerda recurring market keeper, devnet only, no real money.
 // No program change was needed. The deployed program already takes
@@ -34,19 +43,19 @@ import { ed25519 } from '@noble/curves/ed25519';
 // account plus the vault token account, about 0.005 SOL per market,
 // paid from the deploy wallet. That is the recurring cost to watch.
 //
-// Settle-only mode, 5 Dec 2026: node keeper/recurring.mjs
-// --settle-only [--dry-run]. A dedicated pass that runs in the
-// first seconds after a close, because the program only accepts
-// a price published within the pin after close, 90 seconds for
-// SOL and BTC, 360 for ETH (SETTLE_PIN_SECS), and the keeper
-// must send the first price it
-// observes promptly, the first Resolve sent wins. It never
-// creates markets, never fetches realised vol, and only handles
-// markets that closed in the last 45 seconds. Older markets are
-// left to the 5 minute pass and CancelStale. Same shape as the
-// Vercel api/keeper.ts ?mode=settle pass: wait once per feed,
-// send every ready Resolve in parallel, confirm in one batched
-// sweep.
+// Settle-only mode, 5 Dec 2026, pull route 6 Dec 2026: node
+// keeper/recurring.mjs --settle-only [--dry-run]. A dedicated
+// pass that runs in the first seconds after a close, because
+// settlement now uses the first Pyth update published at or
+// after close, fetched from Hermes and posted on chain, and
+// the program only accepts that update,
+// prev_publish_time below close and publish_time at or after
+// close. It never creates markets, never fetches realised vol,
+// and only handles markets that closed in the last 45 seconds.
+// Older markets are left to the 5 minute pass and CancelStale.
+// Same shape as the Vercel api/keeper.ts ?mode=settle pass:
+// fetch one close update per feed, post it, send every
+// Resolve for that feed at once, all feeds in parallel.
 
 const HELIUS_API_KEY = process.env.HELIUS_API_KEY || (() => {
   try {
@@ -66,9 +75,9 @@ const PYTH_FEED_ID_HEX = 'ef0d8b6fda2ceba41da15d4095d1da392a0d2f8ed0c6c7bc0f4cfa
 // devnet 5 Dec 2026. Shard 0 stalled the same day, last publish
 // 17:20:32 WAT, about 4h45m stale, and published nothing real in
 // over 4 hours at a 6 Dec check, so shard 1 is the only ETH feed.
-// Shard 1 publishes slowly, about every 311 seconds, median gap
-// 308, max 318 measured live 6 Dec 2026, which is why ETH gets
-// the wider 360 second pin below.
+// The push accounts are only the live price for creating markets
+// now, settlement uses the pull route, so the slow ETH push feed
+// no longer strands settlements.
 const PYTH_ETH_FEED_ACCOUNT = new PublicKey('4Ruku1Seg5iaUQT9pQmbfR9RB1r4iYWmiZhrh9A2idwo');
 const PYTH_ETH_FEED_ID_HEX = 'ff61491a931112ddf1bd8147cd1b641375f79f5825126d665480874634fd0ace';
 // BTC/USD sponsored push-feed account, shard 0, verified live on
@@ -76,25 +85,27 @@ const PYTH_ETH_FEED_ID_HEX = 'ff61491a931112ddf1bd8147cd1b641375f79f5825126d6654
 const PYTH_BTC_FEED_ACCOUNT = new PublicKey('4cSM2e6rvbGQUFiJbqytoVMi5GgghSMr8LwVrT9VPSPo');
 const PYTH_BTC_FEED_ID_HEX = 'e62df6c8b4a85fe1a67db44dc12de5db330f7ac66b72dc658afedf0f4a415b43';
 const SETTLE_WINDOW_SECS = 600;
-// Settlement pinning, time-bound rule, 5 Dec 2026, ETH
-// widened 6 Dec 2026: a price settles only when published in
-// [close, close + pin], pin 90 seconds for SOL and BTC, 360
-// for ETH. The old
-// prev_publish_time rule is gone, it stranded about 97 percent
-// of markets, because prev_publish_time is a Pythnet field about
-// 1 second before publish_time, not the previous update of the
-// Solana feed account. See program/src/oracle.rs.
-// ETH pin, 6 Dec 2026: 360 seconds. The ETH feed publishes
-// about every 311 seconds, so a 90 second pin caught only 4
-// of 17 ETH closes, 24 percent. 360 covers the worst gap seen,
-// 318 seconds. SOL and BTC publish every 1 to 2 seconds, so
-// they stay on 90. Same rule as the program, see
-// settle_pin_secs_for_feed in program/src/state.rs.
-const SETTLE_PIN_SECS = 90;
-const SETTLE_PIN_SECS_ETH = 360;
-function settlePinSecsForFeed(feedIdHex) {
-  return feedIdHex === PYTH_ETH_FEED_ID_HEX ? SETTLE_PIN_SECS_ETH : SETTLE_PIN_SECS;
-}
+// Settlement, pull route, 6 Dec 2026: the keeper fetches the
+// first Pyth update at or after close from Hermes, posts its
+// signed VAA on chain with the Pyth receiver SDK, and passes
+// the posted account to Resolve. The program enforces the
+// first-crossing rule, prev_publish_time below close and
+// publish_time at or after close, so no keeper can pick a
+// later price. There is no pin and no fallback to the push
+// feed accounts for settlement: the push accounts still feed
+// the live price for creating markets, but a market is only
+// settled on a pulled update. If the Hermes fetch fails, the
+// market is left open for the next pass, it is never settled
+// on a late push price. The Pyth API key comes from
+// PYTH_API_KEY in the environment, or from
+// hidden_files/pyth-api-key.txt, same pattern as the Helius
+// key, mode 600, never in GitHub, never logged. Without it
+// this keeper creates markets but cannot settle any, the
+// Vercel keeper settles instead. Hermes needs the key since
+// the 26 Aug 2026 upgrade, without it every request answers
+// 401. The key is a trial, it expires about 10 Feb 2027, 66
+// days from the 6 Dec 2026 signup.
+const HERMES_HOSTS = ['https://hermes.pyth.network', 'https://pyth.dourolabs.app/hermes'];
 const SITE_URL = process.env.GERDA_SITE_URL || 'https://gerda-gold.vercel.app';
 
 // ETH series, 5 Dec 2026, step 6, ETH first. ETH bases 15000000
@@ -215,6 +226,12 @@ async function fetchRealisedVols() {
 }
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const KEYPAIR_PATH = path.join(__dirname, '..', 'hidden_files', 'deploy-wallet-v2.json');
+const PYTH_API_KEY = process.env.PYTH_API_KEY || (() => {
+  try {
+    const p = path.join(__dirname, '..', 'hidden_files', 'pyth-api-key.txt');
+    return fs.readFileSync(p, 'utf8').trim();
+  } catch { return ''; }
+})();
 
 function log(obj) {
   console.log(JSON.stringify(obj));
@@ -352,34 +369,189 @@ async function sendAndConfirmHttps(connection, tx, signers, label) {
   throw new Error(`${label} confirmation timed out`);
 }
 
-async function waitForFreshPythPrice(connection, closeTs, feedAccount = PYTH_FEED_ACCOUNT, feedIdHex = PYTH_FEED_ID_HEX, polls = 120, intervalMs = 5000, pinSecs = settlePinSecsForFeed(feedIdHex)) {
-  // Settlement pinning, time-bound rule, 5 Dec 2026, ETH
-  // widened 6 Dec 2026: wait for the first price published
-  // at or after close, and send it promptly, the first Resolve
-  // sent wins. Returns 'ready' when the feed account holds a
-  // price published in [close, close + pin], pin 90 seconds
-  // for SOL and BTC, 360 for ETH, 'missed' when the feed has
-  // already moved past that window, so the first price after
-  // close has already passed and no later price can settle
-  // the market, Resolve must not be sent, 'timeout' when no
-  // price at or after close appeared in the wait. The push
-  // feed updates about every 40 to 65 seconds, so the price
-  // right after close is usually still from before close.
-  // Settle-only mode calls this with 10 polls at 2 seconds,
-  // about 20 seconds, so a first price that publishes up to
-  // about 25 seconds after close is still caught, and a later
-  // first price, up to the pin after close, is caught by the
-  // 5 minute pass while it is still inside the window.
-  for (let i = 0; i < polls; i++) {
-    const feedInfo = await connection.getAccountInfo(feedAccount);
-    const live = feedInfo ? parsePythPrice(feedInfo.data, feedIdHex) : null;
-    if (live && live.publishTime >= closeTs) {
-      if (live.publishTime <= closeTs + pinSecs) return 'ready';
-      return 'missed';
-    }
-    if (i < polls - 1) await new Promise((r) => setTimeout(r, intervalMs));
+// Pull route, 6 Dec 2026. Fetch the first Pyth update at
+// or after close from Hermes, with the API key. Returns the
+// signed update (VAA, base64) plus its publish and previous
+// publish times, or a reason it is not usable. 'ok' only
+// when the update crosses close, publish_time at or after
+// close and prev_publish_time before close, which is what
+// the program enforces. 'not-ready' when Hermes has no
+// update at or after close yet, 404, so the caller retries.
+// 'not-first' when Hermes returned an update that does not
+// cross close, so no update can settle this market now and
+// the caller must not retry the same close. 'key-error'
+// when Hermes answers 401 or 403, the key is missing,
+// wrong, or has no access to the feed. Tries the main
+// Hermes host first, then the Douro Labs host.
+async function fetchClosePriceUpdate(feedIdHex, closeTs, attempts, intervalMs) {
+  if (!PYTH_API_KEY) {
+    return { status: 'key-error', httpStatus: 0, detail: 'PYTH_API_KEY is not set, put the key in hidden_files/pyth-api-key.txt or the environment, the keeper cannot fetch a close update' };
   }
-  return 'timeout';
+  for (let attempt = 0; attempt < attempts; attempt++) {
+    for (const host of HERMES_HOSTS) {
+      const url = `${host}/v2/updates/price/${closeTs}?ids[]=${feedIdHex}&encoding=base64&parsed=true`;
+      try {
+        const res = await fetch(url, {
+          headers: { Authorization: `Bearer ${PYTH_API_KEY}` },
+          signal: AbortSignal.timeout(8000),
+        });
+        if (res.status === 401 || res.status === 403) {
+          const detail = await res.text().catch(() => '');
+          return { status: 'key-error', httpStatus: res.status, detail: detail.slice(0, 120) };
+        }
+        if (res.status === 404) {
+          log({ action: 'hermes fetch', host, feedIdHex, closeTs, status: 404, detail: 'no update at or after close yet' });
+          break;
+        }
+        if (!res.ok) {
+          log({ action: 'hermes fetch', host, feedIdHex, closeTs, status: res.status });
+          continue;
+        }
+        const body = await res.json();
+        const vaa = Array.isArray(body?.binary?.data) ? body.binary.data[0] : null;
+        const parsed = Array.isArray(body?.parsed) ? body.parsed[0] : null;
+        const publishTime = parsed?.price?.publish_time ?? null;
+        const prevPublishTime = parsed?.price?.prev_publish_time ?? null;
+        if (typeof vaa !== 'string' || typeof publishTime !== 'number' || typeof prevPublishTime !== 'number') {
+          return { status: 'error', detail: 'hermes reply had no usable update for this feed' };
+        }
+        if (publishTime < closeTs) {
+          return { status: 'error', detail: 'hermes returned an update published before close' };
+        }
+        if (prevPublishTime >= closeTs) {
+          return { status: 'not-first', publishTime, prevPublishTime };
+        }
+        return { status: 'ok', vaa, publishTime, prevPublishTime };
+      } catch (e) {
+        log({ action: 'hermes fetch failed', host, feedIdHex, closeTs, error: String(e && e.message ? e.message : e) });
+        continue;
+      }
+    }
+    if (attempt < attempts - 1) await new Promise((r) => setTimeout(r, intervalMs));
+  }
+  return { status: 'not-ready', detail: 'no update at or after close appeared in the wait' };
+}
+
+// Which Gerda markets a versioned transaction resolves.
+// The Resolve instruction is program id Gerda, data first
+// byte 2, keys [resolver, market, price account], so the
+// market is the second account key of that instruction.
+function resolveMarketsInTx(tx) {
+  try {
+    const msg = tx.message;
+    const keys = msg.staticAccountKeys || [];
+    const out = [];
+    for (const ix of msg.compiledInstructions || []) {
+      const programId = keys[ix.programIdIndex];
+      if (!programId || programId.toBase58() !== PROGRAM_ID.toBase58()) continue;
+      const data = ix.data;
+      if (!data || data.length < 1 || data[0] !== 2) continue;
+      const marketIdx = ix.accountKeyIndexes ? ix.accountKeyIndexes[1] : undefined;
+      if (typeof marketIdx === 'number' && keys[marketIdx]) out.push(keys[marketIdx].toBase58());
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
+
+async function confirmSignatureLocal(connection, sig, timeoutMs) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const st = await connection.getSignatureStatus(sig, { searchTransactionHistory: true });
+    const v = st?.value;
+    if (v?.confirmationStatus === 'confirmed' || v?.confirmationStatus === 'finalized') {
+      return v.err ? 'failed' : 'confirmed';
+    }
+    if (v?.err) return 'failed';
+    await new Promise((r) => setTimeout(r, 1000));
+  }
+  return 'pending';
+}
+
+// Post one close update and resolve its markets, pull
+// route, 6 Dec 2026. Builds the post plus Resolve plus
+// close instructions with the Pyth receiver SDK, then sends
+// the versioned transactions in order, confirming each
+// before sending the next, because a Resolve reads the
+// ephemeral price account the post creates, so it only
+// works after the post has landed. Returns the confirmed
+// resolve signatures by market, the post signatures, and
+// the errors. A transaction that does not confirm in time
+// stops the chain, later ones depend on it, and the rest
+// stay pending for the next pass. No fallback to the push
+// account: the caller only reaches here with a crossing
+// update in hand.
+async function postAndResolvePull(connection, keeper, feedIdHex, vaa, markets) {
+  const resolved = [];
+  const pending = [];
+  const postSignatures = [];
+  const errors = [];
+  const wallet = {
+    publicKey: keeper.publicKey,
+    signTransaction: async (tx) => {
+      tx.partialSign(keeper);
+      return tx;
+    },
+    signAllTransactions: async (txs) => {
+      for (const t of txs) t.partialSign(keeper);
+      return txs;
+    },
+  };
+  let txs;
+  try {
+    const receiver = new PythSolanaReceiver({ connection, wallet });
+    const builder = receiver.newTransactionBuilder({ closeUpdateAccounts: true });
+    await builder.addPostPriceUpdates([vaa]);
+    await builder.addPriceConsumerInstructions(async (getPriceUpdateAccount) => {
+      const priceUpdateAccount = getPriceUpdateAccount(feedIdHex);
+      return markets.map((m) => ({
+        instruction: resolveIx(keeper.publicKey, m.market, priceUpdateAccount),
+        signers: [],
+      }));
+    });
+    txs = await builder.buildVersionedTransactions({});
+  } catch (e) {
+    const msg = String(e && e.message ? e.message : e);
+    errors.push(`Pull build failed for ${feedIdHex}: ${msg}`);
+    log({ action: 'pull build failed', feedIdHex, error: msg });
+    return { resolved, pending, postSignatures, errors };
+  }
+  const byMarket = new Map(markets.map((m) => [m.market.toBase58(), m]));
+  for (let i = 0; i < txs.length; i++) {
+    const { tx, signers } = txs[i];
+    const resolvesInTx = resolveMarketsInTx(tx);
+    try {
+      tx.sign([...signers, keeper]);
+      const sig = await connection.sendTransaction(tx);
+      if (resolvesInTx.length === 0) postSignatures.push(sig);
+      const result = await confirmSignatureLocal(connection, sig, 8000);
+      if (result === 'failed') {
+        errors.push(`Pull transaction failed on chain: ${sig}`);
+        log({ action: 'pull transaction failed on chain', feedIdHex, signature: sig, resolvesInTx });
+        break;
+      }
+      if (result !== 'confirmed') {
+        for (const addr of resolvesInTx) {
+          const m = byMarket.get(addr);
+          if (m) pending.push({ market: addr, label: m.label, id: m.id, signature: sig });
+        }
+        log({ action: 'pull transaction sent but not confirmed in time', feedIdHex, signature: sig, resolvesInTx });
+        break;
+      }
+      for (const addr of resolvesInTx) {
+        const m = byMarket.get(addr);
+        if (m) resolved.push({ market: addr, label: m.label, id: m.id, signature: sig });
+      }
+      log({ action: 'pull transaction confirmed', feedIdHex, signature: sig, resolvesInTx });
+    } catch (e) {
+      const msg = String(e && e.message ? e.message : e);
+      errors.push(`Pull send failed for ${feedIdHex}: ${msg}`);
+      log({ action: 'pull send failed', feedIdHex, error: msg });
+      break;
+    }
+  }
+  return { resolved, pending, postSignatures, errors };
 }
 
 // Settle-only mode, 5 Dec 2026. Only markets that closed in
@@ -507,108 +679,76 @@ async function settleOnlyPass(connection, keeper, dryRun) {
     log({ mode: 'settle-only', action: 'no market closed in the last 45 seconds, nothing to settle' });
     return;
   }
-  // Settle phase, 6 Dec 2026, per-feed, same fix as the full
-  // pass after the 05:00 close: waiting for all feeds first,
-  // then sending, held the SOL and BTC resolves behind the
-  // slow ETH wait at the 06:00 close, so the settle job sent
-  // nothing and the 5 minute pass settled them 51 seconds
-  // after close. The program reads the price account as it
-  // stands when the Resolve lands, not the price the keeper
-  // waited for, so a Resolve must go out promptly after its
-  // own feed is ready. Each feed now runs its own task:
-  // wait, then immediately check its own markets and send
-  // its own resolves, all feed tasks in parallel. A slow
-  // feed can no longer delay another feed's Resolve. Sends
-  // go out in parallel and one batched sweep confirms them.
-  // This replaces the earlier parallel-wait version, which
-  // still held every Resolve until the slowest feed had been
-  // waited for.
-  const waitKeys = [...new Map(fresh.map((f) => [`${f.series.feedAccount.toBase58()}:${f.prevClose}`, { feedAccount: f.series.feedAccount, feedIdHex: f.series.feedIdHex, closeTs: f.prevClose }])).values()];
-  const sent = [];
+  // Settle phase, pull route, 6 Dec 2026. Each feed runs
+  // its own task: fetch the first update at or after close
+  // from Hermes, post it, and resolve that feed's markets,
+  // all feed tasks in parallel. A slow feed can no longer
+  // delay another feed's Resolve, and there is no push
+  // fallback: if the Hermes fetch fails, or the update does
+  // not cross close, the market is left open for the next
+  // pass. The post and Resolve transactions are sent in
+  // order and confirmed one by one inside
+  // postAndResolvePull, because a Resolve reads the
+  // ephemeral price account the post creates.
+  const waitKeys = [...new Map(fresh.map((f) => [`${f.series.feedIdHex}:${f.prevClose}`, { feedIdHex: f.series.feedIdHex, closeTs: f.prevClose }])).values()];
+  const resolvedMarkets = [];
   await Promise.all(waitKeys.map(async (w) => {
-    const key = `${w.feedAccount.toBase58()}:${w.closeTs}`;
-    const group = fresh.filter((f) => `${f.series.feedAccount.toBase58()}:${f.prevClose}` === key);
-    const result = await waitForFreshPythPrice(connection, w.closeTs, w.feedAccount, w.feedIdHex, SETTLE_WAIT_POLLS, SETTLE_WAIT_MS);
-    log({ mode: 'settle-only', action: 'pyth wait done', feed: w.feedAccount.toBase58(), closeTs: w.closeTs, result });
-    if (result === 'missed') {
-      for (const f of group) log({ mode: 'settle-only', series: f.series.label, asset: f.series.asset, id: f.prevId, action: 'resolve skipped, the first price after close has already passed, market cannot settle now' });
+    const key = `${w.feedIdHex}:${w.closeTs}`;
+    const group = fresh.filter((f) => `${f.series.feedIdHex}:${f.prevClose}` === key);
+    const upd = await fetchClosePriceUpdate(w.feedIdHex, w.closeTs, SETTLE_WAIT_POLLS, SETTLE_WAIT_MS);
+    if (upd.status === 'key-error') {
+      for (const f of group) log({ mode: 'settle-only', series: f.series.label, asset: f.series.asset, id: f.prevId, action: 'resolve skipped, Pyth key error', detail: upd.detail });
       return;
     }
-    if (result !== 'ready') {
-      for (const f of group) log({ mode: 'settle-only', series: f.series.label, asset: f.series.asset, id: f.prevId, action: 'resolve skipped, closing price not ready yet' });
+    if (upd.status === 'not-first') {
+      for (const f of group) log({ mode: 'settle-only', series: f.series.label, asset: f.series.asset, id: f.prevId, action: 'resolve skipped, Hermes update does not cross close', closeTs: w.closeTs, publishTime: upd.publishTime, prevPublishTime: upd.prevPublishTime });
       return;
     }
-    await Promise.all(group.map(async (f) => {
+    if (upd.status !== 'ok') {
+      for (const f of group) log({ mode: 'settle-only', series: f.series.label, asset: f.series.asset, id: f.prevId, action: 'resolve skipped, closing update not ready yet', detail: upd.detail });
+      return;
+    }
+    log({ mode: 'settle-only', action: 'close update fetched', feedIdHex: w.feedIdHex, closeTs: w.closeTs, publishTime: upd.publishTime, prevPublishTime: upd.prevPublishTime });
+    const openMarkets = [];
+    for (const f of group) {
       const prevInfo = await connection.getAccountInfo(f.prevMarket);
       if (!prevInfo) {
         log({ mode: 'settle-only', series: f.series.label, asset: f.series.asset, id: f.prevId, action: 'previous market does not exist, nothing to settle' });
-        return;
+        continue;
       }
       const prev = decodeMarket(prevInfo.data);
       if (prev.status !== 0) {
         log({ mode: 'settle-only', series: f.series.label, asset: f.series.asset, id: f.prevId, action: 'previous market already settled', status: prev.status });
-        return;
+        continue;
       }
-      if (dryRun) {
-        log({ mode: 'settle-only', series: f.series.label, asset: f.series.asset, id: f.prevId, action: 'would resolve', dryRun: true });
-        return;
-      }
-      try {
-        const tx = new Transaction().add(resolveIx(keeper.publicKey, f.prevMarket, f.series.feedAccount));
-        const sig = await connection.sendTransaction(tx, [keeper]);
-        sent.push({ ...f, signature: sig });
-        log({ mode: 'settle-only', series: f.series.label, asset: f.series.asset, id: f.prevId, action: 'resolve sent', signature: sig });
-      } catch (e) {
-        log({ mode: 'settle-only', series: f.series.label, asset: f.series.asset, id: f.prevId, action: 'resolve failed', error: String(e && e.message ? e.message : e) });
-      }
-    }));
+      openMarkets.push({ market: f.prevMarket, label: f.series.label, id: f.prevId, series: f.series });
+    }
+    if (openMarkets.length === 0) return;
+    if (dryRun) {
+      for (const m of openMarkets) log({ mode: 'settle-only', series: m.label, asset: m.series.asset, id: m.id, action: 'would resolve', dryRun: true, closeTs: w.closeTs, publishTime: upd.publishTime, prevPublishTime: upd.prevPublishTime });
+      return;
+    }
+    const pull = await postAndResolvePull(connection, keeper, w.feedIdHex, upd.vaa, openMarkets);
+    for (const e of pull.errors) log({ mode: 'settle-only', action: 'pull error', feedIdHex: w.feedIdHex, error: e });
+    if (pull.postSignatures.length > 0) {
+      log({ mode: 'settle-only', action: 'close update posted', feedIdHex: w.feedIdHex, closeTs: w.closeTs, signatures: pull.postSignatures });
+    }
+    for (const r of pull.resolved) {
+      const m = openMarkets.find((x) => x.market.toBase58() === r.market);
+      log({ mode: 'settle-only', series: r.label, asset: m ? m.series.asset : '', id: r.id, action: 'resolved', signature: r.signature, closeTs: w.closeTs, publishTime: upd.publishTime, prevPublishTime: upd.prevPublishTime });
+      resolvedMarkets.push({ ...m, signature: r.signature });
+    }
+    for (const p of pull.pending) {
+      log({ mode: 'settle-only', series: p.label, id: p.id, action: 'resolve sent but not confirmed in time', signature: p.signature });
+    }
   }));
   if (dryRun) return;
-  // Confirm the sent Resolves in one batched sweep. A sent
-  // but unconfirmed Resolve is pending, not a failure: the
-  // next pass sees the market on chain.
-  let remaining = sent.map((s) => s.signature);
-  const failedSigs = new Set();
-  const confirmDeadline = Date.now() + 8000;
-  while (remaining.length > 0 && Date.now() < confirmDeadline) {
-    const statuses = await connection.getSignatureStatuses(remaining, { searchTransactionHistory: true });
-    const next = [];
-    for (let i = 0; i < remaining.length; i++) {
-      const st = statuses?.value?.[i];
-      if (st?.confirmationStatus === 'confirmed' || st?.confirmationStatus === 'finalized') {
-        if (st.err) {
-          failedSigs.add(remaining[i]);
-          const s = sent.find((x) => x.signature === remaining[i]);
-          if (s) log({ mode: 'settle-only', series: s.series.label, asset: s.series.asset, id: s.prevId, action: 'resolve failed on chain', signature: s.signature });
-        }
-      } else if (st?.err) {
-        failedSigs.add(remaining[i]);
-        const s = sent.find((x) => x.signature === remaining[i]);
-        if (s) log({ mode: 'settle-only', series: s.series.label, asset: s.series.asset, id: s.prevId, action: 'resolve failed on chain', signature: s.signature });
-      } else {
-        next.push(remaining[i]);
-      }
-    }
-    remaining = next;
-    if (remaining.length > 0) await new Promise((r) => setTimeout(r, 1000));
-  }
-  const confirmedSet = new Set(sent.map((s) => s.signature).filter((sig) => !remaining.includes(sig) && !failedSigs.has(sig)));
-  const resolvedMarkets = [];
-  for (const s of sent) {
-    if (failedSigs.has(s.signature)) continue;
-    if (confirmedSet.has(s.signature)) {
-      log({ mode: 'settle-only', series: s.series.label, asset: s.series.asset, id: s.prevId, action: 'resolved', signature: s.signature });
-      resolvedMarkets.push(s);
-    } else {
-      log({ mode: 'settle-only', series: s.series.label, asset: s.series.asset, id: s.prevId, action: 'resolve sent but not confirmed in time', signature: s.signature });
-    }
-  }
   // Supabase refreshes for the resolved markets, in parallel,
   // best effort. A failed refresh never fails the pass.
   if (resolvedMarkets.length > 0) {
     await Promise.allSettled(resolvedMarkets.map(async (s) => {
-      await refreshSupabaseBets(keeper, s.prevMarket);
-      await refreshSupabaseMultis(keeper, s.prevMarket);
+      await refreshSupabaseBets(keeper, s.market);
+      await refreshSupabaseMultis(keeper, s.market);
     }));
   }
 }
@@ -710,82 +850,51 @@ async function main() {
     settleCandidates.push({ series, prevId, prevMarket, prevClose: Number(prev.closeTs) });
   }
 
-  // Settle phase, 6 Dec 2026, revised after the 05:00 close:
-  // waiting for all feeds first, then resolving one at a time,
-  // stranded BTC. The BTC wait finished seconds after close,
-  // but its Resolve was sent minutes later, after the ETH wait
-  // and the SOL and ETH resolves, by which time the BTC feed
-  // account held a price published past close+90, so the program
-  // rejected all three BTC markets with SettlementWindowPassed.
-  // The program reads the price account as it stands when the
-  // Resolve lands, not the price the keeper waited for, so a
-  // Resolve must go out promptly after its own feed is ready.
-  // Each feed now runs its own task: wait, then immediately send
-  // its resolves, all feed tasks in parallel. A slow feed can no
-  // longer delay another feed's Resolve. Sends go out in
-  // parallel and one batched sweep confirms them, same as the
-  // settle-only pass. This replaces the earlier parallel-wait
-  // version, which still held every Resolve until the slowest
-  // feed had been waited for.
-  const waitKeys = [...new Map(settleCandidates.map((c) => [`${c.series.feedAccount.toBase58()}:${c.prevClose}`, { feedAccount: c.series.feedAccount, feedIdHex: c.series.feedIdHex, closeTs: c.prevClose }])).values()];
-  const sent = [];
-  await Promise.all(waitKeys.map(async (w) => {
-    const key = `${w.feedAccount.toBase58()}:${w.closeTs}`;
-    const group = settleCandidates.filter((c) => `${c.series.feedAccount.toBase58()}:${c.prevClose}` === key);
-    const result = await waitForFreshPythPrice(connection, w.closeTs, w.feedAccount, w.feedIdHex);
-    log({ action: 'pyth wait done', feed: w.feedAccount.toBase58(), closeTs: w.closeTs, result });
-    if (result === 'missed') {
-      for (const c of group) log({ series: c.series.label, id: c.prevId, action: 'resolve skipped, the first price after close has already passed, market cannot settle now' });
-      return;
-    }
-    if (result !== 'ready') {
-      for (const c of group) log({ series: c.series.label, id: c.prevId, action: 'resolve skipped, closing price not ready yet' });
-      return;
-    }
-    await Promise.all(group.map(async (c) => {
-      try {
-        const tx = new Transaction().add(resolveIx(keeper.publicKey, c.prevMarket, c.series.feedAccount));
-        const sig = await connection.sendTransaction(tx, [keeper]);
-        sent.push({ ...c, signature: sig });
-        log({ series: c.series.label, id: c.prevId, action: 'resolve sent', signature: sig });
-      } catch (e) {
-        log({ series: c.series.label, id: c.prevId, action: 'resolve failed', error: String(e && e.message ? e.message : e) });
-      }
-    }));
-  }));
-  let remainingSigs = sent.map((s) => s.signature);
-  const failedSigs = new Set();
-  const confirmDeadline = Date.now() + 15000;
-  while (remainingSigs.length > 0 && Date.now() < confirmDeadline) {
-    const statuses = await connection.getSignatureStatuses(remainingSigs, { searchTransactionHistory: true });
-    const next = [];
-    for (let i = 0; i < remainingSigs.length; i++) {
-      const st = statuses?.value?.[i];
-      if (st?.confirmationStatus === 'confirmed' || st?.confirmationStatus === 'finalized') {
-        if (st.err) failedSigs.add(remainingSigs[i]);
-      } else if (st?.err) {
-        failedSigs.add(remainingSigs[i]);
-      } else {
-        next.push(remainingSigs[i]);
-      }
-    }
-    remainingSigs = next;
-    if (remainingSigs.length > 0) await new Promise((r) => setTimeout(r, 1000));
-  }
-  const confirmedSet = new Set(sent.map((s) => s.signature).filter((sig) => !remainingSigs.includes(sig) && !failedSigs.has(sig)));
+  // Settle phase, pull route, 6 Dec 2026. Each feed runs
+  // its own task: fetch the first update at or after close
+  // from Hermes, post it, and resolve that feed's markets,
+  // all feed tasks in parallel. A slow feed can no longer
+  // delay another feed's Resolve, and there is no push
+  // fallback: if the Hermes fetch fails, or the update does
+  // not cross close, the market is left open for the next
+  // pass. The post and Resolve transactions are sent in
+  // order and confirmed one by one inside
+  // postAndResolvePull, because a Resolve reads the
+  // ephemeral price account the post creates.
+  const waitKeys = [...new Map(settleCandidates.map((c) => [`${c.series.feedIdHex}:${c.prevClose}`, { feedIdHex: c.series.feedIdHex, closeTs: c.prevClose }])).values()];
   const resolvedMarkets = [];
-  for (const s of sent) {
-    if (failedSigs.has(s.signature)) {
-      log({ series: s.series.label, id: s.prevId, action: 'resolve failed on chain', signature: s.signature });
-      continue;
+  await Promise.all(waitKeys.map(async (w) => {
+    const key = `${w.feedIdHex}:${w.closeTs}`;
+    const group = settleCandidates.filter((c) => `${c.series.feedIdHex}:${c.prevClose}` === key);
+    const upd = await fetchClosePriceUpdate(w.feedIdHex, w.closeTs, 3, 2000);
+    if (upd.status === 'key-error') {
+      for (const c of group) log({ series: c.series.label, id: c.prevId, action: 'resolve skipped, Pyth key error', detail: upd.detail });
+      return;
     }
-    if (confirmedSet.has(s.signature)) {
-      log({ series: s.series.label, id: s.prevId, action: 'resolved', signature: s.signature });
-      resolvedMarkets.push(s);
-    } else {
-      log({ series: s.series.label, id: s.prevId, action: 'resolve sent but not confirmed in time', signature: s.signature });
+    if (upd.status === 'not-first') {
+      for (const c of group) log({ series: c.series.label, id: c.prevId, action: 'resolve skipped, Hermes update does not cross close', closeTs: w.closeTs, publishTime: upd.publishTime, prevPublishTime: upd.prevPublishTime });
+      return;
     }
-  }
+    if (upd.status !== 'ok') {
+      for (const c of group) log({ series: c.series.label, id: c.prevId, action: 'resolve skipped, closing update not ready yet', detail: upd.detail });
+      return;
+    }
+    log({ action: 'close update fetched', feedIdHex: w.feedIdHex, closeTs: w.closeTs, publishTime: upd.publishTime, prevPublishTime: upd.prevPublishTime });
+    const openMarkets = group.map((c) => ({ market: c.prevMarket, label: c.series.label, id: c.prevId, series: c.series }));
+    const pull = await postAndResolvePull(connection, keeper, w.feedIdHex, upd.vaa, openMarkets);
+    for (const e of pull.errors) log({ action: 'pull error', feedIdHex: w.feedIdHex, error: e });
+    if (pull.postSignatures.length > 0) {
+      log({ action: 'close update posted', feedIdHex: w.feedIdHex, closeTs: w.closeTs, signatures: pull.postSignatures });
+    }
+    for (const r of pull.resolved) {
+      const c = openMarkets.find((x) => x.market.toBase58() === r.market);
+      log({ series: r.label, asset: c ? c.series.asset : '', id: r.id, action: 'resolved', signature: r.signature, closeTs: w.closeTs, publishTime: upd.publishTime, prevPublishTime: upd.prevPublishTime });
+      resolvedMarkets.push({ ...c, prevMarket: c ? c.market : null, signature: r.signature });
+    }
+    for (const p of pull.pending) {
+      log({ series: p.label, id: p.id, action: 'resolve sent but not confirmed in time', signature: p.signature });
+    }
+  }));
   if (resolvedMarkets.length > 0) {
     await Promise.allSettled(resolvedMarkets.map(async (s) => {
       await refreshSupabaseBets(keeper, s.prevMarket);

@@ -13,9 +13,10 @@
 //   5 Dec 2026, last publish 17:20:32 WAT, about 4h45m stale, so
 //   ETH markets could not settle on it. Shard 1 holds the same
 //   ETH feed id, Fully verified, publishing live, but slowly and
-//   irregularly, gaps over 300 seconds seen live. ETH gets the
-//   wider 360 second pin since 6 Dec 2026, see
-//   settlePinSecsForFeed below.
+//   irregularly, gaps over 300 seconds seen live. The push
+//   accounts are only the live price for betting and cash out
+//   now, settlement uses the pull route since 6 Dec 2026, so
+//   the slow ETH push feed no longer strands settlements.
 // - BTC/USD feed id: e62df6c8b4a85fe1a67db44dc12de5db330f7ac66b72dc658afedf0f4a415b43
 // - BTC/USD sponsored push-feed account (devnet), shard 0, derived
 //   with Pyth's own SDK rule and verified live on devnet 5 Dec 2026,
@@ -368,89 +369,14 @@ export async function confirmTransactionHttps(
   throw new Error('confirmation timed out');
 }
 
-// Wait for the first Pyth price published at or after closeTs,
-// polling every 5 seconds for up to 10 minutes. Settlement
-// pinning, time-bound rule, 5 Dec 2026, ETH widened 6 Dec 2026:
-// the program accepts a price published within the pin after
-// close, 90 seconds for SOL and BTC, 360 for ETH, and the first
-// Resolve sent wins, so this waits for the first price it sees
-// at or after close and sends it promptly, it does not wait for
-// a prev_publish_time check. That check is gone: prev is a
-// Pythnet field about 1 second before publish_time, not the
-// previous update of the feed account, so it stranded about 97
-// percent of markets. Returns 'ready' when the feed account
-// currently holds a price published in [close, close + pin],
-// 'missed' when the feed has already moved past that window
-// (the first price after close has already passed, so no later
-// price can settle the market), 'timeout' when no price at or
-// after close appeared in 10 minutes. The push feed updates
-// about every 40 to 65 seconds, so the price right after close
-// is usually still from before close and Resolve fails with
-// OraclePriceTooOld.
-// onWait is called each poll so the UI can show a plain waiting message.
-export type FreshPythPriceStatus = 'ready' | 'missed' | 'timeout';
-
-// Settlement pin window, seconds after close, same as
-// SETTLE_PIN_SECS and SETTLE_PIN_SECS_ETH in
-// program/src/state.rs. ETH gets 360 because its feed
-// publishes about every 311 seconds, SOL and BTC get 90.
-const SETTLE_PIN_SECS = 90;
-const SETTLE_PIN_SECS_ETH = 360;
-function settlePinSecsForFeed(feedIdHex: string): number {
-  return feedIdHex === ETH_USD_FEED_ID_HEX ? SETTLE_PIN_SECS_ETH : SETTLE_PIN_SECS;
-}
-
-export async function waitForFreshPythPrice(
-  conn: Connection,
-  closeTs: number,
-  onWait?: (attempt: number) => void,
-  feedAccount: PublicKey = SOL_USD_PUSH_FEED_ACCOUNT,
-  feedIdHex: string = SOL_USD_FEED_ID_HEX,
-): Promise<FreshPythPriceStatus> {
-  const pinSecs = settlePinSecsForFeed(feedIdHex);
-  for (let i = 0; i < 120; i++) {
-    try {
-      const info = await fetchAccountInfoWithRetry(conn, feedAccount, 1);
-      if (info?.data) {
-        const parsed = parsePythPriceTimes(info.data, feedIdHex);
-        if (parsed !== null && parsed.publishTime >= closeTs) {
-          if (parsed.publishTime <= closeTs + pinSecs) return 'ready';
-          return 'missed';
-        }
-      }
-    } catch {
-      // Keep polling, a failed read is not a fresh price.
-    }
-    if (onWait) onWait(i);
-    await new Promise((r) => setTimeout(r, 5000));
-  }
-  return 'timeout';
-}
-
-// Publish time and previous publish time of a Pyth
-// PriceUpdateV2 account, in seconds, or null if the account is
-// not a Fully verified update for the given feed.
-// publishTime is at offset 52, prevPublishTime at offset 60,
-// same layout as program/src/oracle.rs.
-export function parsePythPriceTimes(data: Uint8Array, feedIdHex: string = SOL_USD_FEED_ID_HEX): { publishTime: number; prevPublishTime: number } | null {
-  if (data.length < 134) return null;
-  const buf = Buffer.from(data);
-  if (buf.subarray(0, 8).toString('hex') !== '22f123639d7ef4cd') return null;
-  if (buf[40] !== 1) return null;
-  const off = 41;
-  if (buf.subarray(off, off + 32).toString('hex') !== feedIdHex) return null;
-  return {
-    publishTime: Number(buf.readBigInt64LE(off + 52)),
-    prevPublishTime: Number(buf.readBigInt64LE(off + 60)),
-  };
-}
-
-// Publish time of a Pyth PriceUpdateV2 account, in seconds, or null
-// if the account is not a Fully verified update for the given feed.
-export function parsePythPublishTime(data: Uint8Array, feedIdHex: string = SOL_USD_FEED_ID_HEX): number | null {
-  const parsed = parsePythPriceTimes(data, feedIdHex);
-  return parsed === null ? null : parsed.publishTime;
-}
+// Manual settling is gone, 6 Dec 2026. Settlement uses the
+// pull route now: the keeper fetches the first Pyth update at
+// or after close from Hermes and posts it, and the program
+// only accepts that update. A browser cannot fetch Hermes,
+// the key must stay server side, and a push feed price no
+// longer settles a market, so there is no wait-for-a-fresh
+// push price helper any more. The keeper settles every
+// market within about a minute of close.
 
 export function marketPda(creator: PublicKey, id: bigint): [PublicKey, number] {
   const idBytes = new Uint8Array(8);

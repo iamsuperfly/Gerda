@@ -27,6 +27,13 @@ pub enum PredictionMarketError {
     /// Resolve or cancel called too early.
     TooEarlyToResolve = 6,
     /// Resolve called after the 10-minute settlement window (close + 600s).
+    /// Retained for compatibility with older clients, the
+    /// program no longer returns it. Settlement pinning used
+    /// to reject a price published more than the pin after
+    /// close; the pin is gone since the pull route, 6 Dec 2026,
+    /// and validate_settlement_price now rejects a price that
+    /// is not the first update after close with
+    /// SettlementPriceNotFirst instead.
     SettlementWindowPassed = 7,
     /// Oracle price is stale relative to the clock, or from before the market close.
     OraclePriceTooOld = 8,
@@ -99,17 +106,17 @@ pub enum PredictionMarketError {
     /// refused. The four markets of one asset are one
     /// directional bet, so the cap is per asset, not per market.
     AggregateExposureCapExceeded = 34,
-    /// Retained for compatibility with older clients, the
-    /// program no longer returns it. Settlement pinning used
-    /// to reject a price whose prev_publish_time was at or
-    /// after close; that rule was removed 5 Dec 2026, because
-    /// prev_publish_time is a Pythnet field about 1 second
-    /// before publish_time, not the previous update of the
-    /// Solana feed account, so the check stranded about 97
-    /// percent of markets. The pin is now the time bound in
-    /// validate_settlement_price, 90 seconds for SOL and BTC,
-    /// 360 seconds for ETH since 6 Dec 2026, and a price past
-    /// it fails with SettlementWindowPassed.
+    /// Settlement pinning, first-crossing rule, 6 Dec 2026:
+    /// a Resolve price whose prev_publish_time is at or after
+    /// close is not the first update after close, so it cannot
+    /// settle the market. Only the update with
+    /// prev_publish_time below close and publish_time at or
+    /// after close settles, see validate_settlement_price.
+    /// This error was retained, unused, from 5 Dec to 6 Dec
+    /// 2026, when the time-bound pin replaced the crossing
+    /// rule; the pull route brought the crossing rule back,
+    /// because the keeper now posts the exact first update
+    /// after close instead of reading a stale push account.
     SettlementPriceNotFirst = 33,
 }
 

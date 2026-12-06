@@ -30,11 +30,9 @@ import {
   placeBetIx,
   placeMultiBetIx,
   positionPda,
-  resolveIx,
   siblingMarketPdas,
   siblingMarketPdasForLegs,
   usdcToBaseUnits,
-  waitForFreshPythPrice,
 } from './lib/solana';
 import {
   KEEPER_CREATOR,
@@ -259,8 +257,6 @@ function betInputFor(found: FoundBet): BetInput {
 }
 
 const STATUS_LABEL = ['Open', 'Resolved', 'Cancelled'];
-const RESOLVE_WINDOW = 600;
-
 function formatTimeLeft(secs: number): string {
   if (secs <= 0) return 'Closed';
   const h = Math.floor(secs / 3600);
@@ -2033,53 +2029,14 @@ export default function App() {
     }
   }
 
-  // Settle a market: the current one by default, or a past one from
-  // My bets when the caller passes it. The keeper usually settles a
-  // market within a minute of close, so this is the backup when it
-  // has not run yet.
-  async function resolveMarket(target?: ReturnType<typeof decodeMarket>) {
-    const targetMarket = target ?? market;
-    if (!publicKey || !targetMarket) {
-      setNotice('Connect a wallet first.');
-      return;
-    }
-    setBusy('Settle');
-    setNotice('Waiting for the closing price, this can take up to a minute.');
-    try {
-      const feedAccount = pushFeedAccountForAsset(assetForFeedIdHex(targetMarket.feedIdHex));
-      const fresh = await waitForFreshPythPrice(
-        connection,
-        Number(targetMarket.closeTs),
-        (attempt) => {
-          if (attempt % 6 === 0) {
-            setNotice('Waiting for the closing price, this can take up to a minute.');
-          }
-        },
-        feedAccount,
-        targetMarket.feedIdHex,
-      );
-      if (fresh === 'missed') {
-        setNotice('The first price after close has already passed, so this market cannot be settled now. It can be cancelled after 7 days.');
-        return;
-      }
-      if (fresh !== 'ready') {
-        setNotice('Closing price is not ready yet, try again in a moment.');
-        return;
-      }
-      setNotice('Closing price is ready, settling the market.');
-      const tx = new Transaction().add(resolveIx(publicKey, targetMarket.address, feedAccount));
-      const sig = await sendTransaction(tx, connection);
-      await confirmTransactionHttps(connection, sig);
-      setNotice('Settle confirmed.');
-      await refreshSavedBet(targetMarket);
-      await loadMarket();
-      await loadMyBets();
-    } catch {
-      setNotice('Settle failed, try again.');
-    } finally {
-      setBusy('');
-    }
-  }
+  // Manual settling is gone, 6 Dec 2026. Settlement uses the
+  // pull route now: the keeper fetches the first Pyth update at
+  // or after close from Hermes and posts it, and the program
+  // only accepts that update. A browser cannot fetch Hermes,
+  // the key must stay server side, and a push feed price no
+  // longer settles a market, so the Settle buttons are gone.
+  // The keeper settles every market within about a minute of
+  // close, and this page only claims winnings after that.
 
   const threshold = market ? Number(market.thresholdMicroUsd) / 1000000 : previewThreshold;
   const pctVsThreshold = livePrice && threshold !== null
@@ -2253,11 +2210,6 @@ export default function App() {
   const aggCapText = aggCapBlocked
     ? `House limit reached on ${betSide === SIDE_YES ? 'Yes' : 'No'} for ${marketAsset}: ${aggCapSideUsdc.toFixed(2)} USDC already owed across the ${marketAsset} markets, cap ${AGGREGATE_MAX_LIABILITY_USDC} USDC. Try the other side, or a smaller stake.`
     : null;
-  const canResolve =
-    market !== null &&
-    market.status === 0 &&
-    nowSecs >= Number(market.closeTs) &&
-    nowSecs <= Number(market.closeTs) + RESOLVE_WINDOW;
   // Claim only pays a winner, or a refund when no one bet on the
   // winning side. A lost bet claims nothing, so its Claim button
   // stays disabled and never sends a claim transaction.
@@ -2507,8 +2459,6 @@ export default function App() {
             const prevPayout = row.payout_usdc !== null
               ? (row.locked_odds_milli !== null ? Math.min(row.payout_usdc, HOUSE_MAX_PAYOUT_USDC) : row.payout_usdc)
               : prevWon && prevOdds !== null ? cappedPayoutFor(prevStake, prevOdds) : null;
-            const prevCanSettle = prev.status === 0 && nowSecs >= Number(prev.closeTs) &&
-              nowSecs <= Number(prev.closeTs) + RESOLVE_WINDOW;
             // Claim only pays a winner. A lost bet claims nothing,
             // so its Claim button stays disabled and never sends a
             // claim transaction.
@@ -2526,9 +2476,6 @@ export default function App() {
                 {!prevCashedOut && prev.status === 0 && (
                   <p>Result: waiting to settle.</p>
                 )}
-                {prevCanSettle && (
-                  <button className="btn" disabled={!publicKey || !!busy} onClick={() => resolveMarket(prev)}>Settle</button>
-                )}{' '}
                 {prevCanClaim && (
                   <button className="btn green" disabled={!publicKey || !!busy} onClick={() => { if (!prevCanClaim) return; run('Claim', async () => { return new Transaction().add(await claimIx(publicKey!, prev.address)); }, prev); }}>Claim winnings</button>
                 )}{' '}
@@ -2644,17 +2591,10 @@ export default function App() {
               <div key={row.multi_address} style={{ borderTop: '1px solid #333', paddingTop: 12, marginTop: 12 }}>
                 <h3 style={{ marginBottom: 4 }}>Multi bet, {row.legs.length} picks</h3>
                 <p>Stake {row.stake_usdc.toFixed(2)} USDC{row.combined_odds_milli !== null && row.combined_odds_milli !== undefined ? ` · Total odds ${formatOdds(row.combined_odds_milli / 1000)}` : ''}{row.capped_payout_usdc !== null && row.capped_payout_usdc !== undefined ? ` · You could win ${row.capped_payout_usdc.toFixed(2)} USDC` : ''}</p>
-                {legs.map(({ leg, market: legMarket }, i) => {
-                  const legCanSettle =
-                    legMarket !== null && legMarket.status === 0 &&
-                    nowSecs >= Number(legMarket.closeTs) &&
-                    nowSecs <= Number(legMarket.closeTs) + RESOLVE_WINDOW;
+                {legs.map(({ leg }, i) => {
                   return (
                     <div key={leg.market_address}>
                       <p>Will {leg.asset ?? 'SOL'} close above {formatThresholdUsd(leg.asset ?? 'SOL', leg.threshold_usd)} in {leg.series}? {leg.side === SIDE_YES ? 'Yes' : 'No'} {leg.locked_odds_milli !== null && leg.locked_odds_milli !== undefined ? formatOdds(leg.locked_odds_milli / 1000) : ''} · {results[i] === 'won' ? 'Won' : results[i] === 'lost' ? 'Lost' : results[i] === 'void' ? 'Void, market cancelled' : 'Waiting for result'}</p>
-                      {legCanSettle && legMarket && (
-                        <button className="btn" disabled={!publicKey || !!busy} onClick={() => resolveMarket(legMarket)}>Settle</button>
-                      )}
                     </div>
                   );
                 })}
@@ -2947,7 +2887,7 @@ export default function App() {
             <p>Yes pays {house ? formatOdds(house.yesOdds) : '...'} ({house ? formatImpliedPct(house.yesProb) : '...'} implied) · No pays {house ? formatOdds(house.noOdds) : '...'} ({house ? formatImpliedPct(house.noProb) : '...'} implied). <button className="info-btn" type="button" aria-label="How odds and settlement work" aria-expanded={infoOpen('odds')} onClick={() => toggleInfo('odds')}>i</button></p>
             {infoOpen('odds') && (
               <div className="info-panel">
-                <p>Settlement: the first Pyth price in the pin after close settles it, 90 seconds for SOL and BTC, 360 seconds for ETH. No price in the window, the market stays open until the grace deadline, then anyone can cancel after 7 days and bettors claim a full refund.</p>
+                <p>Settlement: the first Pyth price at or after close settles it. If that price cannot be fetched, the market stays open until the grace deadline, then anyone can cancel after 7 days and bettors claim a full refund.</p>
                 <p>Payout: a win pays at most 100 USDC per bet or slip.</p>
                 <p>Your odds are locked when you bet.</p>
               </div>
@@ -2966,7 +2906,7 @@ export default function App() {
             <p>Yes pays {house ? formatOdds(house.yesOdds) : '...'} ({house ? formatImpliedPct(house.yesProb) : '...'} implied) · No pays {house ? formatOdds(house.noOdds) : '...'} ({house ? formatImpliedPct(house.noProb) : '...'} implied). <button className="info-btn" type="button" aria-label="How odds and settlement work" aria-expanded={infoOpen('odds')} onClick={() => toggleInfo('odds')}>i</button></p>
             {infoOpen('odds') && (
               <div className="info-panel">
-                <p>Settlement: the first Pyth price in the pin after close settles it, 90 seconds for SOL and BTC, 360 seconds for ETH. No price in the window, the market stays open until the grace deadline, then anyone can cancel after 7 days and bettors claim a full refund.</p>
+                <p>Settlement: the first Pyth price at or after close settles it. If that price cannot be fetched, the market stays open until the grace deadline, then anyone can cancel after 7 days and bettors claim a full refund.</p>
                 <p>Payout: a win pays at most 100 USDC per bet or slip.</p>
                 <p>Your odds are locked when you bet.</p>
               </div>
@@ -3185,20 +3125,17 @@ export default function App() {
         </section>
       )}
 
-      {market !== null && (canResolve || canClaim) && (
+      {market !== null && canClaim && (
         <section className="card">
-          <h2>Settle and claim</h2>
-          <p>Settlement uses the first Pyth price in the pin after close. <button className="info-btn" type="button" aria-label="How odds and settlement work" aria-expanded={infoOpen('settleClaim')} onClick={() => toggleInfo('settleClaim')}>i</button></p>
+          <h2>Claim winnings</h2>
+          <p>Settlement uses the first Pyth price at or after close. <button className="info-btn" type="button" aria-label="How odds and settlement work" aria-expanded={infoOpen('settleClaim')} onClick={() => toggleInfo('settleClaim')}>i</button></p>
           {infoOpen('settleClaim') && (
             <div className="info-panel">
               <p>When the market closes, Gerda settles it, then winners can claim their winnings.</p>
-              <p>Settlement: the first Pyth price in the pin after close settles it, 90 seconds for SOL and BTC, 360 seconds for ETH. No price in the window, the market stays open until the grace deadline, then anyone can cancel after 7 days and bettors claim a full refund.</p>
+              <p>Settlement: the first Pyth price at or after close settles it. If that price cannot be fetched, the market stays open until the grace deadline, then anyone can cancel after 7 days and bettors claim a full refund.</p>
               <p>Payout: a win pays at most 100 USDC per bet or slip.</p>
             </div>
           )}
-          {canResolve && (
-            <button className="btn" disabled={!publicKey || !!busy} onClick={() => resolveMarket()}>Settle</button>
-          )}{' '}
           {canClaim && (
             <button className="btn green" disabled={!publicKey || !!busy} onClick={() => { if (!canClaim) return; run('Claim', async () => { return new Transaction().add(await claimIx(publicKey!, market.address)); }, market); }}>Claim winnings</button>
           )}

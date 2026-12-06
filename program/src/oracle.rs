@@ -14,9 +14,10 @@
 //! +40     8     conf (u64)
 //! +48     4     exponent (i32)
 //! +52     8     publish_time (i64, unix seconds)
-//! +60     8     prev_publish_time (i64, unix seconds, parsed
-//!               but not used by settlement pinning, see
-//!               validate_settlement_price)
+//! +60     8     prev_publish_time (i64, unix seconds, the
+//!               previous Pythnet publish, about 1 second
+//!               before publish_time; settlement pinning reads
+//!               it, see validate_settlement_price)
 //! +68     8     ema_price (unused)
 //! +76     8     ema_conf (unused)
 //! +84     8     posted_slot
@@ -37,13 +38,16 @@ pub struct OraclePrice {
     pub price_micro_usd: i64,
     /// Unix seconds the price was published.
     pub publish_time: i64,
-    /// Unix seconds the previous price on this feed account was
+    /// Unix seconds the previous price on this feed was
     /// published. 0 on the first publish ever for the account.
-    /// Parsed for completeness, not used by settlement pinning:
-    /// it is the previous Pythnet publish, about 1 second
-    /// earlier, not the previous update of this Solana feed
-    /// account, so it cannot prove a price is the first one
-    /// after close. See validate_settlement_price.
+    /// It is the previous Pythnet publish, about 1 second
+    /// earlier, not the previous update of a Solana feed
+    /// account. Settlement pinning reads it: the keeper posts
+    /// the first update at or after close, fetched from Hermes,
+    /// so the previous Pythnet publish is always before close
+    /// for that update, and any later update has a previous
+    /// publish at or after close. See
+    /// validate_settlement_price.
     pub prev_publish_time: i64,
     /// Confidence interval in basis points of the price (100 = 1%).
     pub conf_bps: u64,
@@ -81,9 +85,8 @@ pub fn parse_price_update(data: &[u8], expected_feed_id: &[u8; 32]) -> Result<Or
     // layout (off + 60 here), 8 bytes, i64, unix seconds. It is
     // the publish time of the price this update replaced on the
     // Pythnet side, about 1 second before publish_time on the
-    // live feeds, not the previous update of this Solana feed
-    // account. It is parsed and kept on OraclePrice, but
-    // settlement pinning does not read it, see
+    // live feeds, not the previous update of a Solana feed
+    // account. Settlement pinning reads it, see
     // validate_settlement_price.
 
     if price <= 0 {
@@ -173,36 +176,46 @@ pub fn validate_price_update_with_max_age(
     Ok(price)
 }
 
-/// Settlement pinning, time-bound rule, 5 Dec 2026, widened
-/// for ETH 6 Dec 2026: Resolve accepts a price whose
-/// publish_time is in [close, close + pin], where pin is 90
-/// seconds for SOL and BTC and 360 seconds for ETH, see
-/// settle_pin_secs_for_feed in state.rs. The keeper sends the
-/// first price it observes promptly after close, and the first
-/// Resolve sent wins, a later Resolve fails AlreadyResolved in
-/// resolve(). That is what pins the settlement to the first
-/// price after close, not a check on the price account.
+/// Settlement pinning, first-crossing rule, 6 Dec 2026.
+/// Resolve accepts exactly one price per market: the first
+/// Pyth update published at or after close, that is, the
+/// update whose publish_time is at or after close and whose
+/// prev_publish_time is before close:
 ///
-/// The old rule, fix 3, 5 Dec 2026, was
-/// `prev_publish_time < close_ts <= publish_time`. It stranded
-/// about 97 percent of markets: prev_publish_time on these Pyth
-/// push feeds is a Pythnet field, the previous Pythnet publish
-/// about 1 second earlier, not the previous update of the
-/// Solana feed account, which publishes every 40 seconds (SOL)
-/// to 65 seconds (BTC). The old check therefore passed only
-/// when a price published in the exact same second as the
-/// close, about 1 in 40 closes for SOL and 1 in 65 for BTC.
-/// Live proof, 5 Dec 2026: SOL publish 1796501420 with prev
-/// 1796501419, BTC publish 1796501586 with prev 1796501585,
-/// ETH publish 1796487632 with prev 1796487631, every prev gap
-/// exactly 1 second. The prev check is removed, not kept as a
-/// best-effort check, because a field that is always 1 second
-/// before publish_time can never tell a first price from a
-/// later one, and a check that cannot reject would only
-/// confuse the next reader. The pin bound is the pin: a price
-/// published more than the pin after close is too late to be
-/// the first price the keeper would have sent, so it fails
-/// with SettlementWindowPassed.
+/// `prev_publish_time < close_ts <= publish_time`
+///
+/// The keeper fetches that update from Hermes, the first
+/// update at or after close, posts its signed VAA on chain,
+/// and passes the posted account to Resolve. The program
+/// enforces the rule here, so no keeper, and no one else,
+/// can pick a later, more favourable price: any later update
+/// has a prev_publish_time at or after close, because the
+/// update before it is the first one after close, so it fails
+/// with SettlementPriceNotFirst. A price published before
+/// close fails with OraclePriceTooOld. There is no upper
+/// bound on publish_time and no per-feed pin any more: the
+/// first update after close is the close price even if it
+/// lands late, and a later update can never pass the check,
+/// so a wide pin cannot let a late price flip an outcome.
+/// The 600 second max age in validate_price_update still
+/// bounds how late a Resolve may land after the update
+/// published.
+///
+/// Why this rule works now, when it stranded about 97
+/// percent of markets in fix 3, 5 Dec 2026: the old rule ran
+/// against the sponsored push accounts, which only receive a
+/// new price message every 40 to 65 seconds (SOL) or 311
+/// seconds (ETH), so the message sitting in the account at
+/// Resolve time was almost never the first one after close,
+/// and its prev_publish_time, a Pythnet field about 1 second
+/// before its publish_time, was almost never below close.
+/// The pull route posts the exact first update at or after
+/// close, so its prev_publish_time is the previous Pythnet
+/// publish, which is always before close for that update.
+/// The time-bound pin, 90 seconds for SOL and BTC, 360 for
+/// ETH, is gone: it let the settlement price land up to 6
+/// minutes after close on ETH, which is what this change
+/// fixes. See settle_pin_secs_for_feed removal in state.rs.
 ///
 /// This check lives here and in resolve(), NOT in
 /// validate_price_update: PlaceBet and CashOut price on any
@@ -211,13 +224,12 @@ pub fn validate_price_update_with_max_age(
 pub fn validate_settlement_price(
     price: &OraclePrice,
     close_ts: i64,
-    feed_id: &[u8; 32],
 ) -> Result<(), PredictionMarketError> {
     if price.publish_time < close_ts {
         return Err(PredictionMarketError::OraclePriceTooOld);
     }
-    if price.publish_time > close_ts + crate::state::settle_pin_secs_for_feed(feed_id) {
-        return Err(PredictionMarketError::SettlementWindowPassed);
+    if price.prev_publish_time >= close_ts {
+        return Err(PredictionMarketError::SettlementPriceNotFirst);
     }
     Ok(())
 }
@@ -668,65 +680,77 @@ mod tests {
 
     #[test]
     fn settlement_price_is_pinned_to_first_price_after_close() {
-        // Settlement pinning, time-bound rule, 5 Dec 2026.
+        // Settlement pinning, first-crossing rule, 6 Dec 2026.
         // Threshold $55.13, close Sat 5 Dec 2026 06:30:00 UTC
-        // (unix 1796452200). A price settles only when its
-        // publish_time is in [close, close + 90]. The first
-        // price after close is 06:30:20 at $55.20, so Yes wins
-        // and the price is accepted. The keeper sends that
-        // first price promptly, and the first Resolve sent
-        // wins, a later Resolve fails AlreadyResolved, so the
-        // pin is the 90 second bound plus first-Resolve-wins,
-        // not a check on prev_publish_time.
+        // (unix 1796452200). Resolve accepts exactly the first
+        // update at or after close: publish_time at or after
+        // close and prev_publish_time before close. The keeper
+        // fetches that update from Hermes and posts it, so the
+        // program, not the keeper, decides which price counts.
         let close_ts = 1_796_452_200i64;
-        let sol_feed = crate::state::sol_usd_feed_id();
         let first = OraclePrice {
             price_micro_usd: 55_200_000,
             publish_time: close_ts + 20,
             prev_publish_time: close_ts - 25,
             conf_bps: 10,
         };
-        assert!(validate_settlement_price(&first, close_ts, &sol_feed).is_ok());
+        assert!(validate_settlement_price(&first, close_ts).is_ok());
         assert!(first.price_micro_usd > 55_130_000, "first price $55.20 beats the $55.13 threshold, Yes wins");
         // A second price at 06:31:30, $54.90, would flip the
-        // market to No, but its publish_time is exactly 90
-        // seconds after close, the edge of the window, so it
-        // is accepted if it is the first Resolve sent. In
-        // practice the keeper already sent the 06:30:20 price,
-        // so this Resolve fails AlreadyResolved instead.
+        // market to No, but its prev_publish_time is 06:30:20,
+        // the first price after close, so it is not the first
+        // update after close and it is rejected, even though
+        // it is only 90 seconds after close. Under the old
+        // pin rule this price was accepted.
         let second = OraclePrice {
             price_micro_usd: 54_900_000,
             publish_time: close_ts + 90,
             prev_publish_time: close_ts + 20,
             conf_bps: 10,
         };
-        assert!(validate_settlement_price(&second, close_ts, &sol_feed).is_ok());
+        assert_eq!(
+            validate_settlement_price(&second, close_ts),
+            Err(PredictionMarketError::SettlementPriceNotFirst)
+        );
         assert!(second.price_micro_usd < 55_130_000, "second price $54.90 is below the $55.13 threshold, No would win");
-        // One second past the bound: rejected as too late,
-        // even though it is a fresh price after close.
-        let too_late = OraclePrice {
+        // A first price that lands late still settles: it is
+        // the first update after close, its prev is before
+        // close, so there is no upper bound on publish_time
+        // any more. This is the ETH case that used to need
+        // the 360 second pin.
+        let late_first = OraclePrice {
             price_micro_usd: 55_200_000,
-            publish_time: close_ts + 91,
-            prev_publish_time: close_ts - 25,
+            publish_time: close_ts + 300,
+            prev_publish_time: close_ts - 11,
+            conf_bps: 10,
+        };
+        assert!(validate_settlement_price(&late_first, close_ts).is_ok());
+        // A price whose prev is exactly at close is not the
+        // first update after close: the update at close is
+        // before it.
+        let prev_at_close = OraclePrice {
+            price_micro_usd: 55_200_000,
+            publish_time: close_ts + 20,
+            prev_publish_time: close_ts,
             conf_bps: 10,
         };
         assert_eq!(
-            validate_settlement_price(&too_late, close_ts, &sol_feed),
-            Err(PredictionMarketError::SettlementWindowPassed)
+            validate_settlement_price(&prev_at_close, close_ts),
+            Err(PredictionMarketError::SettlementPriceNotFirst)
         );
-        // The old prev_publish_time rule is gone: a price
-        // whose prev is at or after close is no longer
-        // rejected for that. Live feeds put prev 1 second
-        // before publish_time, so the old check stranded
-        // about 97 percent of markets. This price has prev
-        // 06:30:20, after close, and still settles.
+        // The old pin rule accepted this price, its prev is
+        // 06:30:20, after close. The crossing rule rejects it:
+        // it is a later update, not the first after close.
         let prev_after_close = OraclePrice {
             price_micro_usd: 55_200_000,
             publish_time: close_ts + 20,
             prev_publish_time: close_ts + 19,
             conf_bps: 10,
         };
-        assert!(validate_settlement_price(&prev_after_close, close_ts, &sol_feed).is_ok());
+        assert_eq!(
+            validate_settlement_price(&prev_after_close, close_ts),
+            Err(PredictionMarketError::SettlementPriceNotFirst)
+        );
         let before_close = OraclePrice {
             price_micro_usd: 55_200_000,
             publish_time: close_ts - 10,
@@ -734,7 +758,7 @@ mod tests {
             conf_bps: 10,
         };
         assert_eq!(
-            validate_settlement_price(&before_close, close_ts, &sol_feed),
+            validate_settlement_price(&before_close, close_ts),
             Err(PredictionMarketError::OraclePriceTooOld)
         );
         // A price published exactly at close is the first
@@ -745,11 +769,19 @@ mod tests {
             prev_publish_time: close_ts - 30,
             conf_bps: 10,
         };
-        assert!(validate_settlement_price(&at_close, close_ts, &sol_feed).is_ok());
+        assert!(validate_settlement_price(&at_close, close_ts).is_ok());
+        // A first ever publish, prev 0, is before every real
+        // close, so it passes the crossing check.
+        let first_ever = OraclePrice {
+            price_micro_usd: 55_200_000,
+            publish_time: close_ts + 5,
+            prev_publish_time: 0,
+            conf_bps: 10,
+        };
+        assert!(validate_settlement_price(&first_ever, close_ts).is_ok());
         // The parser still reads prev_publish_time from the
-        // account bytes at offset 60, it is just not used by
-        // the pin check any more: a synthetic update with prev
-        // 06:29:55 parses to that value, and the old zero
+        // account bytes at offset 60: a synthetic update with
+        // prev 06:29:55 parses to that value, and the old zero
         // default parses to 0.
         let data = make_update_with_prev(5_520_000_000, 3_162_249, -8, close_ts + 20, close_ts - 25, &crate::state::sol_usd_feed_id());
         let parsed = parse_price_update(&data, &crate::state::sol_usd_feed_id()).unwrap();
@@ -761,52 +793,39 @@ mod tests {
     }
 
     #[test]
-    fn settlement_pin_is_wider_for_eth() {
-        // ETH pin, 6 Dec 2026: the ETH push feed publishes
-        // about every 311 seconds, so a 90 second pin caught
-        // only 4 of 17 ETH closes. ETH gets 360 seconds,
-        // SOL and BTC stay on 90. Same close as the SOL test,
-        // threshold $55.13, ETH price $1,340.
+    fn settlement_rule_is_the_same_for_every_feed() {
+        // First-crossing rule, 6 Dec 2026: there is no
+        // per-feed pin any more. An ETH price 300 seconds
+        // after close settles when it is the first update
+        // after close, and the same shape settles on SOL.
+        // The old test asserted ETH 360 and SOL 90 pins,
+        // settle_pin_secs_for_feed is gone.
         let close_ts = 1_796_452_200i64;
-        let eth_feed = crate::state::eth_usd_feed_id();
-        let sol_feed = crate::state::sol_usd_feed_id();
-        assert_eq!(crate::state::settle_pin_secs_for_feed(&eth_feed), 360);
-        assert_eq!(crate::state::settle_pin_secs_for_feed(&sol_feed), 90);
-        // An ETH price 300 seconds after close settles: it
-        // would have been rejected under the old 90 second pin,
-        // and it is exactly the case that stranded ETH markets
-        // on 5 Dec, first prices 105 and 171 seconds out.
-        let late = OraclePrice {
+        let late_first = OraclePrice {
             price_micro_usd: 1_340_000_000,
             publish_time: close_ts + 300,
             prev_publish_time: close_ts - 11,
             conf_bps: 10,
         };
-        assert!(validate_settlement_price(&late, close_ts, &eth_feed).is_ok());
-        // The edge of the ETH window, exactly 360, settles.
-        let edge = OraclePrice {
+        assert!(validate_settlement_price(&late_first, close_ts).is_ok());
+        let late_first_sol = OraclePrice {
+            price_micro_usd: 55_200_000,
+            publish_time: close_ts + 300,
+            prev_publish_time: close_ts - 11,
+            conf_bps: 10,
+        };
+        assert!(validate_settlement_price(&late_first_sol, close_ts).is_ok());
+        // And a later update is rejected on every feed, its
+        // prev is at or after close.
+        let later = OraclePrice {
             price_micro_usd: 1_340_000_000,
             publish_time: close_ts + 360,
             prev_publish_time: close_ts + 49,
             conf_bps: 10,
         };
-        assert!(validate_settlement_price(&edge, close_ts, &eth_feed).is_ok());
-        // One second past it does not.
-        let too_late = OraclePrice {
-            price_micro_usd: 1_340_000_000,
-            publish_time: close_ts + 361,
-            prev_publish_time: close_ts + 50,
-            conf_bps: 10,
-        };
         assert_eq!(
-            validate_settlement_price(&too_late, close_ts, &eth_feed),
-            Err(PredictionMarketError::SettlementWindowPassed)
-        );
-        // The same 300 second price on a SOL market is still
-        // rejected, the wider pin is ETH only.
-        assert_eq!(
-            validate_settlement_price(&late, close_ts, &sol_feed),
-            Err(PredictionMarketError::SettlementWindowPassed)
+            validate_settlement_price(&later, close_ts),
+            Err(PredictionMarketError::SettlementPriceNotFirst)
         );
     }
 
