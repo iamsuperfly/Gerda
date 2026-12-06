@@ -692,7 +692,11 @@ export default async function handler(req: any, res: any): Promise<void> {
       const builder = receiver.newTransactionBuilder({ closeUpdateAccounts: true });
       await builder.addPostPriceUpdates([vaa]);
       await builder.addPriceConsumerInstructions(async (getPriceUpdateAccount: any) => {
-        const priceUpdateAccount = getPriceUpdateAccount(feedIdHex);
+        // The receiver SDK keys its map with "0x" + hex, so
+        // the lookup needs the prefix too, or it throws "No
+        // price update account found" even though the update
+        // was just posted.
+        const priceUpdateAccount = getPriceUpdateAccount("0x" + feedIdHex);
         return markets.map((m) => ({
           instruction: resolveIx(keeper.publicKey, m.market, priceUpdateAccount),
           signers: [],
