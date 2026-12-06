@@ -2336,16 +2336,27 @@ export default function App() {
     <>
       {(isProfilePage || publicKey) && (
       <section className="card" id="profile">
-        <h2>Your profile</h2>
+        <h2>Your profile <button className="info-btn" type="button" aria-label="How your profile works" aria-expanded={showInfo} onClick={() => setShowInfo(!showInfo)}>i</button></h2>
+        {showInfo && !signedIn && (
+          <div className="info-panel">
+            {!publicKey && (
+              <p>Your profile shows your bets, wins, and USDC balance. Connect to view them.</p>
+            )}
+            {publicKey && !signedIn && (
+              <>
+                <p>Sign in to Gerda to save your bets and get your referral code. Sign a message to show this wallet is yours. No password, no email, no gas, nothing to pay.</p>
+                <p>Your referral code is given at sign-up, once, and it stays yours. It is not a share code, and there is no reward on it for now.</p>
+              </>
+            )}
+          </div>
+        )}
         {!publicKey && (
           <div>
             <p>Connect your wallet to see your profile.</p>
-            <p>Your profile shows your bets, wins, and USDC balance. Connect to view them.</p>
           </div>
         )}
         {publicKey && !signedIn && (
           <div>
-            <p>Sign in to Gerda to save your bets and get your referral code. Sign a message to show this wallet is yours. No password, no email, no gas, nothing to pay.</p>
             <label>Referral code (optional)</label>
             <input
               value={referralInput}
@@ -2355,7 +2366,6 @@ export default function App() {
             <button className="btn green" disabled={!!accountBusy} onClick={signInNow}>
               {accountBusy ? 'Working' : 'Sign in to Gerda'}
             </button>
-            <p>Your referral code is given at sign-up, once, and it stays yours. It is not a share code, and there is no reward on it for now.</p>
           </div>
         )}
         {publicKey && signedIn && (
@@ -2426,8 +2436,12 @@ export default function App() {
       )}
       {publicKey && (
         <section className="card" id="mybets">
-          <h2>My bets</h2>
-          <p>All your bets, newest first. Claim your winnings here, even after the next market has started.</p>
+          <h2>My bets <button className="info-btn" type="button" aria-label="How My bets works" aria-expanded={showInfo} onClick={() => setShowInfo(!showInfo)}>i</button></h2>
+          {showInfo && (
+            <div className="info-panel">
+              <p>All your bets, newest first. Claim your winnings here, even after the next market has started.</p>
+            </div>
+          )}
           {(myBetsLoading || myMultisLoading) && myBets.length === 0 && visibleMultis.length === 0 && (
             <p>Loading your bets...</p>
           )}
@@ -2801,8 +2815,12 @@ export default function App() {
                 <div>
                   <button className="btn green" disabled={!!busy} onClick={copySharedMulti}>
                     Copy this slip
-                  </button>
-                  <p>Copy this slip fills in the same picks and stake, {sharedBet.stake_usdc.toFixed(2)} USDC, at the current odds. All picks must win.</p>
+                  </button>{' '}<button className="info-btn" type="button" aria-label="How copying a slip works" aria-expanded={showInfo} onClick={() => setShowInfo(!showInfo)}>i</button>
+                  {showInfo && (
+                    <div className="info-panel">
+                      <p>Copy this slip fills in the same picks and stake, {sharedBet.stake_usdc.toFixed(2)} USDC, at the current odds. All picks must win.</p>
+                    </div>
+                  )}
                   {copiedShared && (
                     <p>Copied. Your bet slip is filled in with the same picks and stake, at the current odds.</p>
                   )}
@@ -2819,16 +2837,24 @@ export default function App() {
         }
         return (
           <section className="card" id="shared">
-            <h2>Shared bet</h2>
-            <p>Single bet sharing is removed. Share codes now only work for multi bet slips.</p>
+            <h2>Shared bet <button className="info-btn" type="button" aria-label="How sharing works" aria-expanded={showInfo} onClick={() => setShowInfo(!showInfo)}>i</button></h2>
+            {showInfo && (
+              <div className="info-panel">
+                <p>Single bet sharing is removed. Share codes now only work for multi bet slips.</p>
+              </div>
+            )}
             <button className="btn" type="button" onClick={clearSharedBet}>Close</button>
           </section>
         );
       })()}
 
       <section className="card" id="paste-code">
-        <h2>Paste a code</h2>
-        <p>Got a shared multi bet slip? Paste the code, or the whole link, and the slip loads here.</p>
+        <h2>Paste a code <button className="info-btn" type="button" aria-label="How pasting a code works" aria-expanded={showInfo} onClick={() => setShowInfo(!showInfo)}>i</button></h2>
+        {showInfo && (
+          <div className="info-panel">
+            <p>Got a shared multi bet slip? Paste the code, or the whole link, and the slip loads here.</p>
+          </div>
+        )}
         <input
           value={pasteInput}
           onChange={(e) => { setPasteInput(e.target.value); setPasteError(false); }}
@@ -2852,7 +2878,12 @@ export default function App() {
           <div className="price price-loading">Loading price</div>
         )}
         <p className="meta">{livePrice ? (livePrice.source === 'Pyth' ? `Source: Pyth, updated ${livePrice.ageSeconds}s ago` : `Source: ${livePrice.source}, preview priced from ${livePrice.source}, not Pyth`) : (priceError || 'Loading live price, retrying every 10 seconds.')}</p>
-        <p style={{ fontFamily: 'Georgia, serif', margin: '10px 0 0' }}>{displayQuestion}{threshold !== null ? ` Threshold ${formatThresholdUsd(asset, threshold)}, strictly above means Yes wins.` : ''}</p>
+        <p style={{ fontFamily: 'Georgia, serif', margin: '10px 0 0' }}>{displayQuestion}{threshold !== null ? ` Threshold ${formatThresholdUsd(asset, threshold)}.` : ''} <button className="info-btn" type="button" aria-label="What strictly above means" aria-expanded={showInfo} onClick={() => setShowInfo(!showInfo)}>i</button></p>
+        {showInfo && (
+          <div className="info-panel">
+            <p>Strictly above means Yes wins.</p>
+          </div>
+        )}
       </section>
 
       <div className="desktop-grid">
@@ -2902,11 +2933,12 @@ export default function App() {
           <div>
             <h3 style={{ marginBottom: 4 }}>{previewQuestion}</h3>
             <p>Threshold: {previewThreshold !== null ? `$${previewThreshold}` : 'set from the live price when it loads'} · Closes: {formatCloseDateTime(seriesClose)}</p>
-            <p>Yes pays {house ? formatOdds(house.yesOdds) : '...'} ({house ? formatImpliedPct(house.yesProb) : '...'} implied) · No pays {house ? formatOdds(house.noOdds) : '...'} ({house ? formatImpliedPct(house.noProb) : '...'} implied). Your odds are locked when you bet. <button className="info-btn" type="button" aria-label="How odds and settlement work" aria-expanded={showInfo} onClick={() => setShowInfo(!showInfo)}>i</button></p>
+            <p>Yes pays {house ? formatOdds(house.yesOdds) : '...'} ({house ? formatImpliedPct(house.yesProb) : '...'} implied) · No pays {house ? formatOdds(house.noOdds) : '...'} ({house ? formatImpliedPct(house.noProb) : '...'} implied). <button className="info-btn" type="button" aria-label="How odds and settlement work" aria-expanded={showInfo} onClick={() => setShowInfo(!showInfo)}>i</button></p>
             {showInfo && (
               <div className="info-panel">
                 <p>Settlement: the first Pyth price in the pin after close settles it, 90 seconds for SOL and BTC, 360 seconds for ETH. No price in the window, the market stays open until the grace deadline, then anyone can cancel after 7 days and bettors claim a full refund.</p>
                 <p>Payout: a win pays at most 100 USDC per bet or slip.</p>
+                <p>Your odds are locked when you bet.</p>
               </div>
             )}
             <p>{marketError || 'Showing the live preview. The market details from the chain will replace this as soon as they load.'}</p>
@@ -2920,11 +2952,12 @@ export default function App() {
           <div>
             <h3 style={{ marginBottom: 4 }}>{market.question}</h3>
             <p>Status: {STATUS_LABEL[market.status] ?? 'Unknown'} · Threshold: {formatThresholdUsd(marketAsset, Number(market.thresholdMicroUsd) / 1000000)} · Closes: {formatCloseDateTime(Number(market.closeTs))}</p>
-            <p>Yes pays {house ? formatOdds(house.yesOdds) : '...'} ({house ? formatImpliedPct(house.yesProb) : '...'} implied) · No pays {house ? formatOdds(house.noOdds) : '...'} ({house ? formatImpliedPct(house.noProb) : '...'} implied). Your odds are locked when you bet. <button className="info-btn" type="button" aria-label="How odds and settlement work" aria-expanded={showInfo} onClick={() => setShowInfo(!showInfo)}>i</button></p>
+            <p>Yes pays {house ? formatOdds(house.yesOdds) : '...'} ({house ? formatImpliedPct(house.yesProb) : '...'} implied) · No pays {house ? formatOdds(house.noOdds) : '...'} ({house ? formatImpliedPct(house.noProb) : '...'} implied). <button className="info-btn" type="button" aria-label="How odds and settlement work" aria-expanded={showInfo} onClick={() => setShowInfo(!showInfo)}>i</button></p>
             {showInfo && (
               <div className="info-panel">
                 <p>Settlement: the first Pyth price in the pin after close settles it, 90 seconds for SOL and BTC, 360 seconds for ETH. No price in the window, the market stays open until the grace deadline, then anyone can cancel after 7 days and bettors claim a full refund.</p>
                 <p>Payout: a win pays at most 100 USDC per bet or slip.</p>
+                <p>Your odds are locked when you bet.</p>
               </div>
             )}
             {market.status === 1 && (
@@ -3009,15 +3042,28 @@ export default function App() {
       )}
 
       <section className="card" id="slip">
-        <h2>Bet slip, multi bet</h2>
+        <h2>Bet slip, multi bet <button className="info-btn" type="button" aria-label="How the multi bet slip works" aria-expanded={showInfo} onClick={() => setShowInfo(!showInfo)}>i</button></h2>
+        {showInfo && (displaySlipLegs.length === 0 || displaySlipLegs.length === 1 || (displaySlipLegs.length >= MULTI_MIN_LEGS && !slipTooBig)) && (
+          <div className="info-panel">
+            {displaySlipLegs.length === 0 && (
+              <p>No picks yet. Tap Add to slip on any market to start your slip.</p>
+            )}
+            {displaySlipLegs.length === 1 && (
+              <p>Add at least one more pick to make a multi bet, or place this as a single bet.</p>
+            )}
+            {displaySlipLegs.length >= MULTI_MIN_LEGS && !slipTooBig && (
+              <p>Max stake for these picks: {slipMaxStake.toFixed(2)} USDC.</p>
+            )}
+            {displaySlipLegs.length >= MULTI_MIN_LEGS && !slipTooBig && !slipStakeOk && (
+              <p>Stake is {MULTI_MIN_STAKE_USDC} to {slipMaxStake.toFixed(2)} USDC for these picks.</p>
+            )}
+          </div>
+        )}
         {prunedSlipCount > 0 && (
           <p>A pick closed while you were building this slip, so it was removed.</p>
         )}
         {slipFull && (
           <p className="notice">You can only add 6 picks to one slip. Place this slip first, or remove a pick to add another.</p>
-        )}
-        {displaySlipLegs.length === 0 && (
-          <p>No picks yet. Tap Add to slip on any market to start your slip.</p>
         )}
         {displaySlipLegs.map((l) => (
           <div key={l.marketAddress} style={{ borderTop: '1px solid #333', paddingTop: 8, marginTop: 8 }}>
@@ -3026,9 +3072,6 @@ export default function App() {
             <button className="btn" type="button" onClick={() => removeSlipLeg(l.marketAddress)}>Remove</button>
           </div>
         ))}
-        {displaySlipLegs.length === 1 && (
-          <p>Add at least one more pick to make a multi bet, or place this as a single bet.</p>
-        )}
         {displaySlipLegs.length >= MULTI_MIN_LEGS && (
           <div>
             <p>{displaySlipLegs.length} picks · Total odds {formatOdds(slipCombined)}</p>
@@ -3041,10 +3084,6 @@ export default function App() {
               <input value={multiStake} onChange={(e) => { setMultiStake(e.target.value); setMultiConfirm(false); setSlipReprice(null); }} />
               <button className="btn max" type="button" disabled={!!busy} onClick={() => { setMultiStake(slipMaxStake.toFixed(2)); setMultiConfirm(false); setSlipReprice(null); }}>Max</button>
             </div>
-            <p>Max stake for these picks: {slipMaxStake.toFixed(2)} USDC.</p>
-            {!slipStakeOk && (
-              <p>Stake is {MULTI_MIN_STAKE_USDC} to {slipMaxStake.toFixed(2)} USDC for these picks.</p>
-            )}
             <p>You could win {slipPayout.toFixed(2)} USDC if all picks win.</p>
             {slipReprice?.stale && (
               <p>Price is updating, try again in a moment.</p>
@@ -3061,7 +3100,12 @@ export default function App() {
               </button>
             ) : (
               <div>
-                <p>Place this slip? {displaySlipLegs.length} picks · Total odds {formatOdds(slipReprice && !slipReprice.stale ? slipReprice.combined : slipCombined)} · Stake {multiStakeNum.toFixed(2)} USDC · You could win {Math.min(multiStakeNum * (slipReprice && !slipReprice.stale ? slipReprice.combined : slipCombined), MULTI_MAX_PAYOUT_USDC).toFixed(2)} USDC if all picks win. All picks must win, one loss ends the slip.</p>
+                <p>Place this slip? {displaySlipLegs.length} picks · Total odds {formatOdds(slipReprice && !slipReprice.stale ? slipReprice.combined : slipCombined)} · Stake {multiStakeNum.toFixed(2)} USDC · You could win {Math.min(multiStakeNum * (slipReprice && !slipReprice.stale ? slipReprice.combined : slipCombined), MULTI_MAX_PAYOUT_USDC).toFixed(2)} USDC if all picks win. <button className="info-btn" type="button" aria-label="How a multi bet slip wins" aria-expanded={showInfo} onClick={() => setShowInfo(!showInfo)}>i</button></p>
+                {showInfo && (
+                  <div className="info-panel">
+                    <p>All picks must win, one loss ends the slip.</p>
+                  </div>
+                )}
                 <button
                   className="btn green"
                   disabled={!canPlaceMulti || slipReprice?.tooBig || slipReprice?.aggBlocked || (slipReprice !== null && !slipReprice.stale && Math.round(multiStakeNum * 100) > Math.round(slipReprice.maxStake * 100))}
@@ -3133,10 +3177,10 @@ export default function App() {
       {market !== null && (canResolve || canClaim) && (
         <section className="card">
           <h2>Settle and claim</h2>
-          <p>When the market closes, Gerda settles it, then winners can claim their winnings.</p>
           <p>Settlement uses the first Pyth price in the pin after close. <button className="info-btn" type="button" aria-label="How odds and settlement work" aria-expanded={showInfo} onClick={() => setShowInfo(!showInfo)}>i</button></p>
           {showInfo && (
             <div className="info-panel">
+              <p>When the market closes, Gerda settles it, then winners can claim their winnings.</p>
               <p>Settlement: the first Pyth price in the pin after close settles it, 90 seconds for SOL and BTC, 360 seconds for ETH. No price in the window, the market stays open until the grace deadline, then anyone can cancel after 7 days and bettors claim a full refund.</p>
               <p>Payout: a win pays at most 100 USDC per bet or slip.</p>
             </div>
@@ -3154,7 +3198,12 @@ export default function App() {
       </div>
 
       <section className="card" id="settled">
-        <h2>Last ten settled markets</h2>
+        <h2>Last ten settled markets <button className="info-btn" type="button" aria-label="Where settled results come from" aria-expanded={showInfo} onClick={() => setShowInfo(!showInfo)}>i</button></h2>
+        {showInfo && (
+          <div className="info-panel">
+            <p>Results are read from the market accounts on chain. The odds offered come from the earliest bet recorded for each market, a market nobody bet on has no odds to show.</p>
+          </div>
+        )}
         {settledError && <p>{settledError}</p>}
         {settledMarkets.length === 0 ? (
           <p>No settled markets found yet, check back after the next close.</p>
@@ -3174,7 +3223,6 @@ export default function App() {
             })}
           </div>
         )}
-        <p>Results are read from the market accounts on chain. The odds offered come from the earliest bet recorded for each market, a market nobody bet on has no odds to show.</p>
       </section>
 
       <footer>
@@ -3187,7 +3235,12 @@ export default function App() {
             </div>
             <nav aria-label="Footer navigation"><a href="#pick">Pick a time</a><a href="#market">Market</a><a href="#bet">Bet</a></nav>
           </div>
-          <p className="footer-note">Pick a time. Bet Yes or No. Winners are paid stake times their locked odds. Gerda pays winners. No real money is involved.</p>
+          <p className="footer-note"><button className="info-btn" type="button" aria-label="How Gerda works" aria-expanded={showInfo} onClick={() => setShowInfo(!showInfo)}>i</button></p>
+          {showInfo && (
+            <div className="info-panel">
+              <p>Pick a time. Bet Yes or No. Winners are paid stake times their locked odds. Gerda pays winners. No real money is involved.</p>
+            </div>
+          )}
         </div>
         <div className="footer-giant" aria-hidden="true">GERDA</div>
         <p className="footer-powered">Powered by <a href="https://www.helius.dev" target="_blank" rel="noopener">Helius</a> · <a href="https://pyth.network" target="_blank" rel="noopener">Pyth</a> · <a href="https://solana.com" target="_blank" rel="noopener">Solana</a></p>
