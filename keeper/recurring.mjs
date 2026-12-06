@@ -37,8 +37,9 @@ import { ed25519 } from '@noble/curves/ed25519';
 // Settle-only mode, 5 Dec 2026: node keeper/recurring.mjs
 // --settle-only [--dry-run]. A dedicated pass that runs in the
 // first seconds after a close, because the program only accepts
-// a price published within 90 seconds after close
-// (SETTLE_PIN_SECS), and the keeper must send the first price it
+// a price published within the pin after close, 90 seconds for
+// SOL and BTC, 360 for ETH (SETTLE_PIN_SECS), and the keeper
+// must send the first price it
 // observes promptly, the first Resolve sent wins. It never
 // creates markets, never fetches realised vol, and only handles
 // markets that closed in the last 45 seconds. Older markets are
@@ -63,9 +64,11 @@ const PYTH_FEED_ACCOUNT = new PublicKey('7UVimffxr9ow1uXYxsr4LHAcV58mLzhmwaeKvJ1
 const PYTH_FEED_ID_HEX = 'ef0d8b6fda2ceba41da15d4095d1da392a0d2f8ed0c6c7bc0f4cfac8c280b56d';
 // ETH/USD sponsored push-feed account, shard 1, verified live on
 // devnet 5 Dec 2026. Shard 0 stalled the same day, last publish
-// 17:20:32 WAT, about 4h45m stale. Shard 1 publishes slowly,
-// gaps over 300 seconds seen live, so ETH closes still often
-// miss the 90 second pin window: a partial fix.
+// 17:20:32 WAT, about 4h45m stale, and published nothing real in
+// over 4 hours at a 6 Dec check, so shard 1 is the only ETH feed.
+// Shard 1 publishes slowly, about every 311 seconds, median gap
+// 308, max 318 measured live 6 Dec 2026, which is why ETH gets
+// the wider 360 second pin below.
 const PYTH_ETH_FEED_ACCOUNT = new PublicKey('4Ruku1Seg5iaUQT9pQmbfR9RB1r4iYWmiZhrh9A2idwo');
 const PYTH_ETH_FEED_ID_HEX = 'ff61491a931112ddf1bd8147cd1b641375f79f5825126d665480874634fd0ace';
 // BTC/USD sponsored push-feed account, shard 0, verified live on
@@ -73,13 +76,25 @@ const PYTH_ETH_FEED_ID_HEX = 'ff61491a931112ddf1bd8147cd1b641375f79f5825126d6654
 const PYTH_BTC_FEED_ACCOUNT = new PublicKey('4cSM2e6rvbGQUFiJbqytoVMi5GgghSMr8LwVrT9VPSPo');
 const PYTH_BTC_FEED_ID_HEX = 'e62df6c8b4a85fe1a67db44dc12de5db330f7ac66b72dc658afedf0f4a415b43';
 const SETTLE_WINDOW_SECS = 600;
-// Settlement pinning, time-bound rule, 5 Dec 2026: a price
-// settles only when published in [close, close + 90]. The old
+// Settlement pinning, time-bound rule, 5 Dec 2026, ETH
+// widened 6 Dec 2026: a price settles only when published in
+// [close, close + pin], pin 90 seconds for SOL and BTC, 360
+// for ETH. The old
 // prev_publish_time rule is gone, it stranded about 97 percent
 // of markets, because prev_publish_time is a Pythnet field about
 // 1 second before publish_time, not the previous update of the
 // Solana feed account. See program/src/oracle.rs.
+// ETH pin, 6 Dec 2026: 360 seconds. The ETH feed publishes
+// about every 311 seconds, so a 90 second pin caught only 4
+// of 17 ETH closes, 24 percent. 360 covers the worst gap seen,
+// 318 seconds. SOL and BTC publish every 1 to 2 seconds, so
+// they stay on 90. Same rule as the program, see
+// settle_pin_secs_for_feed in program/src/state.rs.
 const SETTLE_PIN_SECS = 90;
+const SETTLE_PIN_SECS_ETH = 360;
+function settlePinSecsForFeed(feedIdHex) {
+  return feedIdHex === PYTH_ETH_FEED_ID_HEX ? SETTLE_PIN_SECS_ETH : SETTLE_PIN_SECS;
+}
 const SITE_URL = process.env.GERDA_SITE_URL || 'https://gerda-gold.vercel.app';
 
 // ETH series, 5 Dec 2026, step 6, ETH first. ETH bases 15000000
@@ -337,28 +352,29 @@ async function sendAndConfirmHttps(connection, tx, signers, label) {
   throw new Error(`${label} confirmation timed out`);
 }
 
-async function waitForFreshPythPrice(connection, closeTs, feedAccount = PYTH_FEED_ACCOUNT, feedIdHex = PYTH_FEED_ID_HEX, polls = 120, intervalMs = 5000) {
-  // Settlement pinning, time-bound rule, 5 Dec 2026: wait for
-  // the first price published at or after close, and send it
-  // promptly, the first Resolve sent wins. Returns 'ready' when
-  // the feed account holds a price published in [close, close
-  // + 90], 'missed' when the feed has already moved past that
-  // window, so the first price after close has already passed
-  // and no later price can settle the market, Resolve must not
-  // be sent, 'timeout' when no price at or after close appeared
-  // in the wait. The push feed updates about every 40 to 65
-  // seconds, so the price right after close is usually still
-  // from before close. Settle-only mode calls this with 10
-  // polls at 2 seconds, about 20 seconds, so a first price
-  // that publishes up to about 25 seconds after close is still
-  // caught, and a later first price, up to 90 seconds after
-  // close, is caught by the 5 minute pass while it is still
-  // inside the window.
+async function waitForFreshPythPrice(connection, closeTs, feedAccount = PYTH_FEED_ACCOUNT, feedIdHex = PYTH_FEED_ID_HEX, polls = 120, intervalMs = 5000, pinSecs = settlePinSecsForFeed(feedIdHex)) {
+  // Settlement pinning, time-bound rule, 5 Dec 2026, ETH
+  // widened 6 Dec 2026: wait for the first price published
+  // at or after close, and send it promptly, the first Resolve
+  // sent wins. Returns 'ready' when the feed account holds a
+  // price published in [close, close + pin], pin 90 seconds
+  // for SOL and BTC, 360 for ETH, 'missed' when the feed has
+  // already moved past that window, so the first price after
+  // close has already passed and no later price can settle
+  // the market, Resolve must not be sent, 'timeout' when no
+  // price at or after close appeared in the wait. The push
+  // feed updates about every 40 to 65 seconds, so the price
+  // right after close is usually still from before close.
+  // Settle-only mode calls this with 10 polls at 2 seconds,
+  // about 20 seconds, so a first price that publishes up to
+  // about 25 seconds after close is still caught, and a later
+  // first price, up to the pin after close, is caught by the
+  // 5 minute pass while it is still inside the window.
   for (let i = 0; i < polls; i++) {
     const feedInfo = await connection.getAccountInfo(feedAccount);
     const live = feedInfo ? parsePythPrice(feedInfo.data, feedIdHex) : null;
     if (live && live.publishTime >= closeTs) {
-      if (live.publishTime <= closeTs + SETTLE_PIN_SECS) return 'ready';
+      if (live.publishTime <= closeTs + pinSecs) return 'ready';
       return 'missed';
     }
     if (i < polls - 1) await new Promise((r) => setTimeout(r, intervalMs));
@@ -630,6 +646,7 @@ async function main() {
   log({ action: 'realised vol', vols });
   const activeSeries = SERIES;
   log({ series: activeSeries.map((s) => `${s.label}:${s.baseId}:mode${s.mode}:${s.asset}`) });
+  const settleCandidates = [];
 
   for (const series of activeSeries) {
     const assetLive = prices[series.asset];
@@ -681,23 +698,43 @@ async function main() {
       log({ series: series.label, id: prevId, action: 'would resolve' });
       continue;
     }
-    const fresh = await waitForFreshPythPrice(connection, Number(prev.closeTs), series.feedAccount, series.feedIdHex);
+    settleCandidates.push({ series, prevId, prevMarket, prevClose: Number(prev.closeTs) });
+  }
+
+  // Settle phase, 6 Dec 2026: wait for the feeds in parallel,
+  // then resolve what is ready. The old loop waited for one
+  // feed at a time, in series order SOL, ETH, BTC, so the ETH
+  // wait, up to about 170 seconds while it waited for the slow
+  // ETH feed, ate BTC's 90 second window: BTC resolved only 7
+  // of 17 closes while its feed publishes every 2 seconds.
+  // Waiting in parallel means a slow feed can no longer starve
+  // a fast one. Resolves still go one at a time, same signer,
+  // same as before.
+  const waitKeys = [...new Map(settleCandidates.map((c) => [`${c.series.feedAccount.toBase58()}:${c.prevClose}`, { feedAccount: c.series.feedAccount, feedIdHex: c.series.feedIdHex, closeTs: c.prevClose }])).values()];
+  const feedReady = new Map();
+  await Promise.all(waitKeys.map(async (w) => {
+    const result = await waitForFreshPythPrice(connection, w.closeTs, w.feedAccount, w.feedIdHex);
+    feedReady.set(`${w.feedAccount.toBase58()}:${w.closeTs}`, result);
+    log({ action: 'pyth wait done', feed: w.feedAccount.toBase58(), closeTs: w.closeTs, result });
+  }));
+  for (const c of settleCandidates) {
+    const fresh = feedReady.get(`${c.series.feedAccount.toBase58()}:${c.prevClose}`);
     if (fresh === 'missed') {
-      log({ series: series.label, id: prevId, action: 'resolve skipped, the first price after close has already passed, market cannot settle now' });
+      log({ series: c.series.label, id: c.prevId, action: 'resolve skipped, the first price after close has already passed, market cannot settle now' });
       continue;
     }
     if (fresh !== 'ready') {
-      log({ series: series.label, id: prevId, action: 'resolve skipped, closing price not ready yet' });
+      log({ series: c.series.label, id: c.prevId, action: 'resolve skipped, closing price not ready yet' });
       continue;
     }
     try {
-      const tx = new Transaction().add(resolveIx(keeper.publicKey, prevMarket, series.feedAccount));
+      const tx = new Transaction().add(resolveIx(keeper.publicKey, c.prevMarket, c.series.feedAccount));
       const sig = await sendAndConfirmHttps(connection, tx, [keeper], 'Resolve');
-      log({ series: series.label, id: prevId, action: 'resolved', signature: sig });
-      await refreshSupabaseBets(keeper, prevMarket);
-      await refreshSupabaseMultis(keeper, prevMarket);
+      log({ series: c.series.label, id: c.prevId, action: 'resolved', signature: sig });
+      await refreshSupabaseBets(keeper, c.prevMarket);
+      await refreshSupabaseMultis(keeper, c.prevMarket);
     } catch (e) {
-      log({ series: series.label, id: prevId, action: 'resolve failed', error: String(e && e.message ? e.message : e) });
+      log({ series: c.series.label, id: c.prevId, action: 'resolve failed', error: String(e && e.message ? e.message : e) });
     }
   }
 }

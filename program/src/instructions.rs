@@ -863,15 +863,17 @@ fn resolve(_program_id: &Pubkey, accounts: &[AccountInfo]) -> ProgramResult {
     }
     let price_data = price_update.try_borrow_data()?;
     let price = validate_price_update(price_update.owner, &price_data, clock.unix_timestamp, &market.feed_id)?;
-    // Settlement pinning, time-bound rule, 5 Dec 2026: only a
-    // Pyth price published within 90 seconds after close
-    // settles the market, the keeper sends the first price it
-    // observes promptly, and the first Resolve sent wins. A
-    // price published more than 90 seconds after close cannot
-    // settle it, even inside the 10 minute window. If the
-    // first price is missed, the market stays open until the
-    // grace period ends, then it can be cancelled.
-    validate_settlement_price(&price, market.close_ts)?;
+    // Settlement pinning, time-bound rule, 5 Dec 2026, ETH
+    // widened 6 Dec 2026: only a Pyth price published within
+    // the pin after close settles the market, 90 seconds for
+    // SOL and BTC, 360 seconds for ETH, because the ETH feed
+    // publishes about every 311 seconds. The keeper sends the
+    // first price it observes promptly, and the first Resolve
+    // sent wins. A price published after the pin cannot settle
+    // it, even inside the 10 minute window. If the first price
+    // is missed, the market stays open until the grace period
+    // ends, then it can be cancelled.
+    validate_settlement_price(&price, market.close_ts, &market.feed_id)?;
 
     market.winning_side = if price.price_micro_usd > market.threshold_micro_usd as i64 {
         SIDE_YES

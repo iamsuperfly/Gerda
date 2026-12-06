@@ -216,6 +216,14 @@ Effective overround for the worked rows, pot empty:
 
 ### 2.6 Sentiment shift, the crowd moving the odds
 
+Note, 6 Dec 2026: the preview stopped applying this shift. The
+formula below still exists in `houseOdds`, but no caller passes a
+sentiment delta any more, so the preview odds are exactly the
+price, time and skew odds. The program never took sentiment, and
+a preview that shifted with it showed odds the program would never
+lock. Fear and Greed is still shown on the page, and samples are
+still recorded, in case sentiment is wired into the program later.
+
 Sentiment is part of what moves the odds, Superfly confirmed 4 Dec
 2026. It is NOT a static card. It is a shift, per timeframe: Fear
 and Greed now minus Fear and Greed at market open, for the same
@@ -623,7 +631,7 @@ on 5 Dec 2026. Do not mix modes in one series.
 
 ### 5.6 Resolve and CancelStale
 
-Resolve reads the Pyth price at close, sets the winning side, strictly greater wins Yes. Settlement pinning, time-bound rule, 5 Dec 2026: only a price published within 90 seconds after close settles the market. The keeper sends the first price it observes promptly, and the first Resolve sent wins, a later Resolve fails AlreadyResolved. A price published more than 90 seconds after close is rejected, even inside the 10 minute window, and if the first price is missed the market stays open until CancelStale. CancelStale still cancels after 7 days, refunds follow from HousePool in house mode.
+Resolve reads the Pyth price at close, sets the winning side, strictly greater wins Yes. Settlement pinning, time-bound rule, 5 Dec 2026, ETH widened 6 Dec 2026: only a price published within the pin after close settles the market, 90 seconds for SOL and BTC, 360 seconds for ETH, because the ETH feed publishes about every 311 seconds. The keeper sends the first price it observes promptly, and the first Resolve sent wins, a later Resolve fails AlreadyResolved. A price published more than the pin after close is rejected, even inside the 10 minute window, and if the first price is missed the market stays open until CancelStale. CancelStale still cancels after 7 days, refunds follow from HousePool in house mode.
 
 ### 5.7 Cash out, early withdraw, implemented
 
@@ -1035,18 +1043,22 @@ since 17:20:32 WAT 5 Dec 2026, to shard 1,
 ff61491a931112ddf1bd8147cd1b641375f79f5825126d665480874634fd0ace,
 Fully verified, publishing live every 311 seconds at the
 switch, prices $1337.56, $1341.21, $1335.98 across three
-publishes. Shard 1 gaps over 300 seconds mean ETH closes
-still often miss the 90 second pin window, so the switch is
-a partial fix, not a full fix. Old ETH markets created
+publishes. Shard 1 gaps over 300 seconds meant ETH closes
+still often missed the 90 second pin window at the time, so
+the switch was a partial fix, not a full fix. The full fix
+landed 6 Dec 2026: the pin is 360 seconds for ETH, which
+covers the worst gap seen, 318 seconds. Old ETH markets created
 before the redeploy still store shard 0 and cannot settle,
 only CancelStale after 7 days.
 
 Unchanged in this fix: overround 5 percent, clamp 1.01 to
 50.00, locked at bet time, sigma blend 25 percent 60m plus
 75 percent 7d clamped 0.5 to 2.0 percent per hour, inventory
-skew weight 0.35 scale 50 USDC, sentiment 0.10 frontend
-only, 100 USDC payout cap, max bet 5 USDC, 1 USDC in the
-last 60 seconds, settlement pin 90 seconds.
+skew weight 0.35 scale 50 USDC, sentiment shown on the page
+but no longer moving preview odds since 6 Dec 2026, 100 USDC
+payout cap, max bet 5 USDC, 1 USDC in the
+last 60 seconds, settlement pin 90 seconds for SOL and BTC,
+360 seconds for ETH since 6 Dec 2026.
 
 Tests: cargo test 37 passed, 3 new, sibling ids from the
 live keeper epochs, the cap binding at exactly 150 USDC,

@@ -70,7 +70,6 @@ import {
   loadSentimentSamples,
   recordSentimentSample,
   seedSentimentHistory,
-  shiftForWindow,
   type Sentiment,
   type SentimentSample,
 } from './lib/sentiment';
@@ -301,8 +300,8 @@ export default function App() {
   // leg live.
   const livePrice = asset === 'BTC' ? liveBtcPrice : asset === 'ETH' ? liveEthPrice : liveSolPrice;
   const [priceError, setPriceError] = useState('');
-  const [sentiment, setSentiment] = useState<Sentiment | null>(null);
-  const [sentimentSamples, setSentimentSamples] = useState<SentimentSample[]>(() =>
+  const [, setSentiment] = useState<Sentiment | null>(null);
+  const [, setSentimentSamples] = useState<SentimentSample[]>(() =>
     loadSentimentSamples(),
   );
   const livePriceRef = useRef<LivePrice | null>(null);
@@ -435,10 +434,10 @@ export default function App() {
   const [multiStake, setMultiStake] = useState('5');
   const [multiConfirm, setMultiConfirm] = useState(false);
   // Cash out v3, 5 Dec 2026: the age in seconds of the Pyth push
-  // feed price per asset, read from the chain, not from Binance.
-  // The display live prices have age 0 always, so they cannot
-  // tell a fresh Pyth price from a stale one. Null or missing
-  // means unknown, treated as stale, cash out pauses.
+  // feed price per asset, read from the chain, not from the
+  // display price. A fallback display price has age 0 always, so
+  // it cannot tell a fresh Pyth price from a stale one. Null or
+  // missing means unknown, treated as stale, cash out pauses.
   const [pythAge, setPythAge] = useState<Record<string, number | null>>({});
   // Cash out v3, 5 Dec 2026: the slip re-priced at confirm time
   // with fresh Pyth prices, one per leg, read from the chain.
@@ -658,14 +657,11 @@ export default function App() {
   }, [livePrice]);
 
   useEffect(() => {
-    // Market sentiment shift, per timeframe, not a static card.
+    // Market sentiment, per timeframe, not a static card.
     // Every Fear and Greed fetch records a sample with the live SOL
-    // price at that moment, so the shift for the selected series is
-    // now versus the market open of that series. Historical daily
-    // points are seeded once a day, best effort, they can only
-    // anchor the 1d window. The shift moves the frontend house
-    // odds preview, weight 0.10, the on chain program does not
-    // take sentiment yet, so the program is the authority.
+    // price at that moment. Samples are still recorded, but they no
+    // longer move the preview odds: the on chain program takes no
+    // sentiment input, so the program is the authority.
     // Each feed has its own interval, approved 4 Dec 2026: Fear
     // and Greed every 2 hours, global metrics every 1 hour,
     // community trending every 30 minutes. Live SOL price stays
@@ -2083,26 +2079,14 @@ export default function App() {
   const pctClass = pctVsThreshold === null ? '' : pctVsThreshold >= 0 ? 'pct-up' : 'pct-down';
   const displayQuestion = market ? market.question : previewQuestion;
   const timeLeft = market ? Number(market.closeTs) - nowSecs : seriesClose - nowSecs;
-  // Sentiment shift for this series window. Market open is the
-  // epoch aligned start of this market, close minus duration.
-  const marketOpenSecs = seriesClose - series.seconds;
-  const sentimentShift = shiftForWindow(
-    sentimentSamples,
-    marketOpenSecs * 1000,
-    sentiment?.fearGreed ?? null,
-    livePrice?.priceUsd ?? null,
-  );
   // Odds, v2, live. Winners are paid their stake times the
   // locked odds from the payout pool. The odds for a new bet move
-  // with the live price, with time left, with the inventory skew
-  // from the payouts owed on each side, and with the sentiment
-  // shift for this series window, see houseOdds.ts section 2.6.
+  // with the live price, with time left, and with the inventory
+  // skew from the payouts owed on each side, see houseOdds.ts.
+  // Sentiment is shown on the page but no longer moves the preview
+  // odds: the program takes no sentiment input, so a preview that
+  // shifted with it showed odds the program would never lock.
   // The odds on a bet already placed are locked and do not move.
-  const sentimentDelta = sentimentShift !== null ? sentimentShift.delta : 0;
-  // The market asset is the authority, read from the market feed
-  // id, never from the picker alone. SOL sigma 0.030, ETH 0.010,
-  // BTC 0.008, same values as the program, so the preview matches
-  // the odds the program locks at bet time.
   const marketAsset = market ? assetForFeedIdHex(market.feedIdHex) : asset;
   // Aggregate book for this asset, fix 3, 5 Dec 2026: the
   // capped payouts owed on each side, summed across this
@@ -2137,7 +2121,6 @@ export default function App() {
         noLiabilityUsdc: market ? Number(market.noLiability) / 1000000 : 0,
         aggYesLiabilityUsdc: aggBook.yes,
         aggNoLiabilityUsdc: aggBook.no,
-        sentimentDelta,
         sigmaUsd: sigmaUsdForMarket(market?.sigmaBps, marketAsset),
       })
     : null;
@@ -2154,10 +2137,10 @@ export default function App() {
   // Cash out v2, 5 Dec 2026: current odds for cash out exclude
   // the bettor's own capped payout from its side liability, and take
   // no sentiment shift, so the preview matches what the program
-  // pays. The `house` odds above stay as they are for placing
-  // bets and for display. With the own liability excluded, locked
-  // equals current when nothing moved, so immediate cash out is
-  // 0.95 x stake, never more than the stake.
+  // pays. The `house` odds above also take no sentiment shift.
+  // With the own liability excluded, locked equals current when
+  // nothing moved, so immediate cash out is 0.95 x stake, never
+  // more than the stake.
   const ownLiabilityUsdc =
     lockedOdds !== null
       ? cappedPayoutFor(positionStakeUsdc, lockedOdds)
@@ -2182,10 +2165,10 @@ export default function App() {
         : houseCashOut.noOdds
       : null;
   // Cash out v3, 5 Dec 2026: the Pyth price for this market's
-  // asset must be at most 120 seconds old. The display live
-  // price is Binance, its age is always 0, so only the chain
-  // read in pythAge can drive this gate. Unknown age is stale,
-  // cash out pauses and shows no figure at all.
+  // asset must be at most 120 seconds old. A fallback display
+  // price has age 0 always, so only the chain read in pythAge
+  // can drive this gate. Unknown age is stale, cash out pauses
+  // and shows no figure at all.
   const cashOutPriceStale =
     market === null ||
     pythAge[marketAsset] === undefined ||
@@ -2914,32 +2897,8 @@ export default function App() {
         ) : (
           <div className="price price-loading">Loading price</div>
         )}
-        <p className="meta">{livePrice ? `Source: ${livePrice.source}, updated ${livePrice.ageSeconds}s ago` : (priceError || 'Loading live price, retrying every 10 seconds.')}</p>
+        <p className="meta">{livePrice ? (livePrice.source === 'Pyth' ? `Source: Pyth, updated ${livePrice.ageSeconds}s ago` : `Source: ${livePrice.source}, preview priced from ${livePrice.source}, not Pyth`) : (priceError || 'Loading live price, retrying every 10 seconds.')}</p>
         <p style={{ fontFamily: 'Georgia, serif', margin: '10px 0 0' }}>{displayQuestion}{threshold !== null ? ` Threshold ${formatThresholdUsd(asset, threshold)}, strictly above means Yes wins.` : ''}</p>
-      </section>
-
-      <section className="card" id="settled">
-        <h2>Last ten settled markets</h2>
-        {settledError && <p>{settledError}</p>}
-        {settledMarkets.length === 0 ? (
-          <p>No settled markets found yet, check back after the next close.</p>
-        ) : (
-          <div>
-            {settledMarkets.map((m) => {
-              const o = settledOdds[m.marketId];
-              return (
-                <p key={m.address}>
-                  {m.asset} {m.label} · closed {formatCloseDateTime(m.closeTs)} · threshold {formatThresholdUsd(m.asset, m.thresholdUsd)} · close price ${m.resolvedPriceUsd.toFixed(2)} · {m.winningSide === SIDE_YES ? 'Yes' : 'No'} won
-                  {o && (o.yes !== null || o.no !== null)
-                    ? ` · odds offered Yes ${o.yes !== null ? formatOdds(o.yes) : '-'} · No ${o.no !== null ? formatOdds(o.no) : '-'}`
-                    : ' · no bets recorded, no odds offered'}
-                  {' · '}<a href={`https://explorer.solana.com/address/${m.address}?cluster=devnet`} target="_blank" rel="noreferrer">Market</a>
-                </p>
-              );
-            })}
-          </div>
-        )}
-        <p>Results are read from the market accounts on chain. The odds offered come from the earliest bet recorded for each market, a market nobody bet on has no odds to show.</p>
       </section>
 
       </div>
@@ -2977,8 +2936,8 @@ export default function App() {
         <section className="card" id="bet">
           <h2>Place a bet</h2>
           <div className="sidegrid">
-            <button type="button" className={`side yes ${betSide === SIDE_YES ? '' : 'off'}`} onClick={() => setBetSide(SIDE_YES)}>YES · {house ? formatOdds(house.yesOdds) : '...'} · {house ? formatImpliedPct(house.yesProb) : '...'}</button>
-            <button type="button" className={`side no ${betSide === SIDE_NO ? '' : 'off'}`} onClick={() => setBetSide(SIDE_NO)}>NO · {house ? formatOdds(house.noOdds) : '...'} · {house ? formatImpliedPct(house.noProb) : '...'}</button>
+            <button type="button" className={`side yes ${betSide === SIDE_YES ? '' : 'off'}`} onClick={() => setBetSide(SIDE_YES)}>YES · {house ? formatOdds(house.yesOdds) : '...'}</button>
+            <button type="button" className={`side no ${betSide === SIDE_NO ? '' : 'off'}`} onClick={() => setBetSide(SIDE_NO)}>NO · {house ? formatOdds(house.noOdds) : '...'}</button>
           </div>
           {house && (
             <div>
@@ -3160,7 +3119,7 @@ export default function App() {
         <section className="card">
           <h2>Settle and claim</h2>
           <p>When the market closes, Gerda settles it, then winners can claim their winnings.</p>
-          <p>Settlement uses the first Pyth price published within 90 seconds after close. A price published before close is rejected, a price after close plus 90 seconds is rejected. If no price lands in that window, the market stays open until the grace deadline, then anyone can cancel it after 7 days and bettors claim a full refund of their stake.</p>
+          <p>Settlement uses the first Pyth price published within the pin after close, 90 seconds for SOL and BTC, 360 seconds for ETH, because the ETH feed publishes about every 5 minutes. A price published before close is rejected, a price after the pin is rejected. If no price lands in that window, the market stays open until the grace deadline, then anyone can cancel it after 7 days and bettors claim a full refund of their stake.</p>
           {canResolve && (
             <button className="btn" disabled={!publicKey || !!busy} onClick={() => resolveMarket()}>Settle</button>
           )}{' '}
@@ -3172,6 +3131,30 @@ export default function App() {
 
       </div>
       </div>
+
+      <section className="card" id="settled">
+        <h2>Last ten settled markets</h2>
+        {settledError && <p>{settledError}</p>}
+        {settledMarkets.length === 0 ? (
+          <p>No settled markets found yet, check back after the next close.</p>
+        ) : (
+          <div>
+            {settledMarkets.map((m) => {
+              const o = settledOdds[m.marketId];
+              return (
+                <p key={m.address}>
+                  {m.asset} {m.label} · closed {formatCloseDateTime(m.closeTs)} · threshold {formatThresholdUsd(m.asset, m.thresholdUsd)} · close price ${m.resolvedPriceUsd.toFixed(2)} · {m.winningSide === SIDE_YES ? 'Yes' : 'No'} won
+                  {o && (o.yes !== null || o.no !== null)
+                    ? ` · odds offered Yes ${o.yes !== null ? formatOdds(o.yes) : '-'} · No ${o.no !== null ? formatOdds(o.no) : '-'}`
+                    : ' · no bets recorded, no odds offered'}
+                  {' · '}<a href={`https://explorer.solana.com/address/${m.address}?cluster=devnet`} target="_blank" rel="noreferrer">Market</a>
+                </p>
+              );
+            })}
+          </div>
+        )}
+        <p>Results are read from the market accounts on chain. The odds offered come from the earliest bet recorded for each market, a market nobody bet on has no odds to show.</p>
+      </section>
 
       <footer>
         <div className="footer-inner">

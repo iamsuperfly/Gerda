@@ -187,6 +187,33 @@ pub const SETTLEMENT_WINDOW_SECS: i64 = 600;
 /// a fresh read of the close. See validate_settlement_price
 /// in oracle.rs.
 pub const SETTLE_PIN_SECS: i64 = 90;
+/// Settlement pin for ETH only, 6 Dec 2026: 360 seconds. The
+/// ETH push feed on shard 1 publishes about every 311 seconds,
+/// median gap 308, max gap 318 measured live 6 Dec 2026, so a
+/// 90 second pin caught only 4 of 17 ETH closes, 24 percent,
+/// between the redeploy on 5 Dec and 04:30 WAT 6 Dec. SOL and
+/// BTC publish every 1 to 2 seconds, so they stay on 90. 360
+/// covers the worst ETH gap seen, so an ETH close should
+/// almost always land a price in window. The cost is plain:
+/// the settlement price can be up to 6 minutes after close,
+/// so on a fast move it can differ from the price at close,
+/// and it can flip an outcome the close price would not.
+/// That is worse pinning than 90 seconds, and far better than
+/// leaving 3 in 4 ETH markets stuck until CancelStale.
+/// Shard 0 is not an alternative, it published nothing real
+/// in over 4 hours at the same check, and no other sponsored
+/// ETH/USD push account exists on devnet.
+pub const SETTLE_PIN_SECS_ETH: i64 = 360;
+
+/// Settlement pin for a market, by its feed id. ETH gets the
+/// wider pin above, every other feed gets SETTLE_PIN_SECS.
+pub fn settle_pin_secs_for_feed(feed_id: &[u8; 32]) -> i64 {
+    if *feed_id == eth_usd_feed_id() {
+        SETTLE_PIN_SECS_ETH
+    } else {
+        SETTLE_PIN_SECS
+    }
+}
 /// Grace period after close: 7 days. After it, anyone may cancel the market.
 pub const GRACE_PERIOD_SECS: i64 = 7 * 24 * 60 * 60;
 /// Oracle confidence limit: 1% of price (100 basis points).

@@ -13,8 +13,9 @@
 //   5 Dec 2026, last publish 17:20:32 WAT, about 4h45m stale, so
 //   ETH markets could not settle on it. Shard 1 holds the same
 //   ETH feed id, Fully verified, publishing live, but slowly and
-//   irregularly, gaps over 300 seconds seen live, so ETH closes
-//   still often miss the 90 second pin window: a partial fix.
+//   irregularly, gaps over 300 seconds seen live. ETH gets the
+//   wider 360 second pin since 6 Dec 2026, see
+//   settlePinSecsForFeed below.
 // - BTC/USD feed id: e62df6c8b4a85fe1a67db44dc12de5db330f7ac66b72dc658afedf0f4a415b43
 // - BTC/USD sponsored push-feed account (devnet), shard 0, derived
 //   with Pyth's own SDK rule and verified live on devnet 5 Dec 2026,
@@ -369,15 +370,16 @@ export async function confirmTransactionHttps(
 
 // Wait for the first Pyth price published at or after closeTs,
 // polling every 5 seconds for up to 10 minutes. Settlement
-// pinning, time-bound rule, 5 Dec 2026: the program accepts a
-// price published within 90 seconds after close, and the first
+// pinning, time-bound rule, 5 Dec 2026, ETH widened 6 Dec 2026:
+// the program accepts a price published within the pin after
+// close, 90 seconds for SOL and BTC, 360 for ETH, and the first
 // Resolve sent wins, so this waits for the first price it sees
 // at or after close and sends it promptly, it does not wait for
 // a prev_publish_time check. That check is gone: prev is a
 // Pythnet field about 1 second before publish_time, not the
 // previous update of the feed account, so it stranded about 97
 // percent of markets. Returns 'ready' when the feed account
-// currently holds a price published in [close, close + 90],
+// currently holds a price published in [close, close + pin],
 // 'missed' when the feed has already moved past that window
 // (the first price after close has already passed, so no later
 // price can settle the market), 'timeout' when no price at or
@@ -389,8 +391,14 @@ export async function confirmTransactionHttps(
 export type FreshPythPriceStatus = 'ready' | 'missed' | 'timeout';
 
 // Settlement pin window, seconds after close, same as
-// SETTLE_PIN_SECS in program/src/state.rs.
+// SETTLE_PIN_SECS and SETTLE_PIN_SECS_ETH in
+// program/src/state.rs. ETH gets 360 because its feed
+// publishes about every 311 seconds, SOL and BTC get 90.
 const SETTLE_PIN_SECS = 90;
+const SETTLE_PIN_SECS_ETH = 360;
+function settlePinSecsForFeed(feedIdHex: string): number {
+  return feedIdHex === ETH_USD_FEED_ID_HEX ? SETTLE_PIN_SECS_ETH : SETTLE_PIN_SECS;
+}
 
 export async function waitForFreshPythPrice(
   conn: Connection,
@@ -399,13 +407,14 @@ export async function waitForFreshPythPrice(
   feedAccount: PublicKey = SOL_USD_PUSH_FEED_ACCOUNT,
   feedIdHex: string = SOL_USD_FEED_ID_HEX,
 ): Promise<FreshPythPriceStatus> {
+  const pinSecs = settlePinSecsForFeed(feedIdHex);
   for (let i = 0; i < 120; i++) {
     try {
       const info = await fetchAccountInfoWithRetry(conn, feedAccount, 1);
       if (info?.data) {
         const parsed = parsePythPriceTimes(info.data, feedIdHex);
         if (parsed !== null && parsed.publishTime >= closeTs) {
-          if (parsed.publishTime <= closeTs + SETTLE_PIN_SECS) return 'ready';
+          if (parsed.publishTime <= closeTs + pinSecs) return 'ready';
           return 'missed';
         }
       }

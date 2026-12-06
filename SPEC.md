@@ -36,7 +36,7 @@ on 4 Dec 2026. Anything not verified is marked as such.
 
 ## Rules
 
-- **Settlement pinning: first price after close, time-bound rule, 5 Dec 2026.** Resolve is only allowed after close, and only with a Pyth price published in `[close, close + 90s]`. The keeper sends the first price it observes promptly after close, and the first Resolve sent wins, a later Resolve fails AlreadyResolved. That is what pins the settlement to the first price after close. The old rule checked prev_publish_time below close, but prev_publish_time on these Pyth push feeds is a Pythnet field about 1 second before publish_time, not the previous update of the Solana feed account, so it stranded about 97 percent of markets. A price published more than 90 seconds after close cannot settle the market, even inside the 10 minute window. If the first price is missed, the market stays open until the grace period ends.
+- **Settlement pinning: first price after close, time-bound rule, 5 Dec 2026, ETH widened 6 Dec 2026.** Resolve is only allowed after close, and only with a Pyth price published in `[close, close + pin]`, pin 90 seconds for SOL and BTC, 360 seconds for ETH, because the ETH feed publishes about every 311 seconds. The keeper sends the first price it observes promptly after close, and the first Resolve sent wins, a later Resolve fails AlreadyResolved. That is what pins the settlement to the first price after close. The old rule checked prev_publish_time below close, but prev_publish_time on these Pyth push feeds is a Pythnet field about 1 second before publish_time, not the previous update of the Solana feed account, so it stranded about 97 percent of markets. A price published more than the pin after close cannot settle the market, even inside the 10 minute window. If the first price is missed, the market stays open until the grace period ends.
 - **Grace period: 7 days.** After `close + 7 days`, if the market is still
   unresolved, anyone may cancel it. Every bettor can then claim a full
   refund of their stake.
@@ -56,7 +56,7 @@ on 4 Dec 2026. Anything not verified is marked as such.
 |---|---|---|---|
 | 0 | CreateMarket | creator (signer) | Creates the market PDA and its USDC vault. Args: id (u64), question (max 160 bytes), threshold in micro USD, close unix time. Close must be in the future, threshold > 0. |
 | 1 | PlaceBet | bettor (signer) | Bets devnet USDC on Yes (1) or No (2). Creates the position PDA on first bet. Fails after close or if the market is not open. Odds are priced from the aggregate book of the asset, and the bet is refused when it would push the aggregate past 150 USDC on its side (fix 3). |
-| 2 | Resolve | anyone (signer) | Reads the Pyth price update account, checks owner/feed/verification/confidence/freshness/settlement window and that the price was published within 90 seconds after close, sets the winning side from price vs threshold. |
+| 2 | Resolve | anyone (signer) | Reads the Pyth price update account, checks owner/feed/verification/confidence/freshness/settlement window and that the price was published within the pin after close, 90 seconds for SOL and BTC, 360 for ETH, sets the winning side from price vs threshold. |
 | 3 | CancelStale | anyone (signer) | After the 7-day grace period, cancels an unresolved market. Bettors claim refunds. |
 | 4 | Claim | bettor (signer) | Resolved: winners are paid stake times locked odds from the HousePool, capped at 100 USDC; losers get 0. If nobody bet on the winning side, the house pays nobody and keeps every stake. Cancelled: full stake refund from the HousePool. Marks the position claimed first, then pays. |
 | 5 | CashOut | bettor (signer) | House mode only. Sells a position back to the house before close, at the current odds, minus a 5 percent cut. Current odds are priced from the aggregate book of the asset with the bettor's own capped payout excluded. Marks the position claimed, pays from the HousePool. |
@@ -300,7 +300,7 @@ open house markets.
 | 30 | CashoutPriceStale | A Pyth price used for cash out is older than 120 seconds. |
 | 31 | MultiCombinedOddsTooHigh | A multi slip whose locked combined odds are over 100x has no legal stake. |
 | 32 | InvalidSigma | Realised vol sigma at market creation is outside 50 to 200 basis points per hour and is not 0. |
-| 33 | SettlementPriceNotFirst | Retained, no longer returned. It used to mean a Resolve price whose prev_publish_time was at or after close; the prev check was removed 5 Dec 2026, the pin is now the 90 second time bound. |
+| 33 | SettlementPriceNotFirst | Retained, no longer returned. It used to mean a Resolve price whose prev_publish_time was at or after close; the prev check was removed 5 Dec 2026, the pin is now the time bound, 90 seconds for SOL and BTC, 360 for ETH. |
 | 34 | AggregateExposureCapExceeded | A bet or multi slip would push the aggregate liability owed on one side of one asset, summed across all four open markets of that asset, past 150 USDC. Fix 3, 5 Dec 2026. |
 
 ## Pyth PriceUpdateV2 layout (used by resolve)

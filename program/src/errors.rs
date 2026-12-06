@@ -106,9 +106,10 @@ pub enum PredictionMarketError {
     /// prev_publish_time is a Pythnet field about 1 second
     /// before publish_time, not the previous update of the
     /// Solana feed account, so the check stranded about 97
-    /// percent of markets. The pin is now the 90 second
-    /// time bound in validate_settlement_price, and a price
-    /// past it fails with SettlementWindowPassed.
+    /// percent of markets. The pin is now the time bound in
+    /// validate_settlement_price, 90 seconds for SOL and BTC,
+    /// 360 seconds for ETH since 6 Dec 2026, and a price past
+    /// it fails with SettlementWindowPassed.
     SettlementPriceNotFirst = 33,
 }
 

@@ -114,7 +114,9 @@ export function aggregateCapBlocks(
 // points, -100 to +100. A 0.10 weight means a 10 point sentiment
 // move shifts p_yes by 0.01. Tuning knob, start small: sentiment
 // is market wide, not SOL specific, so it must never dominate the
-// price based probability.
+// price based probability. Note, 6 Dec 2026: no caller passes a
+// sentiment delta any more, the preview stopped shifting with it,
+// because the program takes no sentiment input.
 export const HOUSE_SENTIMENT_WEIGHT = 0.10;
 export const HOUSE_MIN_ODDS = 1.01;
 export const HOUSE_MAX_ODDS = 50.0;

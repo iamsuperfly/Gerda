@@ -147,11 +147,11 @@ async function fetchPyth(
 }
 
 // Cash out v3, 5 Dec 2026: the raw Pyth push feed price for an
-// asset, with its real publish age, no age cutoff. The display
-// prices above are Binance, Bitget, Bybit and CoinGecko, their age is always 0,
-// so they cannot tell a fresh Pyth price from a stale one. Only
-// this read can drive the cash out freshness gate: a cash out
-// must not be priced on a Pyth price older than 120 seconds.
+// asset, with its real publish age, no age cutoff. The fallback
+// display prices are Binance, Bitget, Bybit and CoinGecko, their
+// age is always 0, so they cannot tell a fresh Pyth price from a
+// stale one. Only this read can drive the cash out freshness gate:
+// a cash out must not be priced on a Pyth price older than 120 seconds.
 // Returns null when the account cannot be read or parsed.
 export async function fetchPythFeedPrice(
   asset: 'SOL' | 'ETH' | 'BTC',
@@ -180,24 +180,30 @@ export async function fetchPythFeedAge(
   return price ? price.ageSeconds : null;
 }
 
+// Live SOL/USD price, 6 Dec 2026: the Pyth push feed on chain
+// first, so the preview prices from the same feed the program
+// locks odds from, then Binance .us, Binance .com, Bitget, Bybit,
+// CoinGecko as fallbacks when the Pyth price is stale or unreadable.
 export async function fetchLiveSolPrice(
   connection: Connection,
   account: PublicKey = SOL_USD_PUSH_FEED_ACCOUNT,
 ): Promise<LivePrice | null> {
   void account;
   return (
+    (await fetchPyth(connection, SOL_USD_PUSH_FEED_ACCOUNT, SOL_USD_FEED_ID_HEX)) ??
     (await fetchBinance('https://api.binance.us/api/v3/ticker/price?symbol=SOLUSDT')) ??
     (await fetchBinance('https://api.binance.com/api/v3/ticker/price?symbol=SOLUSDT')) ??
     (await fetchBitget('SOLUSDT')) ??
     (await fetchBybit('SOLUSDT')) ??
-    (await fetchCoinGecko('SOL')) ??
-    (await fetchPyth(connection, SOL_USD_PUSH_FEED_ACCOUNT, SOL_USD_FEED_ID_HEX))
+    (await fetchCoinGecko('SOL'))
   );
 }
 
-// Live ETH/USD price, same sources and same order as SOL: Binance
-// .us, Binance .com, Bitget, Bybit, CoinGecko, then the Pyth push
-// feed on chain last. The ETH feed account is 4Ruku1Seg5iaUQT9pQmbfR9RB1r4iYWmiZhrh9A2idwo,
+// Live ETH/USD price, same sources and same order as SOL: the
+// Pyth push feed on chain first, then Binance .us, Binance .com,
+// Bitget, Bybit, CoinGecko. Pyth is first so the preview prices
+// from the same feed the program locks odds from. The ETH feed
+// account is 4Ruku1Seg5iaUQT9pQmbfR9RB1r4iYWmiZhrh9A2idwo,
 // shard 1, verified live on devnet 5 Dec 2026. Shard 0 stalled
 // the same day, last publish 17:20:32 WAT, about 4h45m stale.
 export async function fetchLiveEthPrice(
@@ -206,18 +212,18 @@ export async function fetchLiveEthPrice(
 ): Promise<LivePrice | null> {
   void account;
   return (
+    (await fetchPyth(connection, ETH_USD_PUSH_FEED_ACCOUNT, ETH_USD_FEED_ID_HEX)) ??
     (await fetchBinance('https://api.binance.us/api/v3/ticker/price?symbol=ETHUSDT')) ??
     (await fetchBinance('https://api.binance.com/api/v3/ticker/price?symbol=ETHUSDT')) ??
     (await fetchBitget('ETHUSDT')) ??
     (await fetchBybit('ETHUSDT')) ??
-    (await fetchCoinGecko('ETH')) ??
-    (await fetchPyth(connection, ETH_USD_PUSH_FEED_ACCOUNT, ETH_USD_FEED_ID_HEX))
+    (await fetchCoinGecko('ETH'))
   );
 }
 
 // Live BTC/USD price, same sources and same order as SOL and ETH:
-// Binance .us, Binance .com, Bitget, Bybit, CoinGecko, then the
-// on chain last. The BTC feed account is
+// the Pyth push feed on chain first, then Binance .us, Binance
+// .com, Bitget, Bybit, CoinGecko. The BTC feed account is
 // 4cSM2e6rvbGQUFiJbqytoVMi5GgghSMr8LwVrT9VPSPo, verified live on
 // devnet 5 Dec 2026, Step 0: BTC $43746.95, 47 seconds old.
 export async function fetchLiveBtcPrice(
@@ -226,12 +232,12 @@ export async function fetchLiveBtcPrice(
 ): Promise<LivePrice | null> {
   void account;
   return (
+    (await fetchPyth(connection, BTC_USD_PUSH_FEED_ACCOUNT, BTC_USD_FEED_ID_HEX)) ??
     (await fetchBinance('https://api.binance.us/api/v3/ticker/price?symbol=BTCUSDT')) ??
     (await fetchBinance('https://api.binance.com/api/v3/ticker/price?symbol=BTCUSDT')) ??
     (await fetchBitget('BTCUSDT')) ??
     (await fetchBybit('BTCUSDT')) ??
-    (await fetchCoinGecko('BTC')) ??
-    (await fetchPyth(connection, BTC_USD_PUSH_FEED_ACCOUNT, BTC_USD_FEED_ID_HEX))
+    (await fetchCoinGecko('BTC'))
   );
 }
 
