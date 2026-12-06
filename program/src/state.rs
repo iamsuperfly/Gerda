@@ -270,27 +270,56 @@ pub const AGGREGATE_MAX_LIABILITY_BASE: u64 = 150_000_000; // 150 USDC
 /// to 18M, BTC 25 to 28M. Older series ids have no sibling
 /// markets created by the keeper, so they price from their own
 /// market only.
+///
+/// NOTE, 6 Dec 2026: do not compute the base as
+/// (id / 1_000_000) * 1_000_000. The current toolchain lowers
+/// that multiply-back to a mod64 instruction, and the devnet
+/// loader rejects the program for it (sbpf_version required
+/// by the executable which are not enabled). Matching on the
+/// quotient keeps only a division, which the loader accepts.
 pub fn series_for_market_id(id: u64) -> Option<[(u64, i64); 4]> {
-    let base = (id / 1_000_000) * 1_000_000;
-    match base {
-        5_000_000 | 6_000_000 | 7_000_000 | 8_000_000 => Some([
+    match id / 1_000_000 {
+        5 | 6 | 7 | 8 => Some([
             (5_000_000, 1800),
             (6_000_000, 3600),
             (7_000_000, 14400),
             (8_000_000, 86400),
         ]),
-        15_000_000 | 16_000_000 | 17_000_000 | 18_000_000 => Some([
+        15 | 16 | 17 | 18 => Some([
             (15_000_000, 1800),
             (16_000_000, 3600),
             (17_000_000, 14400),
             (18_000_000, 86400),
         ]),
-        25_000_000 | 26_000_000 | 27_000_000 | 28_000_000 => Some([
+        25 | 26 | 27 | 28 => Some([
             (25_000_000, 1800),
             (26_000_000, 3600),
             (27_000_000, 14400),
             (28_000_000, 86400),
         ]),
+        _ => None,
+    }
+}
+
+/// The series base (the million block) a market id belongs
+/// to: 5,000,000 for SOL 30m, 6,000,000 for SOL 1h, and so
+/// on. The base is a literal per quotient, never
+/// (id / 1_000_000) * 1_000_000, for the same mod64 reason
+/// as series_for_market_id above.
+pub fn series_base_for_market_id(id: u64) -> Option<u64> {
+    match id / 1_000_000 {
+        5 => Some(5_000_000),
+        6 => Some(6_000_000),
+        7 => Some(7_000_000),
+        8 => Some(8_000_000),
+        15 => Some(15_000_000),
+        16 => Some(16_000_000),
+        17 => Some(17_000_000),
+        18 => Some(18_000_000),
+        25 => Some(25_000_000),
+        26 => Some(26_000_000),
+        27 => Some(27_000_000),
+        28 => Some(28_000_000),
         _ => None,
     }
 }
@@ -306,7 +335,7 @@ pub fn sibling_market_ids(id: u64, clock_unix: i64) -> Vec<u64> {
     let Some(series) = series_for_market_id(id) else {
         return Vec::new();
     };
-    let base = (id / 1_000_000) * 1_000_000;
+    let base = series_base_for_market_id(id).unwrap_or(0);
     series
         .iter()
         .filter(|(b, _)| *b != base)
