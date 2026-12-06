@@ -2243,7 +2243,7 @@ export default function App() {
     ? `${asset} $${livePrice.priceUsd.toFixed(2)}${pctText ? ` (${pctText})` : ''} ◆ YES ${house ? `${formatOdds(house.yesOdds)} (${formatImpliedPct(house.yesProb)})` : '-'} ◆ NO ${house ? `${formatOdds(house.noOdds)} (${formatImpliedPct(house.noProb)})` : '-'} ◆ OPENING PRICE ${threshold !== null ? formatThresholdUsd(asset, threshold) : '?'} ◆ CLOSES IN ${formatTimeLeft(timeLeft)} ◆ `
     : `${priceError || `LOADING LIVE ${asset} PRICE`} ◆ `;
   const tapeLive = tapeLiveOnce + tapeLiveOnce;
-  const tapeBrandOnce = 'GERDA ◆ EVERY PRICE LEAVES A TRAIL ◆ SOL ◆ ETH ◆ BTC ◆ FIRST PRICE AT CLOSE ◆ SETTLED ON CHAIN ◆ ';
+  const tapeBrandOnce = 'GERDA ◆ SOL ◆ ETH ◆ BTC ◆ FIRST PRICE AT CLOSE ◆ SETTLED ON CHAIN ◆ ';
   const tapeBrand = tapeBrandOnce + tapeBrandOnce;
 
   // A multi slip with no picks is a broken save, never show
@@ -2713,7 +2713,7 @@ export default function App() {
         )}
       </div>
 
-      <h1 className="hero">{displayQuestion} <em>Every price leaves a trail.</em></h1>
+      <h1 className="hero">{displayQuestion}</h1>
 
       <div className="tape-cross" aria-hidden="true">
         <div className="tape-strip tape-a"><span>{tapeLive}{tapeLive}</span></div>
