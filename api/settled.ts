@@ -8,12 +8,16 @@
 //
 // Public, no auth: it returns only the earliest recorded locked odds
 // per side for each market id asked about, an aggregate, never a
-// wallet, a stake, or any personal bet history. The settlement truth
-// itself, winner, close price, threshold, comes from the chain, read
-// by the browser straight from the market accounts, so this endpoint
-// only adds the odds that were offered, which the chain does not
-// store. The earliest bet on each side is the closest record to the
-// odds at open. A market nobody bet on has no odds recorded.
+// wallet, a stake, or any personal bet history. The odds come from
+// two tables: single bets in bets, and multi slip legs in
+// multi_legs. A leg in a slip is a real bet on its market, so a
+// market bet on only through a slip still shows the odds it was
+// offered. The settlement truth itself, winner, close price,
+// threshold, comes from the chain, read by the browser straight
+// from the market accounts, so this endpoint only adds the odds
+// that were offered, which the chain does not store. The earliest
+// bet on each side is the closest record to the odds at open.
+// A market nobody bet on has no odds recorded.
 //
 // POST with a JSON body { marketIds: number[] }, at most 50 ids.
 // Returns { odds: { [marketId]: { yesOddsMilli: number | null,
@@ -79,19 +83,26 @@ export default async function handler(req: any, res: any): Promise<void> {
     if (!clean.includes(v)) clean.push(v);
   }
   try {
-    const rows = await sb(
-      `bets?market_id=in.(${clean.join(',')})&select=market_id,side,locked_odds_milli,created_at&order=created_at.asc&limit=1000`,
-    );
+    const [singleRows, multiRows] = await Promise.all([
+      sb(
+        `bets?market_id=in.(${clean.join(',')})&select=market_id,side,locked_odds_milli,created_at&order=created_at.asc&limit=1000`,
+      ).catch(() => []),
+      sb(
+        `multi_legs?market_id=in.(${clean.join(',')})&select=market_id,side,locked_odds_milli,created_at&order=created_at.asc&limit=1000`,
+      ).catch(() => []),
+    ]);
     const odds: Record<string, { yesOddsMilli: number | null; noOddsMilli: number | null }> = {};
     for (const id of clean) odds[String(id)] = { yesOddsMilli: null, noOddsMilli: null };
-    if (Array.isArray(rows)) {
-      for (const row of rows) {
-        const entry = odds[String(row.market_id)];
-        if (!entry) continue;
-        if (typeof row.locked_odds_milli !== 'number' || row.locked_odds_milli <= 0) continue;
-        if (row.side === 1 && entry.yesOddsMilli === null) entry.yesOddsMilli = row.locked_odds_milli;
-        if (row.side === 2 && entry.noOddsMilli === null) entry.noOddsMilli = row.locked_odds_milli;
-      }
+    const rows = [
+      ...(Array.isArray(singleRows) ? singleRows : []),
+      ...(Array.isArray(multiRows) ? multiRows : []),
+    ].sort((a, b) => String(a.created_at || '').localeCompare(String(b.created_at || '')));
+    for (const row of rows) {
+      const entry = odds[String(row.market_id)];
+      if (!entry) continue;
+      if (typeof row.locked_odds_milli !== 'number' || row.locked_odds_milli <= 0) continue;
+      if (row.side === 1 && entry.yesOddsMilli === null) entry.yesOddsMilli = row.locked_odds_milli;
+      if (row.side === 2 && entry.noOddsMilli === null) entry.noOddsMilli = row.locked_odds_milli;
     }
     json(res, 200, { odds });
   } catch (e) {
