@@ -42,7 +42,7 @@ Gerda turns it into three steps:
 2. **Bet Yes or No**, devnet USDC only. Odds are fixed at bet time, payout is stake times odds, capped at 100 USDC.
 3. **Claim your winnings**, Gerda pays winners stake times their locked odds. The Pyth oracle settles it, nobody resolves by hand.
 
-Solana makes this practical: fees are tiny, settlement is fast, and a market works with just two people, because the house takes the other side of every bet instead of trading against an AMM.
+Solana makes this practical: fees are tiny, settlement is fast, and a market works with just two people, because Gerda takes the other side of every bet instead of trading against an AMM.
 
 ---
 
@@ -53,7 +53,7 @@ Solana makes this practical: fees are tiny, settlement is fast, and a market wor
 | **Pick** | Choose 30m, 1h, 4h or 1d. The market for that time is already live. | No, read only |
 | **Bet** | Bet devnet USDC on Yes or No. One position per bettor per market, one side only. | Yes, `PlaceBet` |
 | **Resolve** | Anyone can settle it, using the first Pyth price published at or after close. The keeper fetches that update from Hermes and posts it on chain, and the program only accepts the update whose previous publish time is before close and whose publish time is at or after close, so no one can pick a favourable price. No human picks the price. | Yes, `Resolve` |
-| **Claim** | Gerda pays winners stake times their locked odds, capped at 100 USDC. Losers get nothing back. If nobody bet on the winning side, the house keeps every stake. | Yes, `Claim` |
+| **Claim** | Gerda pays winners stake times their locked odds, capped at 100 USDC. Losers get nothing back. If nobody bet on the winning side, the pool keeps every stake. | Yes, `Claim` |
 | **Cancel** | If that price cannot be fetched, the market stays open until the grace deadline, then anyone can cancel after 7 days and every bettor gets a full refund by claiming. A bettor who does nothing keeps the refund waiting on their position, nothing is paid automatically, they claim it when they come back. | Yes, `CancelStale` |
 
 If the Pyth price is not Fully verified, or its confidence is above 1%, Resolve fails and the market stays open until the grace period ends.
@@ -66,7 +66,7 @@ Settlement, the first update at or after close, pull route, 6 Dec 2026: Resolve 
 
 - **Tiny fees**, a bet costs cents in devnet SOL, not dollars in ETH.
 - **Fast settlement**, markets close and resolve in minutes, not days.
-- **No AMM needed**, the house takes the other side of every bet, so a market works with two people, no market maker.
+- **No AMM needed**, Gerda takes the other side of every bet, so a market works with two people, no market maker.
 - **Same tooling**, Rust, Solana CLI, Phantom and Solflare all work without modification.
 
 ---
@@ -113,8 +113,8 @@ Settlement, the first update at or after close, pull route, 6 Dec 2026: Resolve 
 
 The price is lognormal around the live Pyth price. p_yes = Phi(ln(price / opening price) / sigma_tau), where sigma_tau = sigma_hourly x sqrt(tau / 3600) and tau is the seconds left, floored at 30 seconds.
 Sigma is keeper computed realised vol, 25 percent 60 minute plus 75 percent 7 day, clamped 0.5 to 2.0 percent per hour, stored on the market at creation. The hardcoded fallback is SOL 3.0 percent, ETH 1.0 percent, BTC 0.8 percent per hour.
-Inventory skew moves the odds from the capped liability owed on each side, weight 0.35, scale 50 USDC. The skew reads the aggregate book for the asset, summed across all four open markets of that asset, so a pile on across durations shortens the odds on every duration of that asset. The side the house owes most on shortens.
-Aggregate exposure cap, fix 3, 5 Dec 2026: total capped payout owed on one side of one asset, summed across all four open markets of that asset, at most 150 USDC. When the cap binds the bet is refused and the page says the house limit is reached, the market stays open for bets on the other side. 150 USDC is about 11 percent of the payout pool, 1357.84 USDC at 22:05 WAT 5 Dec 2026, so the worst case across all three assets is 450 USDC, a third of the pool.
+Inventory skew moves the odds from the capped liability owed on each side, weight 0.35, scale 50 USDC. The skew reads the aggregate book for the asset, summed across all four open markets of that asset, so a pile on across durations shortens the odds on every duration of that asset. The side Gerda owes most on shortens.
+Aggregate exposure cap, fix 3, 5 Dec 2026: total capped payout owed on one side of one asset, summed across all four open markets of that asset, at most 150 USDC. When the cap binds the bet is refused and the page says the payout limit is reached, the market stays open for bets on the other side. 150 USDC is about 11 percent of the payout pool, 1357.84 USDC at 22:05 WAT 5 Dec 2026, so the worst case across all three assets is 450 USDC, a third of the pool.
 Overround is 5 percent. Odds are clamped 1.01x to 50.00x and locked on chain at bet time.
 Payout is min(stake x locked odds, 100 USDC). The program recomputes the odds, PlaceBet takes only side and amount, no odds argument, so no caller can set their own odds.
 A single bet and a multi slip both cap the useful stake at 100 divided by the odds, so a stake above the cap is wasted. At 36.96x the max single stake is 2.71 USDC.

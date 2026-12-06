@@ -1701,7 +1701,7 @@ export default function App() {
           if (count === 0) continue;
           const aggSide = side === SIDE_YES ? agg.yes : agg.no;
           if (aggregateCapBlocks(aggSide, slipCapped * count)) {
-            aggBlockedText = `House limit reached on ${side === SIDE_YES ? 'Yes' : 'No'} for ${assetKey}: ${aggSide.toFixed(2)} USDC already owed across the ${assetKey} markets, cap ${AGGREGATE_MAX_LIABILITY_USDC} USDC. Remove a ${assetKey} pick on that side, or lower the stake.`;
+            aggBlockedText = `Payout limit reached on ${side === SIDE_YES ? 'Yes' : 'No'} for ${assetKey}: ${aggSide.toFixed(2)} USDC already owed across the ${assetKey} markets, cap ${AGGREGATE_MAX_LIABILITY_USDC} USDC. Remove a ${assetKey} pick on that side, or lower the stake.`;
             break;
           }
         }
@@ -1922,7 +1922,7 @@ export default function App() {
   function plainTxError(err: unknown): string {
     const text = err instanceof Error ? `${err.message} ${err.name}` : String(err);
     if (/0x15|Custom: 21|HouseLiabilityExceeded/i.test(text)) {
-      return 'That bet would pay more than the house allows on that market. Try a smaller stake, a different pick, or a longer market.';
+      return 'That bet would pay more than the payout limit allows on that market. Try a smaller stake, a different pick, or a longer market.';
     }
     if (/0x16|Custom: 22|PoolInsufficient/i.test(text)) {
       return 'Gerda cannot pay that win right now. Try a smaller stake.';
@@ -2178,7 +2178,7 @@ export default function App() {
     betAmountNum > 0 &&
     aggregateCapBlocks(aggCapSideUsdc, singlePayout);
   const aggCapText = aggCapBlocked
-    ? `House limit reached on ${betSide === SIDE_YES ? 'Yes' : 'No'} for ${marketAsset}: ${aggCapSideUsdc.toFixed(2)} USDC already owed across the ${marketAsset} markets, cap ${AGGREGATE_MAX_LIABILITY_USDC} USDC. Try the other side, or a smaller stake.`
+    ? `Payout limit reached on ${betSide === SIDE_YES ? 'Yes' : 'No'} for ${marketAsset}: ${aggCapSideUsdc.toFixed(2)} USDC already owed across the ${marketAsset} markets, cap ${AGGREGATE_MAX_LIABILITY_USDC} USDC. Try the other side, or a smaller stake.`
     : null;
   // Claim only pays a winner, or a refund when no one bet on the
   // winning side. A lost bet claims nothing, so its Claim button
