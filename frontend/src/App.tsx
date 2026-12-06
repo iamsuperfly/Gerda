@@ -2235,7 +2235,7 @@ export default function App() {
     slipStakeOk &&
     !busy;
   const tapeText = livePrice
-    ? `${asset} $${livePrice.priceUsd.toFixed(2)}${pctText ? ` (${pctText})` : ''}  |  YES ${house ? `${formatOdds(house.yesOdds)} (${formatImpliedPct(house.yesProb)})` : '-'}  |  NO ${house ? `${formatOdds(house.noOdds)} (${formatImpliedPct(house.noProb)})` : '-'}  |  THRESHOLD ${threshold !== null ? formatThresholdUsd(asset, threshold) : '?'}  |  CLOSES IN ${formatTimeLeft(timeLeft)}  |  `
+    ? `${asset} $${livePrice.priceUsd.toFixed(2)}${pctText ? ` (${pctText})` : ''}  |  YES ${house ? `${formatOdds(house.yesOdds)} (${formatImpliedPct(house.yesProb)})` : '-'}  |  NO ${house ? `${formatOdds(house.noOdds)} (${formatImpliedPct(house.noProb)})` : '-'}  |  OPENING PRICE ${threshold !== null ? formatThresholdUsd(asset, threshold) : '?'}  |  CLOSES IN ${formatTimeLeft(timeLeft)}  |  `
     : `${priceError || `LOADING LIVE ${asset} PRICE`}  |  `;
 
   // A multi slip with no picks is a broken save, never show
@@ -2436,7 +2436,7 @@ export default function App() {
             return (
               <div key={prev.address.toBase58()} style={{ borderTop: '1px solid #333', paddingTop: 12, marginTop: 12 }}>
                 <h3 style={{ marginBottom: 4 }}>{prev.question}</h3>
-                <p>Closed: {new Date(Number(prev.closeTs) * 1000).toLocaleString()} · Threshold: {microUsdToUsd(prev.thresholdMicroUsd)}</p>
+                <p>Closed: {new Date(Number(prev.closeTs) * 1000).toLocaleString()} · Opening price: {microUsdToUsd(prev.thresholdMicroUsd)}</p>
                 <p>Your bet: {prevPos.side === SIDE_YES ? 'Yes' : 'No'} {prevStake.toFixed(2)} USDC{prevOdds !== null ? ` at ${formatOdds(prevOdds)}` : ''}</p>
                 {prevCashedOut ? (
                   <p>Result: you cashed out{row.cashout_usdc !== null && row.cashout_usdc !== undefined ? ` for ${row.cashout_usdc.toFixed(2)} USDC` : ''}.</p>
@@ -2799,7 +2799,7 @@ export default function App() {
           <div className="price price-loading">Loading price</div>
         )}
         <p className="meta">{livePrice ? (livePrice.source === 'Pyth' ? `Source: Pyth, updated ${livePrice.ageSeconds}s ago` : `Source: ${livePrice.source}, preview priced from ${livePrice.source}, not Pyth`) : (priceError || 'Loading live price, retrying every 10 seconds.')}</p>
-        <p style={{ fontFamily: 'Georgia, serif', margin: '10px 0 0' }}>{displayQuestion}{threshold !== null ? ` Threshold ${formatThresholdUsd(asset, threshold)}.` : ''} <button className="info-btn" type="button" aria-label="What strictly above means" aria-expanded={infoOpen('strictlyAbove')} onClick={() => toggleInfo('strictlyAbove')}>i</button></p>
+        <p style={{ fontFamily: 'Georgia, serif', margin: '10px 0 0' }}>{displayQuestion}{threshold !== null ? ` Opening price ${formatThresholdUsd(asset, threshold)}.` : ''} <button className="info-btn" type="button" aria-label="What strictly above means" aria-expanded={infoOpen('strictlyAbove')} onClick={() => toggleInfo('strictlyAbove')}>i</button></p>
         {infoOpen('strictlyAbove') && (
           <div className="info-panel">
             <p>Strictly above means Yes wins.</p>
@@ -2840,7 +2840,7 @@ export default function App() {
       </section>
 
       <div className="counters">
-        <div className="counter"><div className="big">{threshold !== null ? formatThresholdUsd(asset, threshold) : '...'}</div><div className="lbl">Threshold</div></div>
+        <div className="counter"><div className="big">{threshold !== null ? formatThresholdUsd(asset, threshold) : '...'}</div><div className="lbl">Opening price</div></div>
         <div className="counter"><div className="big">{house ? formatOdds(house.yesOdds) : '...'}</div><div className="lbl">Yes odds · {house ? formatImpliedPct(house.yesProb) : '...'}</div></div>
         <div className="counter"><div className="big">{house ? formatOdds(house.noOdds) : '...'}</div><div className="lbl">No odds · {house ? formatImpliedPct(house.noProb) : '...'}</div></div>
         <div className="counter"><div className="big">{formatTimeLeft(timeLeft)}</div><div className="lbl">Time left</div></div>
@@ -2853,7 +2853,7 @@ export default function App() {
         {!market && (
           <div>
             <h3 style={{ marginBottom: 4 }}>{previewQuestion}</h3>
-            <p>Threshold: {previewThreshold !== null ? `$${previewThreshold}` : 'set from the live price when it loads'} · Closes: {formatCloseDateTime(seriesClose)}</p>
+            <p>Opening price: {previewThreshold !== null ? `$${previewThreshold}` : 'set from the live price when it loads'} · Closes: {formatCloseDateTime(seriesClose)}</p>
             <p>Yes pays {house ? formatOdds(house.yesOdds) : '...'} ({house ? formatImpliedPct(house.yesProb) : '...'}) · No pays {house ? formatOdds(house.noOdds) : '...'} ({house ? formatImpliedPct(house.noProb) : '...'}). <button className="info-btn" type="button" aria-label="How odds and settlement work" aria-expanded={infoOpen('odds')} onClick={() => toggleInfo('odds')}>i</button></p>
             {infoOpen('odds') && (
               <div className="info-panel">
@@ -2872,7 +2872,7 @@ export default function App() {
         {market && (
           <div>
             <h3 style={{ marginBottom: 4 }}>{market.question}</h3>
-            <p>Status: {STATUS_LABEL[market.status] ?? 'Unknown'} · Threshold: {formatThresholdUsd(marketAsset, Number(market.thresholdMicroUsd) / 1000000)} · Closes: {formatCloseDateTime(Number(market.closeTs))}</p>
+            <p>Status: {STATUS_LABEL[market.status] ?? 'Unknown'} · Opening price: {formatThresholdUsd(marketAsset, Number(market.thresholdMicroUsd) / 1000000)} · Closes: {formatCloseDateTime(Number(market.closeTs))}</p>
             <p>Yes pays {house ? formatOdds(house.yesOdds) : '...'} ({house ? formatImpliedPct(house.yesProb) : '...'}) · No pays {house ? formatOdds(house.noOdds) : '...'} ({house ? formatImpliedPct(house.noProb) : '...'}). <button className="info-btn" type="button" aria-label="How odds and settlement work" aria-expanded={infoOpen('odds')} onClick={() => toggleInfo('odds')}>i</button></p>
             {infoOpen('odds') && (
               <div className="info-panel">
@@ -3131,7 +3131,7 @@ export default function App() {
               const o = settledOdds[m.marketId];
               return (
                 <p key={m.address}>
-                  {m.asset} {m.label} · closed {formatCloseDateTime(m.closeTs)} · threshold {formatThresholdUsd(m.asset, m.thresholdUsd)} · close price ${m.resolvedPriceUsd.toFixed(2)} · {m.winningSide === SIDE_YES ? 'Yes' : 'No'} won
+                  {m.asset} {m.label} · closed {formatCloseDateTime(m.closeTs)} · opening price {formatThresholdUsd(m.asset, m.thresholdUsd)} · close price ${m.resolvedPriceUsd.toFixed(2)} · {m.winningSide === SIDE_YES ? 'Yes' : 'No'} won
                   {o && (o.yes !== null || o.no !== null)
                     ? ` · odds offered Yes ${o.yes !== null ? formatOdds(o.yes) : '-'} · No ${o.no !== null ? formatOdds(o.no) : '-'}`
                     : ' · no bets recorded, no odds offered'}
