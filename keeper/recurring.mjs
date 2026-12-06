@@ -507,57 +507,66 @@ async function settleOnlyPass(connection, keeper, dryRun) {
     log({ mode: 'settle-only', action: 'no market closed in the last 45 seconds, nothing to settle' });
     return;
   }
-  // Wait once per feed and close time, in parallel. The three
-  // feeds publish on their own schedules, so waiting for them
-  // one after another would eat the budget.
+  // Settle phase, 6 Dec 2026, per-feed, same fix as the full
+  // pass after the 05:00 close: waiting for all feeds first,
+  // then sending, held the SOL and BTC resolves behind the
+  // slow ETH wait at the 06:00 close, so the settle job sent
+  // nothing and the 5 minute pass settled them 51 seconds
+  // after close. The program reads the price account as it
+  // stands when the Resolve lands, not the price the keeper
+  // waited for, so a Resolve must go out promptly after its
+  // own feed is ready. Each feed now runs its own task:
+  // wait, then immediately check its own markets and send
+  // its own resolves, all feed tasks in parallel. A slow
+  // feed can no longer delay another feed's Resolve. Sends
+  // go out in parallel and one batched sweep confirms them.
+  // This replaces the earlier parallel-wait version, which
+  // still held every Resolve until the slowest feed had been
+  // waited for.
   const waitKeys = [...new Map(fresh.map((f) => [`${f.series.feedAccount.toBase58()}:${f.prevClose}`, { feedAccount: f.series.feedAccount, feedIdHex: f.series.feedIdHex, closeTs: f.prevClose }])).values()];
-  const feedReady = new Map();
-  await Promise.all(waitKeys.map(async (w) => {
-    const result = await waitForFreshPythPrice(connection, w.closeTs, w.feedAccount, w.feedIdHex, SETTLE_WAIT_POLLS, SETTLE_WAIT_MS);
-    feedReady.set(`${w.feedAccount.toBase58()}:${w.closeTs}`, result);
-    log({ mode: 'settle-only', action: 'pyth wait done', feed: w.feedAccount.toBase58(), closeTs: w.closeTs, result });
-  }));
-  const toResolve = [];
-  for (const f of fresh) {
-    const ready = feedReady.get(`${f.series.feedAccount.toBase58()}:${f.prevClose}`);
-    if (ready === 'missed') {
-      log({ mode: 'settle-only', series: f.series.label, asset: f.series.asset, id: f.prevId, action: 'resolve skipped, the first price after close has already passed, market cannot settle now' });
-      continue;
-    }
-    if (ready !== 'ready') {
-      log({ mode: 'settle-only', series: f.series.label, asset: f.series.asset, id: f.prevId, action: 'resolve skipped, closing price not ready yet' });
-      continue;
-    }
-    const prevInfo = await connection.getAccountInfo(f.prevMarket);
-    if (!prevInfo) {
-      log({ mode: 'settle-only', series: f.series.label, asset: f.series.asset, id: f.prevId, action: 'previous market does not exist, nothing to settle' });
-      continue;
-    }
-    const prev = decodeMarket(prevInfo.data);
-    if (prev.status !== 0) {
-      log({ mode: 'settle-only', series: f.series.label, asset: f.series.asset, id: f.prevId, action: 'previous market already settled', status: prev.status });
-      continue;
-    }
-    toResolve.push(f);
-  }
-  if (dryRun) {
-    for (const f of toResolve) log({ mode: 'settle-only', series: f.series.label, asset: f.series.asset, id: f.prevId, action: 'would resolve', dryRun: true });
-    return;
-  }
-  // Send every ready Resolve in parallel, then confirm them in
-  // one batched sweep, so a midnight run with 12 resolves still
-  // finishes fast.
   const sent = [];
-  await Promise.all(toResolve.map(async (f) => {
-    try {
-      const tx = new Transaction().add(resolveIx(keeper.publicKey, f.prevMarket, f.series.feedAccount));
-      const sig = await connection.sendTransaction(tx, [keeper]);
-      sent.push({ ...f, signature: sig });
-      log({ mode: 'settle-only', series: f.series.label, asset: f.series.asset, id: f.prevId, action: 'resolve sent', signature: sig });
-    } catch (e) {
-      log({ mode: 'settle-only', series: f.series.label, asset: f.series.asset, id: f.prevId, action: 'resolve failed', error: String(e && e.message ? e.message : e) });
+  await Promise.all(waitKeys.map(async (w) => {
+    const key = `${w.feedAccount.toBase58()}:${w.closeTs}`;
+    const group = fresh.filter((f) => `${f.series.feedAccount.toBase58()}:${f.prevClose}` === key);
+    const result = await waitForFreshPythPrice(connection, w.closeTs, w.feedAccount, w.feedIdHex, SETTLE_WAIT_POLLS, SETTLE_WAIT_MS);
+    log({ mode: 'settle-only', action: 'pyth wait done', feed: w.feedAccount.toBase58(), closeTs: w.closeTs, result });
+    if (result === 'missed') {
+      for (const f of group) log({ mode: 'settle-only', series: f.series.label, asset: f.series.asset, id: f.prevId, action: 'resolve skipped, the first price after close has already passed, market cannot settle now' });
+      return;
     }
+    if (result !== 'ready') {
+      for (const f of group) log({ mode: 'settle-only', series: f.series.label, asset: f.series.asset, id: f.prevId, action: 'resolve skipped, closing price not ready yet' });
+      return;
+    }
+    await Promise.all(group.map(async (f) => {
+      const prevInfo = await connection.getAccountInfo(f.prevMarket);
+      if (!prevInfo) {
+        log({ mode: 'settle-only', series: f.series.label, asset: f.series.asset, id: f.prevId, action: 'previous market does not exist, nothing to settle' });
+        return;
+      }
+      const prev = decodeMarket(prevInfo.data);
+      if (prev.status !== 0) {
+        log({ mode: 'settle-only', series: f.series.label, asset: f.series.asset, id: f.prevId, action: 'previous market already settled', status: prev.status });
+        return;
+      }
+      if (dryRun) {
+        log({ mode: 'settle-only', series: f.series.label, asset: f.series.asset, id: f.prevId, action: 'would resolve', dryRun: true });
+        return;
+      }
+      try {
+        const tx = new Transaction().add(resolveIx(keeper.publicKey, f.prevMarket, f.series.feedAccount));
+        const sig = await connection.sendTransaction(tx, [keeper]);
+        sent.push({ ...f, signature: sig });
+        log({ mode: 'settle-only', series: f.series.label, asset: f.series.asset, id: f.prevId, action: 'resolve sent', signature: sig });
+      } catch (e) {
+        log({ mode: 'settle-only', series: f.series.label, asset: f.series.asset, id: f.prevId, action: 'resolve failed', error: String(e && e.message ? e.message : e) });
+      }
+    }));
   }));
+  if (dryRun) return;
+  // Confirm the sent Resolves in one batched sweep. A sent
+  // but unconfirmed Resolve is pending, not a failure: the
+  // next pass sees the market on chain.
   let remaining = sent.map((s) => s.signature);
   const failedSigs = new Set();
   const confirmDeadline = Date.now() + 8000;

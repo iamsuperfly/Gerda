@@ -602,56 +602,64 @@ export default async function handler(req: any, res: any): Promise<void> {
         json(res, 200, { ok: true, mode: 'settle', keeper: 'set', created, resolved, skipped, pending, errors, logs, elapsedMs: Date.now() - startedAt });
         return;
       }
-      // Wait once per feed and close time, in parallel. The
-      // three feeds publish on their own schedules, so waiting
-      // for them one after another would eat the budget.
+      // Settle phase, 6 Dec 2026, per-feed, same fix as the full
+      // pass after the 05:00 close: waiting for all feeds first,
+      // then sending, held the SOL and BTC resolves behind the
+      // slow ETH wait at the 06:00 close, so the settle job sent
+      // nothing and the 5 minute pass settled them 51 seconds
+      // after close. The program reads the price account as it
+      // stands when the Resolve lands, not the price the keeper
+      // waited for, so a Resolve must go out promptly after its
+      // own feed is ready. Each feed now runs its own task:
+      // wait, then immediately check its own markets and send
+      // its own resolves, all feed tasks in parallel. A slow
+      // feed can no longer delay another feed's Resolve. Sends
+      // go out in parallel and one batched sweep confirms them,
+      // same as the full pass. This replaces the earlier
+      // parallel-wait version, which still held every Resolve
+      // until the slowest feed had been waited for.
       const waitKeys = [...new Map(fresh.map((f) => [`${f.series.feedAccount.toBase58()}:${f.prevClose}`, { feedAccount: f.series.feedAccount, feedIdHex: f.series.feedIdHex, closeTs: f.prevClose }])).values()];
-      const feedReady = new Map<string, string>();
-      await Promise.all(waitKeys.map(async (w) => {
-        const result = await waitForFreshPythPrice(connection, w.closeTs, w.feedAccount, w.feedIdHex, SETTLE_WAIT_POLLS, SETTLE_WAIT_MS);
-        feedReady.set(`${w.feedAccount.toBase58()}:${w.closeTs}`, result);
-        log({ mode: 'settle', action: 'pyth wait done', feed: w.feedAccount.toBase58(), closeTs: w.closeTs, result });
-      }));
-      // Check each fresh market on chain, then send every ready
-      // Resolve in parallel and confirm them in one batched
-      // sweep, so a midnight run with 12 resolves still fits
-      // the 25 second budget.
-      const toResolve: Array<{ series: any; prevId: number; prevClose: number; prevMarket: PublicKey }> = [];
-      for (const f of fresh) {
-        const ready = feedReady.get(`${f.series.feedAccount.toBase58()}:${f.prevClose}`);
-        if (ready === 'missed') {
-          log({ series: f.series.label, asset: f.series.asset, id: f.prevId, action: 'resolve skipped, the first price after close has already passed, market cannot settle now' });
-          skipped.push({ series: f.series.label, asset: f.series.asset, id: f.prevId, action: 'resolve skipped, the first price after close has already passed' });
-          continue;
-        }
-        if (ready !== 'ready') {
-          log({ series: f.series.label, asset: f.series.asset, id: f.prevId, action: 'resolve skipped, closing price not ready yet, next pass retries' });
-          skipped.push({ series: f.series.label, asset: f.series.asset, id: f.prevId, action: 'resolve skipped, closing price not ready yet' });
-          continue;
-        }
-        const prevInfo = await connection.getAccountInfo(f.prevMarket);
-        if (!prevInfo) {
-          log({ series: f.series.label, asset: f.series.asset, id: f.prevId, action: 'previous market does not exist, nothing to settle' });
-          continue;
-        }
-        const prev = decodeMarket(prevInfo.data);
-        if (prev.status !== 0) {
-          log({ series: f.series.label, asset: f.series.asset, id: f.prevId, action: 'previous market already settled', status: prev.status });
-          continue;
-        }
-        toResolve.push(f);
-      }
       const sent: Array<{ series: any; prevId: number; prevMarket: PublicKey; signature: string }> = [];
-      await Promise.all(toResolve.map(async (f) => {
-        try {
-          const tx = new Transaction().add(resolveIx(keeper.publicKey, f.prevMarket, f.series.feedAccount));
-          const sig = await connection.sendTransaction(tx, [keeper]);
-          sent.push({ series: f.series, prevId: f.prevId, prevMarket: f.prevMarket, signature: sig });
-          log({ series: f.series.label, asset: f.series.asset, id: f.prevId, action: 'resolve sent', signature: sig });
-        } catch (e: any) {
-          errors.push(`Resolve ${f.series.label} ${f.prevId}: ${e.message}`);
-          log({ series: f.series.label, asset: f.series.asset, id: f.prevId, action: 'resolve failed', error: String(e.message) });
+      await Promise.all(waitKeys.map(async (w) => {
+        const key = `${w.feedAccount.toBase58()}:${w.closeTs}`;
+        const group = fresh.filter((f) => `${f.series.feedAccount.toBase58()}:${f.prevClose}` === key);
+        const result = await waitForFreshPythPrice(connection, w.closeTs, w.feedAccount, w.feedIdHex, SETTLE_WAIT_POLLS, SETTLE_WAIT_MS);
+        log({ mode: 'settle', action: 'pyth wait done', feed: w.feedAccount.toBase58(), closeTs: w.closeTs, result });
+        if (result === 'missed') {
+          for (const f of group) {
+            log({ series: f.series.label, asset: f.series.asset, id: f.prevId, action: 'resolve skipped, the first price after close has already passed, market cannot settle now' });
+            skipped.push({ series: f.series.label, asset: f.series.asset, id: f.prevId, action: 'resolve skipped, the first price after close has already passed' });
+          }
+          return;
         }
+        if (result !== 'ready') {
+          for (const f of group) {
+            log({ series: f.series.label, asset: f.series.asset, id: f.prevId, action: 'resolve skipped, closing price not ready yet, next pass retries' });
+            skipped.push({ series: f.series.label, asset: f.series.asset, id: f.prevId, action: 'resolve skipped, closing price not ready yet' });
+          }
+          return;
+        }
+        await Promise.all(group.map(async (f) => {
+          const prevInfo = await connection.getAccountInfo(f.prevMarket);
+          if (!prevInfo) {
+            log({ series: f.series.label, asset: f.series.asset, id: f.prevId, action: 'previous market does not exist, nothing to settle' });
+            return;
+          }
+          const prev = decodeMarket(prevInfo.data);
+          if (prev.status !== 0) {
+            log({ series: f.series.label, asset: f.series.asset, id: f.prevId, action: 'previous market already settled', status: prev.status });
+            return;
+          }
+          try {
+            const tx = new Transaction().add(resolveIx(keeper.publicKey, f.prevMarket, f.series.feedAccount));
+            const sig = await connection.sendTransaction(tx, [keeper]);
+            sent.push({ series: f.series, prevId: f.prevId, prevMarket: f.prevMarket, signature: sig });
+            log({ series: f.series.label, asset: f.series.asset, id: f.prevId, action: 'resolve sent', signature: sig });
+          } catch (e: any) {
+            errors.push(`Resolve ${f.series.label} ${f.prevId}: ${e.message}`);
+            log({ series: f.series.label, asset: f.series.asset, id: f.prevId, action: 'resolve failed', error: String(e.message) });
+          }
+        }));
       }));
       // Batched confirm sweep. A sent but unconfirmed Resolve
       // is pending, not a failure: the next pass sees the market
