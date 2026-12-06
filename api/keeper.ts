@@ -803,60 +803,114 @@ export default async function handler(req: any, res: any): Promise<void> {
       settleCandidates.push({ series, prevId, prevClose, prevMarket });
     }
 
-    // Settle phase, 6 Dec 2026: wait for the feeds in parallel,
-    // then resolve what is ready. The old loop waited for one
-    // feed at a time, in series order SOL, ETH, BTC, so the ETH
-    // wait ate the 25 second pass budget and BTC was skipped as
-    // budget low: BTC resolved only 7 of 17 closes while its
-    // feed publishes every 2 seconds. Waiting in parallel means
-    // a slow feed can no longer starve a fast one. Resolves
-    // still go one at a time, same signer, same as before.
+    // Settle phase, 6 Dec 2026, revised after the 05:00 close:
+    // waiting for all feeds first, then resolving one at a time,
+    // stranded BTC. The BTC wait finished seconds after close,
+    // but its Resolve was sent minutes later, after the ETH wait
+    // and the SOL and ETH resolves, by which time the BTC feed
+    // account held a price published past close+90, so the
+    // program rejected all three BTC markets with
+    // SettlementWindowPassed. The program reads the price account
+    // as it stands when the Resolve lands, not the price the
+    // keeper waited for, so a Resolve must go out promptly after
+    // its own feed is ready. Each feed now runs its own task:
+    // wait, then immediately send its resolves, all feed tasks
+    // in parallel. A slow feed can no longer delay another
+    // feed's Resolve. Sends go out in parallel and one batched
+    // sweep confirms them, same as settle mode. This replaces
+    // the earlier parallel-wait version, which still held every
+    // Resolve until the slowest feed had been waited for.
     const waitKeys = [...new Map(settleCandidates.map((c) => [`${c.series.feedAccount.toBase58()}:${c.prevClose}`, { feedAccount: c.series.feedAccount, feedIdHex: c.series.feedIdHex, closeTs: c.prevClose }])).values()];
-    const feedReady = new Map<string, string>();
+    const sent: Array<{ series: any; prevId: number; prevMarket: PublicKey; signature: string }> = [];
     await Promise.all(waitKeys.map(async (w) => {
+      const key = `${w.feedAccount.toBase58()}:${w.closeTs}`;
+      const group = settleCandidates.filter((c) => `${c.series.feedAccount.toBase58()}:${c.prevClose}` === key);
       const result = await waitForFreshPythPrice(connection, w.closeTs, w.feedAccount, w.feedIdHex);
-      feedReady.set(`${w.feedAccount.toBase58()}:${w.closeTs}`, result);
       log({ action: 'pyth wait done', feed: w.feedAccount.toBase58(), closeTs: w.closeTs, result });
-    }));
-    for (const c of settleCandidates) {
-      const fresh = feedReady.get(`${c.series.feedAccount.toBase58()}:${c.prevClose}`);
-      if (fresh === 'missed') {
-        log({ series: c.series.label, id: c.prevId, action: 'resolve skipped, the first price after close has already passed, market cannot settle now' });
-        skipped.push({ series: c.series.label, id: c.prevId, action: 'resolve skipped, the first price after close has already passed' });
-        continue;
-      }
-      if (fresh !== 'ready') {
-        log({ series: c.series.label, id: c.prevId, action: 'resolve skipped, closing price not ready yet, next pass retries' });
-        skipped.push({ series: c.series.label, id: c.prevId, action: 'resolve skipped, closing price not ready yet' });
-        continue;
-      }
-      if (timeLeft() < 8000) {
-        skipped.push({ series: c.series.label, id: c.prevId, action: 'resolve skipped, pass budget low, next pass retries' });
-        continue;
-      }
-      try {
-        const tx = new Transaction().add(resolveIx(keeper.publicKey, c.prevMarket, c.series.feedAccount));
-        const sig = await sendAndConfirmHttps(connection, tx, [keeper], 'Resolve');
-        log({ series: c.series.label, id: c.prevId, action: 'resolved', signature: sig });
-        resolved.push({ series: c.series.label, asset: c.series.asset, id: c.prevId, signature: sig });
-        await refreshSupabaseBets(keeper, c.prevMarket);
-        // Multi slips with a leg on this market settle in
-        // Supabase now, not only when the owner opens /profile.
-        // Best effort, and skipped if the pass budget is low,
-        // the next pass retries it, same as the bets refresh.
-        if (timeLeft() >= 8000) {
-          await refreshSupabaseMultis(keeper, c.prevMarket);
-        } else {
-          skipped.push({ series: c.series.label, id: c.prevId, action: 'multi refresh skipped, pass budget low, next pass retries' });
+      if (result === 'missed') {
+        for (const c of group) {
+          log({ series: c.series.label, id: c.prevId, action: 'resolve skipped, the first price after close has already passed, market cannot settle now' });
+          skipped.push({ series: c.series.label, id: c.prevId, action: 'resolve skipped, the first price after close has already passed' });
         }
-      } catch (e: any) {
-        if (String(e.message).includes('not confirmed in time')) {
-          resolved.push({ series: c.series.label, asset: c.series.asset, id: c.prevId, pending: true });
-        } else {
+        return;
+      }
+      if (result !== 'ready') {
+        for (const c of group) {
+          log({ series: c.series.label, id: c.prevId, action: 'resolve skipped, closing price not ready yet, next pass retries' });
+          skipped.push({ series: c.series.label, id: c.prevId, action: 'resolve skipped, closing price not ready yet' });
+        }
+        return;
+      }
+      await Promise.all(group.map(async (c) => {
+        if (timeLeft() < 8000) {
+          skipped.push({ series: c.series.label, id: c.prevId, action: 'resolve skipped, pass budget low, next pass retries' });
+          return;
+        }
+        try {
+          const tx = new Transaction().add(resolveIx(keeper.publicKey, c.prevMarket, c.series.feedAccount));
+          const sig = await connection.sendTransaction(tx, [keeper]);
+          sent.push({ series: c.series, prevId: c.prevId, prevMarket: c.prevMarket, signature: sig });
+          log({ series: c.series.label, id: c.prevId, action: 'resolve sent', signature: sig });
+        } catch (e: any) {
           errors.push(`Resolve ${c.series.label} ${c.prevId}: ${e.message}`);
           log({ series: c.series.label, id: c.prevId, action: 'resolve failed', error: String(e.message) });
         }
+      }));
+    }));
+    // Batched confirm sweep, same shape as settle mode.
+    let remainingSigs = sent.map((s) => s.signature);
+    const failedSigs = new Set<string>();
+    const confirmDeadline = Math.min(Date.now() + 8000, startedAt + PASS_BUDGET_MS - 3000);
+    while (remainingSigs.length > 0 && Date.now() < confirmDeadline) {
+      const statuses = await connection.getSignatureStatuses(remainingSigs, { searchTransactionHistory: true });
+      const next: string[] = [];
+      for (let i = 0; i < remainingSigs.length; i++) {
+        const st = statuses?.value?.[i];
+        if (st?.confirmationStatus === 'confirmed' || st?.confirmationStatus === 'finalized') {
+          if (st.err) {
+            failedSigs.add(remainingSigs[i]);
+            const s = sent.find((x) => x.signature === remainingSigs[i]);
+            if (s) {
+              errors.push(`Resolve ${s.series.label} ${s.prevId}: failed on chain`);
+              log({ series: s.series.label, asset: s.series.asset, id: s.prevId, action: 'resolve failed on chain', signature: s.signature });
+            }
+          }
+        } else if (st?.err) {
+          failedSigs.add(remainingSigs[i]);
+          const s = sent.find((x) => x.signature === remainingSigs[i]);
+          if (s) {
+            errors.push(`Resolve ${s.series.label} ${s.prevId}: failed on chain`);
+            log({ series: s.series.label, asset: s.series.asset, id: s.prevId, action: 'resolve failed on chain', signature: s.signature });
+          }
+        } else {
+          next.push(remainingSigs[i]);
+        }
       }
+      remainingSigs = next;
+      if (remainingSigs.length > 0) await sleep(1000);
+    }
+    const confirmedSet = new Set(sent.map((s) => s.signature).filter((sig) => !remainingSigs.includes(sig) && !failedSigs.has(sig)));
+    for (const s of sent) {
+      if (failedSigs.has(s.signature)) continue;
+      if (confirmedSet.has(s.signature)) {
+        log({ series: s.series.label, asset: s.series.asset, id: s.prevId, action: 'resolved', signature: s.signature });
+        resolved.push({ series: s.series.label, asset: s.series.asset, id: s.prevId, signature: s.signature });
+      } else {
+        log({ series: s.series.label, asset: s.series.asset, id: s.prevId, action: 'resolve sent but not confirmed in time', signature: s.signature });
+        pending.push({ label: 'Resolve', series: s.series.label, asset: s.series.asset, id: s.prevId, signature: s.signature });
+        resolved.push({ series: s.series.label, asset: s.series.asset, id: s.prevId, signature: s.signature, pending: true });
+      }
+    }
+    // Supabase refreshes for the resolved markets, in parallel,
+    // best effort, only if the budget allows. A failed refresh
+    // never fails the pass.
+    if (resolved.length > 0 && timeLeft() >= 4000) {
+      await Promise.allSettled(resolved.map(async (r: any) => {
+        const s = sent.find((x) => x.prevId === r.id);
+        if (!s) return;
+        await refreshSupabaseBets(keeper, s.prevMarket);
+        await refreshSupabaseMultis(keeper, s.prevMarket);
+      }));
     }
 
     json(res, 200, {
