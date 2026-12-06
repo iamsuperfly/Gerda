@@ -2939,7 +2939,18 @@ export default function App() {
 
       {market !== null && market.status === 0 && (
         <section className="card" id="bet">
-          <h2>Place a bet</h2>
+          <h2>Place a bet <button className="info-btn" type="button" aria-label="Bet limits and multi bet slip" aria-expanded={showInfo} onClick={() => setShowInfo(!showInfo)}>i</button></h2>
+          {showInfo && (
+            <div className="info-panel">
+              {house && (
+                <p>Add a pick to your multi bet slip. One slip, several picks, one stake, all picks must win.</p>
+              )}
+              <p>Max bet {HOUSE_MAX_BET_USDC} USDC, {HOUSE_MAX_BET_LAST_MIN_USDC} USDC in the last {HOUSE_LAST_MIN_SECS} seconds before close.</p>
+              {house && selectedOdds !== null && (
+                <p>Max stake at these odds: {singleMaxStake.toFixed(2)} USDC. A win pays at most 100 USDC.</p>
+              )}
+            </div>
+          )}
           <div className="sidegrid">
             <div className="side-wrap">
               <button type="button" className={`side yes ${betSide === SIDE_YES ? '' : 'off'}`} onClick={() => setBetSide(SIDE_YES)}>YES · {house ? formatOdds(house.yesOdds) : '...'}</button>
@@ -2958,14 +2969,7 @@ export default function App() {
               <button type="button" className="btn" disabled={!publicKey || !!busy} onClick={() => addToSlip(SIDE_NO)}>
                 {slipLegs.some((l) => l.marketAddress === market.address.toBase58() && l.side === SIDE_NO) ? 'Remove No from slip' : 'Add No to slip'}
               </button>
-              <p>Add a pick to your multi bet slip. One slip, several picks, one stake, all picks must win.</p>
             </div>
-          )}
-          {(
-            <p>Max bet {HOUSE_MAX_BET_USDC} USDC, {HOUSE_MAX_BET_LAST_MIN_USDC} USDC in the last {HOUSE_LAST_MIN_SECS} seconds before close.</p>
-          )}
-          {house && selectedOdds !== null && (
-            <p>Max stake at these odds: {singleMaxStake.toFixed(2)} USDC. A win pays at most 100 USDC.</p>
           )}
           <label>Amount (USDC)</label>
           <div className="stake-row">
