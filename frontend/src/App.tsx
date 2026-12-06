@@ -2234,18 +2234,6 @@ export default function App() {
     liveSlipLegs.length <= MULTI_MAX_LEGS &&
     slipStakeOk &&
     !busy;
-  // Two crossing tape strips, CSI Labs style. Strip A carries the live
-  // market line (price, odds, opening price, time left). Strip B carries
-  // the brand and settlement lines, words already on the page: the hero
-  // tagline and the settlement rule. Each segment repeats the line twice
-  // so one segment is wider than the page and the scroll loop has no gap.
-  const tapeLiveOnce = livePrice
-    ? `${asset} $${livePrice.priceUsd.toFixed(2)}${pctText ? ` (${pctText})` : ''} ◆ YES ${house ? `${formatOdds(house.yesOdds)} (${formatImpliedPct(house.yesProb)})` : '-'} ◆ NO ${house ? `${formatOdds(house.noOdds)} (${formatImpliedPct(house.noProb)})` : '-'} ◆ OPENING PRICE ${threshold !== null ? formatThresholdUsd(asset, threshold) : '?'} ◆ CLOSES IN ${formatTimeLeft(timeLeft)} ◆ `
-    : `${priceError || `LOADING LIVE ${asset} PRICE`} ◆ `;
-  const tapeLive = tapeLiveOnce + tapeLiveOnce;
-  const tapeBrandOnce = 'GERDA ◆ SOL ◆ ETH ◆ BTC ◆ FIRST PRICE AT CLOSE ◆ SETTLED ON CHAIN ◆ ';
-  const tapeBrand = tapeBrandOnce + tapeBrandOnce;
-
   // A multi slip with no picks is a broken save, never show
   // it in My bets, no Claim or Share for a 0-pick slip.
   const visibleMultis = myMultis.filter((m) => m.row.legs.length > 0);
@@ -2714,11 +2702,6 @@ export default function App() {
       </div>
 
       <h1 className="hero">{displayQuestion}</h1>
-
-      <div className="tape-cross" aria-hidden="true">
-        <div className="tape-strip tape-a"><span>{tapeLive}{tapeLive}</span></div>
-        <div className="tape-strip tape-b"><span>{tapeBrand}{tapeBrand}</span></div>
-      </div>
 
       {sharedBetMissing && (
         <section className="card" id="shared">
