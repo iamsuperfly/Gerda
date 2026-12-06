@@ -2767,17 +2767,9 @@ export default function App() {
         ) : (
           <>{priceError || 'loading live price'}</>
         )}
-        <br />Pick a time. The next market starts at the live price when it opens. <b>{displayQuestion}</b>
       </div>
 
       <h1 className="hero">{displayQuestion} <em>Every price leaves a trail.</em></h1>
-      <p className="lede">Gerda is a yes or no prediction market. Pick a time, bet Yes or No, your odds are locked when you bet. Gerda pays winners.</p>
-
-      <div className="steps">
-        <div className="step"><div className="num">01</div><div className="t">Pick a time</div><p>30 minutes, 1 hour, 4 hours or 1 day. The next market starts at the live price when it opens.</p></div>
-        <div className="step"><div className="num">02</div><div className="t">Bet Yes or No</div><p>The odds for a new bet move with price, time and money flow. Once you bet, your odds are locked.</p></div>
-        <div className="step"><div className="num">03</div><div className="t">Claim your winnings</div><p>Winners are paid stake times their locked odds. Gerda pays winners. Losers get nothing back.</p></div>
-      </div>
 
       <div className="tape" aria-hidden="true"><span>{tapeText}{tapeText}</span></div>
 
@@ -2851,6 +2843,17 @@ export default function App() {
         )}
       </section>
 
+      <section className="pricecard">
+        <div className="lbl">LIVE {asset} PRICE</div>
+        {livePrice ? (
+          <div className="price" key={livePrice.priceUsd.toFixed(2)}>${livePrice.priceUsd.toFixed(2)}{pctText ? <span className={pctClass}> {pctText}</span> : null}</div>
+        ) : (
+          <div className="price price-loading">Loading price</div>
+        )}
+        <p className="meta">{livePrice ? (livePrice.source === 'Pyth' ? `Source: Pyth, updated ${livePrice.ageSeconds}s ago` : `Source: ${livePrice.source}, preview priced from ${livePrice.source}, not Pyth`) : (priceError || 'Loading live price, retrying every 10 seconds.')}</p>
+        <p style={{ fontFamily: 'Georgia, serif', margin: '10px 0 0' }}>{displayQuestion}{threshold !== null ? ` Threshold ${formatThresholdUsd(asset, threshold)}, strictly above means Yes wins.` : ''}</p>
+      </section>
+
       <div className="desktop-grid">
       <div className="col-main">
       <section className="card" id="pick">
@@ -2890,17 +2893,6 @@ export default function App() {
         <div className="counter"><div className="big">{formatTimeLeft(timeLeft)}</div><div className="lbl">Time left</div></div>
       </div>
 
-      <section className="pricecard">
-        <div className="lbl">LIVE {asset} PRICE</div>
-        {livePrice ? (
-          <div className="price">${livePrice.priceUsd.toFixed(2)}{pctText ? <span className={pctClass}> {pctText}</span> : null}</div>
-        ) : (
-          <div className="price price-loading">Loading price</div>
-        )}
-        <p className="meta">{livePrice ? (livePrice.source === 'Pyth' ? `Source: Pyth, updated ${livePrice.ageSeconds}s ago` : `Source: ${livePrice.source}, preview priced from ${livePrice.source}, not Pyth`) : (priceError || 'Loading live price, retrying every 10 seconds.')}</p>
-        <p style={{ fontFamily: 'Georgia, serif', margin: '10px 0 0' }}>{displayQuestion}{threshold !== null ? ` Threshold ${formatThresholdUsd(asset, threshold)}, strictly above means Yes wins.` : ''}</p>
-      </section>
-
       </div>
       <div className="col-side">
       <section className="card" id="market">
@@ -2936,8 +2928,14 @@ export default function App() {
         <section className="card" id="bet">
           <h2>Place a bet</h2>
           <div className="sidegrid">
-            <button type="button" className={`side yes ${betSide === SIDE_YES ? '' : 'off'}`} onClick={() => setBetSide(SIDE_YES)}>YES · {house ? formatOdds(house.yesOdds) : '...'}</button>
-            <button type="button" className={`side no ${betSide === SIDE_NO ? '' : 'off'}`} onClick={() => setBetSide(SIDE_NO)}>NO · {house ? formatOdds(house.noOdds) : '...'}</button>
+            <div className="side-wrap">
+              <button type="button" className={`side yes ${betSide === SIDE_YES ? '' : 'off'}`} onClick={() => setBetSide(SIDE_YES)}>YES · {house ? formatOdds(house.yesOdds) : '...'}</button>
+              <div className="side-pct">{house ? formatImpliedPct(house.yesProb) : '...'}</div>
+            </div>
+            <div className="side-wrap">
+              <button type="button" className={`side no ${betSide === SIDE_NO ? '' : 'off'}`} onClick={() => setBetSide(SIDE_NO)}>NO · {house ? formatOdds(house.noOdds) : '...'}</button>
+              <div className="side-pct">{house ? formatImpliedPct(house.noProb) : '...'}</div>
+            </div>
           </div>
           {house && (
             <div>
