@@ -373,6 +373,7 @@ export default function App() {
   // match the Gerda theme instead of the phone system menu.
   const [betsFilterOpen, setBetsFilterOpen] = useState(false);
   const [statusFilterOpen, setStatusFilterOpen] = useState(false);
+  const [showInfo, setShowInfo] = useState(false);
   // True while My bets or My multi bets are loading, so the
   // section can say Loading instead of "No bets yet" while the
   // first load is still running.
@@ -2901,7 +2902,14 @@ export default function App() {
           <div>
             <h3 style={{ marginBottom: 4 }}>{previewQuestion}</h3>
             <p>Threshold: {previewThreshold !== null ? `$${previewThreshold}` : 'set from the live price when it loads'} · Closes: {formatCloseDateTime(seriesClose)}</p>
-            <p>Yes pays {house ? formatOdds(house.yesOdds) : '...'} ({house ? formatImpliedPct(house.yesProb) : '...'} implied) · No pays {house ? formatOdds(house.noOdds) : '...'} ({house ? formatImpliedPct(house.noProb) : '...'} implied). Your odds are locked when you bet.</p>
+            <p>Yes pays {house ? formatOdds(house.yesOdds) : '...'} ({house ? formatImpliedPct(house.yesProb) : '...'} implied) · No pays {house ? formatOdds(house.noOdds) : '...'} ({house ? formatImpliedPct(house.noProb) : '...'} implied). Your odds are locked when you bet. <button className="info-btn" type="button" aria-label="How odds and settlement work" aria-expanded={showInfo} onClick={() => setShowInfo(!showInfo)}>i</button></p>
+            {showInfo && (
+              <div className="info-panel">
+                <p>Odds: priced from the live Pyth price, sigma from realised vol, 5% overround. Your odds lock when you bet.</p>
+                <p>Settlement: the first Pyth price in the pin after close settles it, 90 seconds for SOL and BTC, 360 seconds for ETH. No price in the window, the market stays open until the grace deadline, then anyone can cancel after 7 days and bettors claim a full refund.</p>
+                <p>Payout: a win pays at most 100 USDC per bet or slip.</p>
+              </div>
+            )}
             <p>{marketError || 'Showing the live preview. The market details from the chain will replace this as soon as they load.'}</p>
             {marketError && (
               <button className="btn" type="button" onClick={() => loadMarket()}>Retry now</button>
@@ -2913,7 +2921,14 @@ export default function App() {
           <div>
             <h3 style={{ marginBottom: 4 }}>{market.question}</h3>
             <p>Status: {STATUS_LABEL[market.status] ?? 'Unknown'} · Threshold: {formatThresholdUsd(marketAsset, Number(market.thresholdMicroUsd) / 1000000)} · Closes: {formatCloseDateTime(Number(market.closeTs))}</p>
-            <p>Yes pays {house ? formatOdds(house.yesOdds) : '...'} ({house ? formatImpliedPct(house.yesProb) : '...'} implied) · No pays {house ? formatOdds(house.noOdds) : '...'} ({house ? formatImpliedPct(house.noProb) : '...'} implied). Your odds are locked when you bet.</p>
+            <p>Yes pays {house ? formatOdds(house.yesOdds) : '...'} ({house ? formatImpliedPct(house.yesProb) : '...'} implied) · No pays {house ? formatOdds(house.noOdds) : '...'} ({house ? formatImpliedPct(house.noProb) : '...'} implied). Your odds are locked when you bet. <button className="info-btn" type="button" aria-label="How odds and settlement work" aria-expanded={showInfo} onClick={() => setShowInfo(!showInfo)}>i</button></p>
+            {showInfo && (
+              <div className="info-panel">
+                <p>Odds: priced from the live Pyth price, sigma from realised vol, 5% overround. Your odds lock when you bet.</p>
+                <p>Settlement: the first Pyth price in the pin after close settles it, 90 seconds for SOL and BTC, 360 seconds for ETH. No price in the window, the market stays open until the grace deadline, then anyone can cancel after 7 days and bettors claim a full refund.</p>
+                <p>Payout: a win pays at most 100 USDC per bet or slip.</p>
+              </div>
+            )}
             {market.status === 1 && (
               <p>Resolved: {market.winningSide === SIDE_YES ? 'Yes' : 'No'} won at {microUsdToUsd(market.resolvedPriceMicroUsd)}.</p>
             )}
@@ -3117,7 +3132,14 @@ export default function App() {
         <section className="card">
           <h2>Settle and claim</h2>
           <p>When the market closes, Gerda settles it, then winners can claim their winnings.</p>
-          <p>Settlement uses the first Pyth price published within the pin after close, 90 seconds for SOL and BTC, 360 seconds for ETH, because the ETH feed publishes about every 5 minutes. A price published before close is rejected, a price after the pin is rejected. If no price lands in that window, the market stays open until the grace deadline, then anyone can cancel it after 7 days and bettors claim a full refund of their stake.</p>
+          <p>Settlement uses the first Pyth price in the pin after close. <button className="info-btn" type="button" aria-label="How odds and settlement work" aria-expanded={showInfo} onClick={() => setShowInfo(!showInfo)}>i</button></p>
+          {showInfo && (
+            <div className="info-panel">
+              <p>Odds: priced from the live Pyth price, sigma from realised vol, 5% overround. Your odds lock when you bet.</p>
+              <p>Settlement: the first Pyth price in the pin after close settles it, 90 seconds for SOL and BTC, 360 seconds for ETH. No price in the window, the market stays open until the grace deadline, then anyone can cancel after 7 days and bettors claim a full refund.</p>
+              <p>Payout: a win pays at most 100 USDC per bet or slip.</p>
+            </div>
+          )}
           {canResolve && (
             <button className="btn" disabled={!publicKey || !!busy} onClick={() => resolveMarket()}>Settle</button>
           )}{' '}
