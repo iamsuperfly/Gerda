@@ -1164,97 +1164,67 @@ export default function App() {
     return () => clearInterval(t);
   }, [loadMarket]);
 
-  // Last ten settled markets, fix 4, 5 Dec 2026: previous three
-  // epochs of all twelve series, both keeper creators, read
-  // straight from the market accounts on chain, six reads at a
-  // time like the repair scan. Refreshes every 60 seconds, not
-  // every 10 like the live market, because settled results do not
-  // move between closes. The odds offered come from /api/settled
-  // afterwards, earliest recorded bet per side, and a failure
-  // there leaves the chain results on screen with the odds
-  // marked unavailable instead of hiding the list.
+  // Last ten settled markets, fix 4, 5 Dec 2026, server side
+  // since 6 Dec 2026: the browser used to read the previous
+  // three epochs of all twelve series itself, 72 market accounts
+  // one read each, and the list stayed empty in real browsers.
+  // The scan now runs in /api/settled, one Helius call for all
+  // 72 accounts, and the browser makes one fetch. Refreshes
+  // every 60 seconds, not every 10 like the live market,
+  // because settled results do not move between closes. A
+  // failure leaves the previous list on screen instead of
+  // hiding it, and the list shows settled markets even when
+  // nobody bet on them, with the odds where a bet exists.
   const loadSettledMarkets = useCallback(async () => {
     if (settledInFlight.current) return;
     settledInFlight.current = true;
-    const conn = makeConnection();
     try {
-      const nowSecs = Math.floor(Date.now() / 1000);
-      const ids: { id: number; asset: string; label: string; creator: PublicKey }[] = [];
-      for (const def of ALL_SERIES) {
-        const epoch = Math.floor(nowSecs / def.seconds);
-        for (const creator of KEEPER_CREATORS) {
-          for (let offset = 1; offset <= 3; offset += 1) {
-            ids.push({ id: def.baseId + epoch - offset, asset: def.asset, label: def.label, creator });
-          }
+      const r = await fetch('/api/settled', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: '{}',
+      });
+      if (!r.ok) {
+        setSettledError('Settled results are unavailable right now, check back after the next close.');
+        return;
+      }
+      const data = await r.json();
+      const list = Array.isArray(data?.markets) ? data.markets : [];
+      const markets: SettledMarket[] = [];
+      const odds: Record<number, { yes: number | null; no: number | null }> = {};
+      for (const m of list) {
+        if (
+          typeof m?.marketId !== 'number' ||
+          typeof m?.address !== 'string' ||
+          typeof m?.asset !== 'string' ||
+          typeof m?.label !== 'string' ||
+          typeof m?.thresholdUsd !== 'number' ||
+          typeof m?.closeTs !== 'number' ||
+          typeof m?.resolvedPriceUsd !== 'number' ||
+          typeof m?.winningSide !== 'number'
+        ) {
+          continue;
         }
-      }
-      const found: SettledMarket[] = [];
-      for (let start = 0; start < ids.length; start += 6) {
-        const batch = await Promise.all(
-          ids.slice(start, start + 6).map(async (c) => {
-            let addr;
-            try {
-              [addr] = marketPda(c.creator, BigInt(c.id));
-            } catch {
-              return null;
-            }
-            let info;
-            try {
-              info = await fetchAccountInfoWithRetry(conn, addr, 1);
-            } catch {
-              return null;
-            }
-            if (!info) return null;
-            let decoded;
-            try {
-              decoded = decodeMarket(addr, info.data);
-            } catch {
-              return null;
-            }
-            if (decoded.status !== 1) return null;
-            return {
-              marketId: c.id,
-              address: addr.toBase58(),
-              asset: c.asset,
-              label: c.label,
-              thresholdUsd: Number(decoded.thresholdMicroUsd) / 1000000,
-              closeTs: Number(decoded.closeTs),
-              resolvedPriceUsd: Number(decoded.resolvedPriceMicroUsd) / 1000000,
-              winningSide: decoded.winningSide,
-            } as SettledMarket;
-          }),
-        );
-        for (const m of batch) if (m) found.push(m);
-      }
-      found.sort((a, b) => b.closeTs - a.closeTs || b.marketId - a.marketId);
-      const top = found.slice(0, 10);
-      setSettledMarkets(top);
-      try {
-        const r = await fetch('/api/settled', {
-          method: 'POST',
-          headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({ marketIds: top.map((m) => m.marketId) }),
+        markets.push({
+          marketId: m.marketId,
+          address: m.address,
+          asset: m.asset,
+          label: m.label,
+          thresholdUsd: m.thresholdUsd,
+          closeTs: m.closeTs,
+          resolvedPriceUsd: m.resolvedPriceUsd,
+          winningSide: m.winningSide,
         });
-        if (r.ok) {
-          const data = await r.json();
-          const odds: Record<number, { yes: number | null; no: number | null }> = {};
-          for (const m of top) {
-            const e = data?.odds?.[String(m.marketId)];
-            odds[m.marketId] = {
-              yes: typeof e?.yesOddsMilli === 'number' ? e.yesOddsMilli / 1000 : null,
-              no: typeof e?.noOddsMilli === 'number' ? e.noOddsMilli / 1000 : null,
-            };
-          }
-          setSettledOdds(odds);
-          setSettledError('');
-        } else {
-          setSettledOdds({});
-          setSettledError('Odds offered are unavailable right now, results below are from the chain.');
-        }
-      } catch {
-        setSettledOdds({});
-        setSettledError('Odds offered are unavailable right now, results below are from the chain.');
+        odds[m.marketId] = {
+          yes: typeof m?.yesOddsMilli === 'number' ? m.yesOddsMilli / 1000 : null,
+          no: typeof m?.noOddsMilli === 'number' ? m.noOddsMilli / 1000 : null,
+        };
       }
+      setSettledMarkets(markets);
+      setSettledOdds(odds);
+      setSettledError('');
+    } catch {
+      setSettledError('Settled results are unavailable right now, check back after the next close.');
     } finally {
       settledInFlight.current = false;
     }
@@ -2866,13 +2836,13 @@ export default function App() {
             </button>
           ))}
         </div>
-        <p>Next {series.label} market closes {formatCloseTime(seriesClose)}, in {formatTimeLeft(timeLeft)}{previewThreshold !== null ? `, threshold ${formatThresholdUsd(asset, previewThreshold)} at the live price now` : ', threshold set from the live price when it loads'}.</p>
+        <p>Next {series.label} market closes {formatCloseTime(seriesClose)}, in {formatTimeLeft(timeLeft)}.</p>
       </section>
 
       <div className="counters">
         <div className="counter"><div className="big">{threshold !== null ? formatThresholdUsd(asset, threshold) : '...'}</div><div className="lbl">Threshold</div></div>
-        <div className="counter"><div className="big">{house ? formatOdds(house.yesOdds) : '...'}</div><div className="lbl">Yes odds · {house ? formatImpliedPct(house.yesProb) : '...'} implied</div></div>
-        <div className="counter"><div className="big">{house ? formatOdds(house.noOdds) : '...'}</div><div className="lbl">No odds · {house ? formatImpliedPct(house.noProb) : '...'} implied</div></div>
+        <div className="counter"><div className="big">{house ? formatOdds(house.yesOdds) : '...'}</div><div className="lbl">Yes odds · {house ? formatImpliedPct(house.yesProb) : '...'}</div></div>
+        <div className="counter"><div className="big">{house ? formatOdds(house.noOdds) : '...'}</div><div className="lbl">No odds · {house ? formatImpliedPct(house.noProb) : '...'}</div></div>
         <div className="counter"><div className="big">{formatTimeLeft(timeLeft)}</div><div className="lbl">Time left</div></div>
       </div>
 
@@ -2884,7 +2854,7 @@ export default function App() {
           <div>
             <h3 style={{ marginBottom: 4 }}>{previewQuestion}</h3>
             <p>Threshold: {previewThreshold !== null ? `$${previewThreshold}` : 'set from the live price when it loads'} · Closes: {formatCloseDateTime(seriesClose)}</p>
-            <p>Yes pays {house ? formatOdds(house.yesOdds) : '...'} ({house ? formatImpliedPct(house.yesProb) : '...'} implied) · No pays {house ? formatOdds(house.noOdds) : '...'} ({house ? formatImpliedPct(house.noProb) : '...'} implied). <button className="info-btn" type="button" aria-label="How odds and settlement work" aria-expanded={infoOpen('odds')} onClick={() => toggleInfo('odds')}>i</button></p>
+            <p>Yes pays {house ? formatOdds(house.yesOdds) : '...'} ({house ? formatImpliedPct(house.yesProb) : '...'}) · No pays {house ? formatOdds(house.noOdds) : '...'} ({house ? formatImpliedPct(house.noProb) : '...'}). <button className="info-btn" type="button" aria-label="How odds and settlement work" aria-expanded={infoOpen('odds')} onClick={() => toggleInfo('odds')}>i</button></p>
             {infoOpen('odds') && (
               <div className="info-panel">
                 <p>Settlement: the first Pyth price at or after close settles it. If that price cannot be fetched, the market stays open until the grace deadline, then anyone can cancel after 7 days and bettors claim a full refund.</p>
@@ -2903,7 +2873,7 @@ export default function App() {
           <div>
             <h3 style={{ marginBottom: 4 }}>{market.question}</h3>
             <p>Status: {STATUS_LABEL[market.status] ?? 'Unknown'} · Threshold: {formatThresholdUsd(marketAsset, Number(market.thresholdMicroUsd) / 1000000)} · Closes: {formatCloseDateTime(Number(market.closeTs))}</p>
-            <p>Yes pays {house ? formatOdds(house.yesOdds) : '...'} ({house ? formatImpliedPct(house.yesProb) : '...'} implied) · No pays {house ? formatOdds(house.noOdds) : '...'} ({house ? formatImpliedPct(house.noProb) : '...'} implied). <button className="info-btn" type="button" aria-label="How odds and settlement work" aria-expanded={infoOpen('odds')} onClick={() => toggleInfo('odds')}>i</button></p>
+            <p>Yes pays {house ? formatOdds(house.yesOdds) : '...'} ({house ? formatImpliedPct(house.yesProb) : '...'}) · No pays {house ? formatOdds(house.noOdds) : '...'} ({house ? formatImpliedPct(house.noProb) : '...'}). <button className="info-btn" type="button" aria-label="How odds and settlement work" aria-expanded={infoOpen('odds')} onClick={() => toggleInfo('odds')}>i</button></p>
             {infoOpen('odds') && (
               <div className="info-panel">
                 <p>Settlement: the first Pyth price at or after close settles it. If that price cannot be fetched, the market stays open until the grace deadline, then anyone can cancel after 7 days and bettors claim a full refund.</p>
@@ -2915,7 +2885,7 @@ export default function App() {
               <p>Resolved: {market.winningSide === SIDE_YES ? 'Yes' : 'No'} won at {microUsdToUsd(market.resolvedPriceMicroUsd)}.</p>
             )}
             {position && (
-              <p>Your bet: {position.side === SIDE_YES ? 'Yes' : 'No'} {baseUnitsToUsdc(position.amountYes + position.amountNo)} USDC{lockedOdds !== null ? ` at ${formatOdds(lockedOdds)} (${formatImpliedPct(impliedProbForOdds(lockedOdds))} implied), pays ${cappedPayoutFor(positionStakeUsdc, lockedOdds).toFixed(2)} USDC if ${position.side === SIDE_YES ? 'Yes' : 'No'} wins` : ''}{position.claimed ? ' · Claimed' : ''}</p>
+              <p>Your bet: {position.side === SIDE_YES ? 'Yes' : 'No'} {baseUnitsToUsdc(position.amountYes + position.amountNo)} USDC{lockedOdds !== null ? ` at ${formatOdds(lockedOdds)} (${formatImpliedPct(impliedProbForOdds(lockedOdds))}), pays ${cappedPayoutFor(positionStakeUsdc, lockedOdds).toFixed(2)} USDC if ${position.side === SIDE_YES ? 'Yes' : 'No'} wins` : ''}{position.claimed ? ' · Claimed' : ''}</p>
             )}
           </div>
         )}

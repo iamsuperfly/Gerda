@@ -30,7 +30,7 @@ h1.hero em { font-family: Georgia, serif; font-style: italic; text-transform: no
 .tape span { display: inline-block; padding-left: 24px; animation: scroll 22s linear infinite; }
 @keyframes scroll { from { transform: translateX(0); } to { transform: translateX(-50%); } }
 .counters { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin: 12px 0; }
-.counter { border: 3px solid #000; background: #141414; padding: 12px; box-shadow: 4px 4px 0 #fff; }
+.counter { border: 3px solid #000; background: #141414; padding: 12px; box-shadow: 4px 4px 0 #fff; min-width: 0; }
 .counter .big { font-size: 32px; color: #ffd400; line-height: 1; }
 .counter .lbl { font-family: ui-monospace, monospace; font-size: 11px; letter-spacing: 0.1em; color: #bdbdbd; text-transform: uppercase; margin-top: 6px; }
 .pricecard { border: 3px solid #000; background: #ffd400; color: #000; padding: 12px; box-shadow: 8px 8px 0 #fff; margin: 12px 0; }
@@ -96,7 +96,6 @@ footer nav a:hover { text-decoration: underline; }
 .footer-powered a:hover { text-decoration: underline; }
 @media (min-width: 720px) {
   h1.hero { font-size: 68px; }
-  .counters { grid-template-columns: repeat(4, 1fr); }
   .price { font-size: clamp(44px, 10vw, 72px); }
 }
 @media (min-width: 1024px) {
@@ -105,7 +104,6 @@ footer nav a:hover { text-decoration: underline; }
   .desktop-grid { display: grid; grid-template-columns: minmax(0, 7fr) minmax(0, 5fr); gap: 20px; align-items: start; }
   .col-main { order: 2; }
   .col-side { order: 1; }
-  .counters { grid-template-columns: repeat(4, 1fr); gap: 12px; }
   .counter .big { font-size: 36px; }
   .price { font-size: 72px; }
   .card { padding: 16px; }
