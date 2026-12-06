@@ -469,20 +469,84 @@ export default async function handler(req: any, res: any): Promise<void> {
     throw new Error(`${label} sent but not confirmed in time`);
   }
 
+  // Decode prev_publish_time out of a Hermes accumulator
+  // update (binary.data[0], base64). The upgraded Hermes
+  // returns accumulator data, not a classic Wormhole VAA:
+  // magic "PNAU", version 1.0, then a VAA, then one or more
+  // price feed messages. A price feed message carries
+  // publish_time and prev_publish_time (big-endian), which is
+  // what the crossing rule needs. This mirrors the
+  // price-service SDK's parseAccumulatorUpdateData plus
+  // parsePriceFeedMessage. Returns null when the bytes are
+  // not a valid accumulator update for the requested feed, or
+  // when its publish_time does not match the parsed reply, so
+  // a wrong update can never slip through. A decode failure
+  // never throws: the caller falls back or reports the
+  // update as unusable.
+  function decodeAccumulatorPrevPublishTime(
+    base64: string,
+    feedIdHex: string,
+    parsedPublishTime: number,
+  ): number | null {
+    try {
+      const data = Buffer.from(base64, 'base64');
+      if (data.length < 7) return null;
+      if (data.subarray(0, 4).toString('hex') !== '504e4155') return null;
+      if (data[4] !== 1 || data[5] !== 0) return null;
+      let cursor = 6;
+      const trailingSize = data.readUInt8(cursor);
+      cursor += 1 + trailingSize;
+      if (cursor >= data.length) return null;
+      cursor += 1;
+      if (cursor + 2 > data.length) return null;
+      const vaaSize = data.readUInt16BE(cursor);
+      cursor += 2 + vaaSize;
+      if (cursor >= data.length) return null;
+      const numUpdates = data.readUInt8(cursor);
+      cursor += 1;
+      for (let i = 0; i < numUpdates; i++) {
+        if (cursor + 2 > data.length) return null;
+        const messageSize = data.readUInt16BE(cursor);
+        cursor += 2;
+        if (cursor + messageSize > data.length) return null;
+        const message = data.subarray(cursor, cursor + messageSize);
+        cursor += messageSize;
+        if (cursor >= data.length) return null;
+        const numProofs = data.readUInt8(cursor);
+        cursor += 1 + 20 * numProofs;
+        if (cursor > data.length) return null;
+        if (message.length < 85) continue;
+        if (message.readUInt8(0) !== 0) continue;
+        const feedId = message.subarray(1, 33).toString('hex');
+        if (feedId !== feedIdHex) continue;
+        const publishTime = Number(message.readBigInt64BE(53));
+        if (publishTime !== parsedPublishTime) return null;
+        return Number(message.readBigInt64BE(61));
+      }
+      return null;
+    } catch {
+      return null;
+    }
+  }
+
   // Pull route, 6 Dec 2026. Fetch the first Pyth update at
   // or after close from Hermes, with the API key. Returns the
-  // signed update (VAA, base64) plus its publish and previous
-  // publish times, or a reason it is not usable. 'ok' only
-  // when the update crosses close, publish_time at or after
-  // close and prev_publish_time before close, which is what
-  // the program enforces. 'not-ready' when Hermes has no
-  // update at or after close yet, 404, so the caller retries.
-  // 'not-first' when Hermes returned an update that does not
-  // cross close, so no update can settle this market now and
-  // the caller must not retry the same close. 'key-error'
-  // when Hermes answers 401 or 403, the key is missing,
-  // wrong, or has no access to the feed. Tries the main
-  // Hermes host first, then the Douro Labs host.
+  // signed update (accumulator data, base64) plus its publish
+  // and previous publish times, or a reason it is not usable.
+  // 'ok' only when the update crosses close, publish_time at
+  // or after close and prev_publish_time before close, which
+  // is what the program enforces. prev_publish_time is
+  // decoded from the signed binary update, falling back to
+  // parsed.metadata, because parsed.price never carries it:
+  // a Price only holds price, conf, expo and publish_time.
+  // 'not-ready' when Hermes has no update at or after close
+  // yet, 404, so the caller retries. 'not-first' when Hermes
+  // returned an update that does not cross close, so no
+  // update can settle this market now and the caller must not
+  // retry the same close. 'key-error' when Hermes answers
+  // 401 or 403, the key is missing, wrong, or has no access
+  // to the feed. Tries the main Hermes host first, then the
+  // Douro Labs host.
   async function fetchClosePriceUpdate(
     feedIdHex: string,
     closeTs: number,
@@ -523,8 +587,21 @@ export default async function handler(req: any, res: any): Promise<void> {
           const vaa = Array.isArray(body?.binary?.data) ? body.binary.data[0] : null;
           const parsed = Array.isArray(body?.parsed) ? body.parsed[0] : null;
           const publishTime = parsed?.price?.publish_time ?? null;
-          const prevPublishTime = parsed?.price?.prev_publish_time ?? null;
-          if (typeof vaa !== 'string' || typeof publishTime !== 'number' || typeof prevPublishTime !== 'number') {
+          if (typeof vaa !== 'string' || typeof publishTime !== 'number') {
+            return { status: 'error', detail: 'hermes reply had no usable update for this feed' };
+          }
+          // prev_publish_time is not inside parsed.price, so
+          // reading it there threw every reply away. Decode
+          // it from the signed binary update, and require the
+          // decoded publish_time to match the parsed one.
+          // Fall back to parsed.metadata when the binary does
+          // not decode.
+          let prevPublishTime: number | null = decodeAccumulatorPrevPublishTime(vaa, feedIdHex, publishTime);
+          if (typeof prevPublishTime !== 'number') {
+            const metaPrev = parsed?.metadata?.prev_publish_time ?? null;
+            if (typeof metaPrev === 'number') prevPublishTime = metaPrev;
+          }
+          if (typeof prevPublishTime !== 'number') {
             return { status: 'error', detail: 'hermes reply had no usable update for this feed' };
           }
           if (publishTime < closeTs) {
