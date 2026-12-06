@@ -90,7 +90,6 @@ footer { background: #0d0d0d; border-top: 3px solid #ffd400; margin-top: 56px; o
 footer nav { display: flex; gap: 20px; flex-wrap: wrap; }
 footer nav a { font-size: 13px; color: #bdbdbd; text-decoration: none; font-family: ui-monospace, monospace; }
 footer nav a:hover { text-decoration: underline; }
-.footer-note { margin: 16px 0 0; font-size: 13px; color: #bdbdbd; font-family: ui-monospace, monospace; }
 .footer-giant { font-weight: 900; font-size: clamp(70px, 18vw, 300px); line-height: 0.74; letter-spacing: -0.05em; color: #ffd400; opacity: 0.14; text-align: center; white-space: nowrap; user-select: none; width: 100%; margin: 16px 0 -0.13em; padding: 0; }
 .footer-powered { margin: 0.13em 0 0; padding: 16px 20px 20px; text-align: center; font-family: ui-monospace, monospace; font-size: 12px; color: #bdbdbd; }
 .footer-powered a { color: #ffd400; text-decoration: none; font-weight: 600; }
