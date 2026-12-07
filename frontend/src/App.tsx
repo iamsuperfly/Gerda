@@ -50,6 +50,7 @@ import { AGGREGATE_MAX_LIABILITY_USDC, aggregateCapBlocks, aggregateLiabilities,
 import {
   MULTI_MAX_LEGS,
   MULTI_MAX_PAYOUT_USDC,
+  MULTI_MAX_STAKE_USDC,
   MULTI_MIN_LEGS,
   MULTI_MIN_STAKE_USDC,
   cappedPayoutUsdc,
@@ -1732,7 +1733,7 @@ export default function App() {
           if (count === 0) continue;
           const aggSide = side === SIDE_YES ? agg.yes : agg.no;
           if (aggregateCapBlocks(aggSide, slipCapped * count)) {
-            aggBlockedText = `Payout limit reached on ${side === SIDE_YES ? 'Yes' : 'No'} for ${assetKey}: ${aggSide.toFixed(2)} USDC already owed across the ${assetKey} markets, cap ${AGGREGATE_MAX_LIABILITY_USDC} USDC. Remove a ${assetKey} pick on that side, or lower the stake.`;
+            aggBlockedText = `Too many bets already on ${side === SIDE_YES ? 'Yes' : 'No'} for ${assetKey}. Remove a ${assetKey} pick on that side, or lower the stake.`;
             break;
           }
         }
@@ -2224,7 +2225,7 @@ export default function App() {
     betAmountNum > 0 &&
     aggregateCapBlocks(aggCapSideUsdc, singlePayout);
   const aggCapText = aggCapBlocked
-    ? `Payout limit reached on ${betSide === SIDE_YES ? 'Yes' : 'No'} for ${marketAsset}: ${aggCapSideUsdc.toFixed(2)} USDC already owed across the ${marketAsset} markets, cap ${AGGREGATE_MAX_LIABILITY_USDC} USDC. Try the other side, or a smaller stake.`
+    ? `Too many bets already on ${betSide === SIDE_YES ? 'Yes' : 'No'} for ${marketAsset}. Try the other side, or a smaller stake.`
     : null;
   // Claim only pays a winner, or a refund when no one bet on the
   // winning side. A lost bet claims nothing, so its Claim button
@@ -3025,6 +3026,7 @@ export default function App() {
             <button className="btn" type="button" onClick={() => setConfirmedMulti(null)}>Start a new slip</button>
           </div>
         )}
+        <p>Limits: max {MULTI_MAX_LEGS} picks, stake {MULTI_MIN_STAKE_USDC} to {MULTI_MAX_STAKE_USDC} USDC, max win {MULTI_MAX_PAYOUT_USDC} USDC, {AGGREGATE_MAX_LIABILITY_USDC} USDC per asset per side.</p>
         {infoOpen('betSlip') && (displaySlipLegs.length === 0 || displaySlipLegs.length === 1 || (displaySlipLegs.length >= MULTI_MIN_LEGS && !slipTooBig)) && (
           <div className="info-panel">
             {displaySlipLegs.length === 0 && (
@@ -3062,11 +3064,12 @@ export default function App() {
             ) : (
               <>
             <label>Stake (USDC)</label>
+            <p>Stake {MULTI_MIN_STAKE_USDC} to {slipMaxStake.toFixed(2)} USDC for these picks.</p>
             <div className="stake-row">
               <input value={multiStake} onChange={(e) => { setMultiStake(e.target.value); setMultiConfirm(false); setSlipReprice(null); }} />
               <button className="btn max" type="button" disabled={!!busy} onClick={() => { setMultiStake(slipMaxStake.toFixed(2)); setMultiConfirm(false); setSlipReprice(null); }}>Max</button>
             </div>
-            <p>You could win {slipPayout.toFixed(2)} USDC if all picks win.</p>
+            <p>You could win {slipPayout.toFixed(2)} USDC if all picks win (max {MULTI_MAX_PAYOUT_USDC} USDC).</p>
             {slipReprice?.stale && (
               <p>Price is updating, try again in a moment.</p>
             )}
