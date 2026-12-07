@@ -448,6 +448,13 @@ export default function App() {
   const [slipLegs, setSlipLegs] = useState<SlipLeg[]>([]);
   const [multiStake, setMultiStake] = useState('5');
   const [multiConfirm, setMultiConfirm] = useState(false);
+  // Bet confirmation, 7 Dec 2026: after a bet lands, show the
+  // confirmation right where the user placed it, so they do not
+  // have to scroll to the top to see it worked. The panel also
+  // holds the slip section open, so the page does not jump to
+  // the bottom when the slip clears.
+  const [confirmedMulti, setConfirmedMulti] = useState<{ sig: string; legs: number; stake: number; odds: number; payout: number } | null>(null);
+  const [confirmedSingle, setConfirmedSingle] = useState<{ sig: string; side: number; amount: number; odds: number; payout: number } | null>(null);
   // Cash out v3, 5 Dec 2026: the age in seconds of the Pyth push
   // feed price per asset, read from the chain, not from the
   // display price. A fallback display price has age 0 always, so
@@ -1552,6 +1559,7 @@ export default function App() {
   // picks per slip. Multi bets are house only.
   function addToSlip(side: number): void {
     if (!market || !house) return;
+    setConfirmedMulti(null);
     const odds = side === SIDE_YES ? house.yesOdds : house.noOdds;
     const leg: SlipLeg = {
       marketAddress: market.address.toBase58(),
@@ -1592,6 +1600,7 @@ export default function App() {
   }
 
   function removeSlipLeg(marketAddress: string): void {
+    setConfirmedMulti(null);
     setSlipLegs((prev) => prev.filter((l) => l.marketAddress !== marketAddress));
     setSlipFull(false);
     setMultiConfirm(false);
@@ -1973,6 +1982,7 @@ export default function App() {
     targetMarket?: ReturnType<typeof decodeMarket>,
     targetMultiAddress?: string,
     multiCashOutValue?: number | null,
+    onConfirmed?: (sig: string) => void,
   ) {
     if (!publicKey) {
       setNotice('Connect a wallet first.');
@@ -1980,11 +1990,28 @@ export default function App() {
     }
     setBusy(label);
     setNotice('');
+    let sig = '';
     try {
       const tx = await build();
-      const sig = await sendTransaction(tx, connection);
+      sig = await sendTransaction(tx, connection);
       await confirmTransactionHttps(connection, sig);
-      setNotice(`${label} confirmed.`);
+    } catch (err) {
+      const plain = plainTxError(err);
+      setNotice(plain ? `${label} failed. ${plain}` : `${label} failed, try again.`);
+      setBusy('');
+      return;
+    }
+    // The transaction landed. Show the confirmation and free the
+    // button now, before the reloads. The bet already landed in
+    // about a second, but the button used to stay on "Working"
+    // through the confirmation poll plus five reloads after it.
+    // The reloads refresh the data in the background and must
+    // not hold "Working" up. A reload failing must not
+    // un-confirm a landed bet.
+    setNotice(`${label} confirmed.`);
+    setBusy('');
+    if (onConfirmed) onConfirmed(sig);
+    try {
       if (label === 'Place bet') await recordJustPlacedBet(sig);
       if (label === 'Place multi bet') {
         await recordJustPlacedMulti(sig);
@@ -2013,11 +2040,8 @@ export default function App() {
       await loadMyBets();
       await loadMyMultis();
       await refreshProfile();
-    } catch (err) {
-      const plain = plainTxError(err);
-      setNotice(plain ? `${label} failed. ${plain}` : `${label} failed, try again.`);
-    } finally {
-      setBusy('');
+    } catch {
+      // Reloads are best effort after a landed transaction.
     }
   }
 
@@ -2943,7 +2967,7 @@ export default function App() {
           )}
           <label>Amount (USDC)</label>
           <div className="stake-row">
-            <input value={betAmount} onChange={(e) => setBetAmount(e.target.value)} />
+            <input value={betAmount} onChange={(e) => { setBetAmount(e.target.value); setConfirmedSingle(null); }} />
             {(
               <button className="btn max" type="button" disabled={!!busy} onClick={() => setBetAmount(singleMaxStake.toFixed(2))}>Max</button>
             )}
@@ -2970,16 +2994,37 @@ export default function App() {
                   ),
                 );
                 return tx;
+              }, undefined, undefined, undefined, (sig) => {
+                setConfirmedSingle({
+                  sig,
+                  side: betSide,
+                  amount: betAmountNum,
+                  odds: selectedOdds ?? 0,
+                  payout: singlePayout ?? 0,
+                });
+                setConfirmedMulti(null);
               })
             }
           >
             {busy === 'Place bet' ? 'Working' : `Bet ${betSide === SIDE_YES ? 'Yes' : 'No'} ${betAmount} USDC${selectedOdds !== null ? ` at ${formatOdds(selectedOdds)}` : ''}${singlePayout !== null ? `, pays ${singlePayout.toFixed(2)} USDC if ${betSide === SIDE_YES ? 'Yes' : 'No'} wins` : ''}`}
           </button>
+          {confirmedSingle && (
+            <div className="info-panel" role="status" style={{ marginTop: 12 }}>
+              <p>Bet confirmed. {confirmedSingle.side === SIDE_YES ? 'Yes' : 'No'} {confirmedSingle.amount.toFixed(2)} USDC at {formatOdds(confirmedSingle.odds)}, pays {confirmedSingle.payout.toFixed(2)} USDC if {confirmedSingle.side === SIDE_YES ? 'Yes' : 'No'} wins. <a href={`https://explorer.solana.com/tx/${confirmedSingle.sig}?cluster=devnet`} target="_blank" rel="noreferrer">View on Solana Explorer</a></p>
+              <button className="btn" type="button" onClick={() => setConfirmedSingle(null)}>Dismiss</button>
+            </div>
+          )}
         </section>
       )}
 
       <section className="card" id="slip">
         <h2>Bet slip, multi bet <button className="info-btn" type="button" aria-label="How the multi bet slip works" aria-expanded={infoOpen('betSlip')} onClick={() => toggleInfo('betSlip')}>i</button></h2>
+        {confirmedMulti && (
+          <div className="info-panel" role="status" style={{ marginTop: 12 }}>
+            <p>Multi bet confirmed. {confirmedMulti.legs} picks · Stake {confirmedMulti.stake.toFixed(2)} USDC · Total odds {formatOdds(confirmedMulti.odds)} · You could win {confirmedMulti.payout.toFixed(2)} USDC if all picks win. <a href={`https://explorer.solana.com/tx/${confirmedMulti.sig}?cluster=devnet`} target="_blank" rel="noreferrer">View on Solana Explorer</a></p>
+            <button className="btn" type="button" onClick={() => setConfirmedMulti(null)}>Start a new slip</button>
+          </div>
+        )}
         {infoOpen('betSlip') && (displaySlipLegs.length === 0 || displaySlipLegs.length === 1 || (displaySlipLegs.length >= MULTI_MIN_LEGS && !slipTooBig)) && (
           <div className="info-panel">
             {displaySlipLegs.length === 0 && (
@@ -3051,11 +3096,23 @@ export default function App() {
                     placedMultiId.current = id;
                     const legs = liveSlipLegs.map((l) => ({ market: new PublicKey(l.marketAddress), side: l.side, feedAccount: pushFeedAccountForAsset(l.asset ?? 'SOL') }));
                     const siblings = (slipReprice?.siblings ?? []).map((s) => new PublicKey(s));
+                    const confirmOdds = slipReprice && !slipReprice.stale ? slipReprice.combined : slipCombined;
+                    const confirmLegs = liveSlipLegs.length;
+                    const confirmStake = multiStakeNum;
                     run('Place multi bet', async () => {
                       const tx = new Transaction().add(
                         await placeMultiBetIx(publicKey!, id, usdcToBaseUnits(multiStake), legs, siblings),
                       );
                       return tx;
+                    }, undefined, undefined, undefined, (sig) => {
+                      setConfirmedMulti({
+                        sig,
+                        legs: confirmLegs,
+                        stake: confirmStake,
+                        odds: confirmOdds,
+                        payout: Math.min(confirmStake * confirmOdds, MULTI_MAX_PAYOUT_USDC),
+                      });
+                      setConfirmedSingle(null);
                     });
                   }}
                 >
