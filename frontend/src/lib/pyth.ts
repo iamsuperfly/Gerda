@@ -159,13 +159,19 @@ export async function fetchPythFeedPrice(
 ): Promise<LivePrice | null> {
   const account = asset === 'BTC' ? BTC_USD_PUSH_FEED_ACCOUNT : asset === 'ETH' ? ETH_USD_PUSH_FEED_ACCOUNT : SOL_USD_PUSH_FEED_ACCOUNT;
   const feedIdHex = asset === 'BTC' ? BTC_USD_FEED_ID_HEX : asset === 'ETH' ? ETH_USD_FEED_ID_HEX : SOL_USD_FEED_ID_HEX;
-  try {
-    const info = await connection.getAccountInfo(account);
-    if (!info?.data) return null;
-    return parsePriceUpdateV2(Buffer.from(info.data), feedIdHex);
-  } catch {
-    return null;
+  // Retry a failed read, 7 Dec 2026: a single network blip used
+  // to return null and mark a whole multi bet slip stale, so a
+  // transient failure no longer kills the reprice on first try.
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      const info = await connection.getAccountInfo(account);
+      if (!info?.data) return null;
+      return parsePriceUpdateV2(Buffer.from(info.data), feedIdHex);
+    } catch {
+      if (attempt < 2) await new Promise((r) => setTimeout(r, 500));
+    }
   }
+  return null;
 }
 
 // Cash out v3, 5 Dec 2026: the age in seconds of the Pyth push

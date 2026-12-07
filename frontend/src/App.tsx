@@ -113,6 +113,13 @@ import {
 // 68 percent. Same limit as the program, MAX_CASHOUT_PRICE_AGE_SECS.
 const CASHOUT_MAX_PRICE_AGE_SECS = 120;
 
+// Multi bet reprice, 7 Dec 2026: the page re-checks every leg's
+// live odds before it confirms a slip. The program accepts prices
+// up to 600 seconds old, so the preview uses 300, well inside
+// what the chain allows, instead of the 120 second cash out
+// limit that kept marking slips stale and blocking placement.
+const MULTI_REPRICE_MAX_PRICE_AGE_SECS = 300;
+
 // All twelve series the keeper creates, house odds only,
 // 30m, 1h, 4h, 1d, SOL, ETH and BTC. The picker only shows the four
 // series of the picked asset, but a wallet can have bets in any of
@@ -1620,13 +1627,23 @@ export default function App() {
       // before it confirms, same as the program.
       const aggByAsset = new Map<string, { yes: number; no: number }>();
       const legMarketsForAgg: { marketId: number; creator: import('@solana/web3.js').PublicKey; side: number; asset: string }[] = [];
-      for (const leg of liveSlipLegs) {
-        const legAsset = (leg.asset ?? 'SOL') as 'SOL' | 'ETH' | 'BTC';
-        const [pythPrice, info] = await Promise.all([
-          fetchPythFeedPrice(legAsset, conn),
-          fetchAccountInfoWithRetry(conn, new PublicKey(leg.marketAddress), 1),
-        ]);
-        if (!pythPrice || pythPrice.ageSeconds > CASHOUT_MAX_PRICE_AGE_SECS || !info) {
+      // Fetch every leg's price and market account at the same
+      // time, 7 Dec 2026. A 6-leg slip used to make 12 or more
+      // network calls one after another, and one slow or failed
+      // call marked the whole slip stale. Parallel fetches cut
+      // the reprice to the slowest single call.
+      const legResults = await Promise.all(
+        liveSlipLegs.map(async (leg) => {
+          const legAsset = (leg.asset ?? 'SOL') as 'SOL' | 'ETH' | 'BTC';
+          const [pythPrice, info] = await Promise.all([
+            fetchPythFeedPrice(legAsset, conn),
+            fetchAccountInfoWithRetry(conn, new PublicKey(leg.marketAddress), 1),
+          ]);
+          return { leg, legAsset, pythPrice, info };
+        }),
+      );
+      for (const { leg, legAsset, pythPrice, info } of legResults) {
+        if (!pythPrice || pythPrice.ageSeconds > MULTI_REPRICE_MAX_PRICE_AGE_SECS || !info) {
           stale = true;
           break;
         }
@@ -1647,20 +1664,25 @@ export default function App() {
           ];
           try {
             const sibAddrs = siblingMarketPdas(legMarket.creator, leg.marketId, now);
-            for (const addr of sibAddrs) {
-              try {
-                const sibInfo = await fetchAccountInfoWithRetry(conn, addr, 1);
-                if (sibInfo) {
-                  const sib = decodeMarket(addr, sibInfo.data);
-                  entries.push({
-                    yesLiabilityUsdc: Number(sib.yesLiability) / 1000000,
-                    noLiabilityUsdc: Number(sib.noLiability) / 1000000,
-                    status: sib.status,
-                    closeTs: Number(sib.closeTs),
-                  });
+            const sibInfos = await Promise.all(
+              sibAddrs.map(async (addr) => {
+                try {
+                  return { addr, sibInfo: await fetchAccountInfoWithRetry(conn, addr, 1) };
+                } catch {
+                  // Missing sibling counts as zero.
+                  return { addr, sibInfo: null };
                 }
-              } catch {
-                // Missing sibling counts as zero.
+              }),
+            );
+            for (const { addr, sibInfo } of sibInfos) {
+              if (sibInfo) {
+                const sib = decodeMarket(addr, sibInfo.data);
+                entries.push({
+                  yesLiabilityUsdc: Number(sib.yesLiability) / 1000000,
+                  noLiabilityUsdc: Number(sib.noLiability) / 1000000,
+                  status: sib.status,
+                  closeTs: Number(sib.closeTs),
+                });
               }
             }
           } catch {
