@@ -229,7 +229,7 @@ The program is deployed upgradeable by default, the wallet you deploy from stays
 | Public repo | https://github.com/iamsuperfly/Gerda |
 | Live demo | Live: https://gerda-gold.vercel.app |
 | Demo video | [Pitch video, 91 seconds](https://youtu.be/cAGSl1zkW-8) |
-| Submission | Pending: Deadline Tue 8 Dec 2026, 22:00 WAT |
+| Submission | Submitted: 7 Dec 2026, 12:46 PM WAT |
 
 ---
 
