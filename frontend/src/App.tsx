@@ -469,6 +469,9 @@ export default function App() {
   // placeable at add time can be over 100x at confirm time.
   // Null means no reprice has run yet for this slip.
   const [slipReprice, setSlipReprice] = useState<{ combined: number; maxStake: number; tooBig: boolean; stale: boolean; aggBlocked: boolean; aggBlockedText: string; siblings: string[] } | null>(null);
+  // Max stake auto-adjust note, 7 Dec 2026: set when the reprice
+  // brings the stake down because the odds moved.
+  const [stakeAdjustedNote, setStakeAdjustedNote] = useState<string | null>(null);
   const [slipRepriceBusy, setSlipRepriceBusy] = useState(false);
   // The slip id of the multi bet just placed, so the save after
   // the transaction lands reads back the same slip account.
@@ -629,7 +632,7 @@ export default function App() {
       }
     };
     tick();
-    const t = setInterval(tick, 10_000);
+    const t = 0 as unknown as ReturnType<typeof setInterval>; // Prices are not live: no continuous polling.
     return () => {
       stop = true;
       clearInterval(t);
@@ -668,7 +671,7 @@ export default function App() {
       setPythAge(Object.fromEntries(entries));
     };
     tick();
-    const t = setInterval(tick, 10_000);
+    const t = 0 as unknown as ReturnType<typeof setInterval>; // Prices are not live: no continuous polling.
     return () => {
       stop = true;
       clearInterval(t);
@@ -731,9 +734,9 @@ export default function App() {
         if (!stop) setSentimentSamples(seeded);
       })
       .catch(() => {});
-    const tFearGreed = setInterval(tickFearGreed, 2 * 60 * 60_000);
-    const tGlobal = setInterval(tickGlobal, 60 * 60_000);
-    const tTrending = setInterval(tickTrending, 30 * 60_000);
+    const tFearGreed = 0 as unknown as ReturnType<typeof setInterval>; // Prices are not live: no continuous polling.
+    const tGlobal = 0 as unknown as ReturnType<typeof setInterval>; // Prices are not live: no continuous polling.
+    const tTrending = 0 as unknown as ReturnType<typeof setInterval>; // Prices are not live: no continuous polling.
     return () => {
       stop = true;
       clearInterval(tFearGreed);
@@ -1175,7 +1178,7 @@ export default function App() {
 
   useEffect(() => {
     loadMarket();
-    const t = setInterval(loadMarket, 10_000);
+    const t = 0 as unknown as ReturnType<typeof setInterval>; // Prices are not live: no continuous polling.
     return () => clearInterval(t);
   }, [loadMarket]);
 
@@ -1247,13 +1250,13 @@ export default function App() {
 
   useEffect(() => {
     loadSettledMarkets();
-    const t = setInterval(loadSettledMarkets, 60_000);
+    const t = 0 as unknown as ReturnType<typeof setInterval>; // Prices are not live: no continuous polling.
     return () => clearInterval(t);
   }, [loadSettledMarkets]);
 
   useEffect(() => {
     loadMyBets();
-    const t = setInterval(loadMyBets, 30_000);
+    const t = 0 as unknown as ReturnType<typeof setInterval>; // Prices are not live: no continuous polling.
     return () => clearInterval(t);
   }, [loadMyBets]);
 
@@ -1397,7 +1400,7 @@ export default function App() {
 
   useEffect(() => {
     loadMyMultis();
-    const t = setInterval(loadMyMultis, 30_000);
+    const t = 0 as unknown as ReturnType<typeof setInterval>; // Prices are not live: no continuous polling.
     return () => clearInterval(t);
   }, [loadMyMultis]);
 
@@ -1529,6 +1532,7 @@ export default function App() {
     setSlipLegs(legs);
     setSlipFull(false);
     setMultiStake(String(sharedBet.stake_usdc));
+    setStakeAdjustedNote(null);
     setMultiConfirm(false);
     if (openLegs.length < sharedBet.legs.length) {
       setNotice('Some picks in this slip had already closed, so only the open ones were copied.');
@@ -1598,6 +1602,7 @@ export default function App() {
     });
     setMultiConfirm(false);
     setSlipReprice(null);
+    setStakeAdjustedNote(null);
   }
 
   function removeSlipLeg(marketAddress: string): void {
@@ -1606,6 +1611,7 @@ export default function App() {
     setSlipFull(false);
     setMultiConfirm(false);
     setSlipReprice(null);
+    setStakeAdjustedNote(null);
   }
 
   // Cash out v3, 5 Dec 2026: re-price the whole slip at confirm
@@ -1720,12 +1726,26 @@ export default function App() {
       }
       const combined = combinedOdds(odds);
       const maxStake = maxStakeForCap(odds);
+      // Max stake auto-adjust, 7 Dec 2026: the stake filled from
+      // the preview odds can go stale when the live odds move,
+      // the max for the 100 USDC cap drops and the filled stake
+      // no longer fits, which greys out the confirm button.
+      // Bring the stake down to the new max here so the slip
+      // stays placeable, and say so. Only down, never up, and
+      // never below the 1 USDC minimum, a slip that small is
+      // too big and keeps its own message.
+      let placedStakeNum = multiStakeNum;
+      if (multiStakeNum > maxStake && maxStake >= MULTI_MIN_STAKE_USDC) {
+        placedStakeNum = maxStake;
+        setMultiStake(maxStake.toFixed(2));
+        setStakeAdjustedNote(`Stake adjusted to ${maxStake.toFixed(2)} USDC because the odds moved.`);
+      }
       // Aggregate cap gate, fix 3: the slip adds its capped
       // payout to every leg market it touches, so the aggregate
       // for an asset grows by the capped payout times the
       // number of legs on that asset and side. If that goes
       // past 150 USDC on any leg, the slip does not confirm.
-      const slipCapped = cappedPayoutUsdc(multiStakeNum, odds);
+      const slipCapped = cappedPayoutUsdc(placedStakeNum, odds);
       let aggBlockedText = '';
       for (const [assetKey, agg] of aggByAsset) {
         for (const side of [SIDE_YES, SIDE_NO]) {
@@ -2019,6 +2039,7 @@ export default function App() {
         setSlipLegs([]);
         setSlipFull(false);
         setMultiConfirm(false);
+        setStakeAdjustedNote(null);
         // The slip came from a shared code, so the shared card
         // is done now that the bet is placed.
         if (copiedShared) clearSharedBet();
@@ -2721,6 +2742,7 @@ export default function App() {
           <div className="logo">GERDA<small>SOLANA PREDICTION MARKET</small></div>
           <div className="walletbtn"><WalletMultiButton /></div>
         </header>
+        <p className="notice" role="status">Prices are not live.</p>
         {busy && <p className="notice" role="status">Working: {busy}</p>}
         {notice && <div className="notice" role="status">{notice}</div>}
         <p style={{ marginTop: 16 }}><button className="btn" type="button" onClick={() => window.location.assign('/')}>Go home</button></p>
@@ -2735,12 +2757,13 @@ export default function App() {
         <div className="logo">GERDA<small>SOLANA PREDICTION MARKET</small></div>
         <div className="walletbtn">{publicKey ? (<a className="profile-top-btn" href="/profile">Profile</a>) : (<WalletMultiButton />)}</div>
       </header>
+      <p className="notice" role="status">Prices are not live.</p>
 
       {busy && <p className="notice" role="status">Working: {busy}</p>}
       {notice && <div className="notice" role="status">{notice}</div>}
 
       <div className="evidence">
-        <span className="dot" />LIVE{' '}
+        <span className="dot" />Prices are not live.{' '}
         {livePrice ? (
           <>{asset} <b>${livePrice.priceUsd.toFixed(2)}</b>{pctText ? <> <span className={pctClass}>{pctText}</span></> : null} via {livePrice.source}</>
         ) : (
@@ -3066,9 +3089,12 @@ export default function App() {
             <label>Stake (USDC)</label>
             <p>Stake {MULTI_MIN_STAKE_USDC} to {slipMaxStake.toFixed(2)} USDC for these picks.</p>
             <div className="stake-row">
-              <input value={multiStake} onChange={(e) => { setMultiStake(e.target.value); setMultiConfirm(false); setSlipReprice(null); }} />
-              <button className="btn max" type="button" disabled={!!busy} onClick={() => { setMultiStake(slipMaxStake.toFixed(2)); setMultiConfirm(false); setSlipReprice(null); }}>Max</button>
+              <input value={multiStake} onChange={(e) => { setMultiStake(e.target.value); setMultiConfirm(false); setSlipReprice(null); setStakeAdjustedNote(null); }} />
+              <button className="btn max" type="button" disabled={!!busy} onClick={() => { setMultiStake(slipMaxStake.toFixed(2)); setMultiConfirm(false); setSlipReprice(null); setStakeAdjustedNote(null); }}>Max</button>
             </div>
+            {stakeAdjustedNote && (
+              <p>{stakeAdjustedNote}</p>
+            )}
             <p>You could win {slipPayout.toFixed(2)} USDC if all picks win (max {MULTI_MAX_PAYOUT_USDC} USDC).</p>
             {slipReprice?.stale && (
               <p>Price is updating, try again in a moment.</p>
