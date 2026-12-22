@@ -395,6 +395,7 @@ function sleep(ms: number): Promise<void> {
 }
 
 export default async function handler(req: any, res: any): Promise<void> {
+  json(res, 410, { error: 'Gerda keeper shut down' }); return;
   const startedAt = Date.now();
   const timeLeft = (): number => PASS_BUDGET_MS - (Date.now() - startedAt);
   if (req.method !== 'POST') {
