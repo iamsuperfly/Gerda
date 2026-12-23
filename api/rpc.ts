@@ -30,6 +30,7 @@ function json(res: any, status: number, body: unknown): void {
 }
 
 export default async function handler(req: any, res: any): Promise<void> {
+  json(res, 410, { error: 'Gerda shut down' }); return;
   if (req.method !== 'POST') {
     res.setHeader('Allow', 'POST');
     json(res, 405, { error: 'POST only' });

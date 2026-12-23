@@ -289,6 +289,24 @@ function formatCloseDateTime(tsSecs: number): string {
 }
 
 export default function App() {
+  // Fully static shutdown, 23 Dec 2026: site stays live, page calls nothing.
+  return (
+    <div className="page">
+      <header className="topbar">
+        <div className="logo">GERDA<small>SOLANA PREDICTION MARKET</small></div>
+      </header>
+      <p className="notice" role="status">Prices are not live.</p>
+      <main className="layout">
+        <section className="card">
+          <h2>Gerda has ended</h2>
+          <p>This was a hackathon build. Markets are closed and prices are not live.</p>
+        </section>
+      </main>
+    </div>
+  );
+}
+
+export function AppLive() {
   const { connection } = useConnection();
   const { publicKey, sendTransaction, signMessage } = useWallet();
   // Asset picker, SOL, ETH or BTC, default SOL. Everything below

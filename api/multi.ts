@@ -963,6 +963,7 @@ async function cashOutMulti(
 }
 
 export default async function handler(req: any, res: any): Promise<void> {
+  json(res, 410, { error: 'Gerda shut down' }); return;
   if (req.method !== 'POST') {
     res.setHeader('Allow', 'POST');
     json(res, 405, { error: 'POST only' });
